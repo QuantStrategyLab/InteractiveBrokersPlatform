@@ -27,6 +27,7 @@ import os
 import re
 import sys
 import traceback
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -35,9 +36,22 @@ from flask import request
 from google.api_core.exceptions import PreconditionFailed
 from google.cloud import storage
 
+from interactive_brokers_platform.application import quote_sampler_runtime
 from interactive_brokers_platform.application.account_facts import build_ibkr_account_facts
 from interactive_brokers_platform.application.broker_reconciliation import build_initial_enrollment_facts
+from interactive_brokers_platform.application.quote_sampler import (
+    DEFAULT_QUOTE_SAMPLE_SYMBOLS,
+    QuoteSampleValidationError,
+    fetch_quote_samples,
+    quote_sample_refusal,
+    sample_quotes,
+    validate_symbols,
+)
 from interactive_brokers_platform.application.reconciliation_reporting import reconciliation_log_comparison
+from interactive_brokers_platform.runtime_config_support import (
+    resolve_dry_run_env,
+    resolve_runtime_target_enabled_env,
+)
 
 
 class _MainModuleProxy:
@@ -206,6 +220,123 @@ def _handle_probe(*, response_body: str = "Probe OK"):
                 print(f"execution_report {report_path}", flush=True)
         except Exception as persist_exc:
             print(f"failed to persist execution report: {persist_exc}", flush=True)
+
+
+def _quote_sample_json(payload: dict, status_code: int):
+    return (
+        json.dumps(payload, ensure_ascii=False, sort_keys=True),
+        status_code,
+        {"Content-Type": "application/json"},
+    )
+
+
+def _resolve_quote_sample_guard(
+    env: Mapping[str, str],
+    *,
+    runtime_target_enabled: bool,
+    raw_runtime_target_enabled: bool,
+    ib_gateway_mode: object,
+    ib_gateway_port: object,
+    runtime_target_present: bool,
+    runtime_target_execution_mode: object,
+) -> tuple[int, str] | None:
+    """Resolve the dry-run flag and return a refusal when sampling is unsafe."""
+
+    try:
+        dry_run_only = resolve_dry_run_env(env, "IBKR_DRY_RUN_ONLY")
+    except (TypeError, ValueError):
+        return 403, "invalid_dry_run_flag"
+    return quote_sample_refusal(
+        dry_run_only=dry_run_only,
+        runtime_target_enabled=runtime_target_enabled,
+        raw_runtime_target_enabled=raw_runtime_target_enabled,
+        ib_gateway_mode=ib_gateway_mode,
+        ib_gateway_port=ib_gateway_port,
+        runtime_target_present=runtime_target_present,
+        runtime_target_execution_mode=runtime_target_execution_mode,
+    )
+
+
+def _quote_sample_requested_symbols():
+    if not request.get_data(cache=True).strip():
+        return DEFAULT_QUOTE_SAMPLE_SYMBOLS
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise QuoteSampleValidationError("request_body_must_be_a_json_object")
+    return payload.get("symbols", DEFAULT_QUOTE_SAMPLE_SYMBOLS)
+
+
+def _handle_quote_sample():
+    """Return a read-only quote sample for an arbitrary validated symbol list."""
+
+    settings = getattr(main, "RUNTIME_SETTINGS", None)
+    runtime_target = getattr(settings, "runtime_target", None)
+    try:
+        raw_runtime_target_enabled = resolve_runtime_target_enabled_env()
+    except (TypeError, ValueError):
+        return _quote_sample_json(
+            {"status": "refused", "reason": "invalid_runtime_target_flag"},
+            403,
+        )
+    refusal = _resolve_quote_sample_guard(
+        os.environ,
+        runtime_target_enabled=bool(
+            getattr(settings, "runtime_target_enabled", True)
+        ),
+        raw_runtime_target_enabled=raw_runtime_target_enabled,
+        ib_gateway_mode=getattr(settings, "ib_gateway_mode", None),
+        ib_gateway_port=getattr(main, "IB_PORT", None),
+        runtime_target_present=runtime_target is not None,
+        runtime_target_execution_mode=getattr(
+            runtime_target, "execution_mode", None
+        ),
+    )
+    if refusal is not None:
+        status_code, reason = refusal
+        return _quote_sample_json({"status": "refused", "reason": reason}, status_code)
+
+    try:
+        # Validate before opening any Gateway session.
+        symbols = validate_symbols(_quote_sample_requested_symbols())
+    except QuoteSampleValidationError as exc:
+        return _quote_sample_json({"status": "rejected", "reason": str(exc)}, 400)
+
+    ib = None
+    try:
+        ib = quote_sampler_runtime.connect_read_only_quote_client(
+            host=main.get_ib_host(),
+            port=main.IB_PORT,
+            client_id=main.IB_CLIENT_ID,
+            timeout=main.IB_CONNECT_TIMEOUT_SECONDS,
+        )
+        payload = sample_quotes(
+            symbols,
+            quote_source=lambda requested: fetch_quote_samples(ib, requested),
+        )
+        return _quote_sample_json(payload, 200)
+    except Exception as exc:
+        print(
+            json.dumps(
+                {
+                    "event": "ibkr_quote_sample_failed",
+                    "error_type": type(exc).__name__,
+                }
+            ),
+            flush=True,
+        )
+        return _quote_sample_json(
+            {"status": "error", "reason": "quote_sample_failed"}, 503
+        )
+    finally:
+        if ib is not None and hasattr(ib, "disconnect"):
+            try:
+                ib.disconnect()
+            except Exception as disconnect_exc:
+                print(
+                    "failed to disconnect IBKR quote sample client "
+                    f"(error_type={type(disconnect_exc).__name__})",
+                    flush=True,
+                )
 
 
 def _scheduler_job_identity_sha256() -> str | None:

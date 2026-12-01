@@ -17,6 +17,12 @@ This repository provides the `interactive_brokers_platform` package under `src/i
 - Must keep credentials in GitHub Secrets, cloud secret stores, or the broker-specific secret system, never in Git.
 - Should start with dry-run or paper mode before any live order path is enabled.
 
+## Read-only quote sampling
+
+`POST /quote-sample` accepts an optional `{"symbols": [...]}` body and returns per-symbol bid, ask, mid-relative spread (bps), `last_update_time`, the market-data type used for the row, and subscribe-to-first-usable-quote latency. It is read-only; missing, stale, crossed, or per-symbol failed quotes are reported per symbol. `last_update_time` is the SDK's local time when it last processed a ticker data packet (`ticker.time`), not an exchange quote timestamp; a quote is stale when that value is older than the threshold.
+
+The endpoint is paper-only: the configured IB Gateway mode and the runtime target execution mode must both be `paper`, the effective Gateway port must be a configured paper port (`4002` or `7497`; a live port such as `4001` or `7496` is refused), and `RUNTIME_TARGET_ENABLED` must not resolve true. `IBKR_DRY_RUN_ONLY` must not resolve false; when neither it nor `QSL_IBKR_DRY_RUN_ONLY` is set it defaults to true (dry-run), matching `resolve_dry_run_env`. Otherwise the endpoint refuses with 403/409.
+
 ## Direct vs snapshot-backed profiles
 
 Direct runtime profiles can usually run from market history or portfolio state. Snapshot-backed profiles need a current artifact bundle from the matching snapshot pipeline before this platform should execute them. The platform should not invent strategy eligibility; it should consume the status and artifacts published by the strategy and snapshot repositories.
