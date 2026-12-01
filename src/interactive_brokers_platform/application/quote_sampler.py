@@ -105,7 +105,7 @@ class QuoteSample:
 class _PendingQuote:
     contract: Any
     ticker: Any
-    subscribed_at: float
+    first_subscribed_at: float
     market_data_type: int
     ready_at: float | None = None
 
@@ -300,8 +300,9 @@ def fetch_quote_samples(
     ``cancelMktData`` are used.  All contracts are qualified and subscribed
     before the first poll, so a slow qualification for a later symbol cannot
     inflate an earlier symbol's latency.  Latency starts at that symbol's
-    ``reqMktData`` call and stops at the first usable two-sided quote, or at
-    the attempt deadline when no usable quote arrives.
+    first ``reqMktData`` call across market-data-type fallbacks and stops at
+    the first usable two-sided quote, or at the attempt deadline when no
+    usable quote arrives.
 
     Qualification is bounded by ``qualification_timeout_seconds`` per symbol
     inside one overall ``wait_seconds + qualification_timeout_seconds``
@@ -554,11 +555,13 @@ def _subscribe_symbols(
         attempt_contracts[symbol] = contracts[symbol]
         last_tickers[symbol] = ticker
         last_market_data_types[symbol] = data_type
-        first_subscribed.setdefault(symbol, subscribed_at)
+        # A later market-data-type fallback reuses the first subscription time
+        # so latency includes every earlier attempt, as unresolved rows do.
+        first_subscribed_at = first_subscribed.setdefault(symbol, subscribed_at)
         pending[symbol] = _PendingQuote(
             contract=contracts[symbol],
             ticker=ticker,
-            subscribed_at=subscribed_at,
+            first_subscribed_at=first_subscribed_at,
             market_data_type=data_type,
             ready_at=subscribed_at if ready else None,
         )
@@ -579,14 +582,14 @@ def _record_ready_quotes(
             results[symbol] = _sample_from_ticker(
                 symbol,
                 entry.ticker,
-                entry.ready_at - entry.subscribed_at,
+                entry.ready_at - entry.first_subscribed_at,
                 entry.market_data_type,
             )
         except Exception:
             results[symbol] = _error_sample(
                 symbol,
                 "quote_read_failed",
-                latency_ms=_elapsed_ms(entry.ready_at - entry.subscribed_at),
+                latency_ms=_elapsed_ms(entry.ready_at - entry.first_subscribed_at),
                 market_data_type=entry.market_data_type,
             )
         del pending[symbol]
@@ -619,7 +622,7 @@ def _poll_pending_quotes(
                 results[symbol] = _error_sample(
                     symbol,
                     "quote_read_failed",
-                    latency_ms=_elapsed_ms(clock() - entry.subscribed_at),
+                    latency_ms=_elapsed_ms(clock() - entry.first_subscribed_at),
                     market_data_type=entry.market_data_type,
                 )
                 del pending[symbol]
@@ -628,7 +631,7 @@ def _poll_pending_quotes(
                 results[symbol] = _sample_from_ticker(
                     symbol,
                     entry.ticker,
-                    clock() - entry.subscribed_at,
+                    clock() - entry.first_subscribed_at,
                     entry.market_data_type,
                 )
                 del pending[symbol]

@@ -911,6 +911,35 @@ def test_frozen_market_data_fallback_reports_the_serving_type():
     assert row["market_data_type"] == 4
 
 
+def test_latency_includes_earlier_market_data_type_attempts():
+    clock = FakeClock()
+    fake_ib = MarketDataTypeIB(clock, {4})
+
+    fetched = fetch_quote_samples(
+        fake_ib,
+        ("QQQ",),
+        clock=clock,
+        wait_seconds=3.0,
+        poll_interval_seconds=0.25,
+    )
+    payload = sample_quotes(
+        ("QQQ",),
+        quote_source=lambda _symbols: fetched,
+        now=NOW,
+        clock=lambda: 0.0,
+    )
+
+    # The empty delayed attempt consumes its full 750 ms window before the
+    # delayed-frozen subscription returns an immediately usable quote.
+    assert fake_ib.set_types == [3, 4, 1]
+    assert fake_ib.subscriptions == [("QQQ", 3), ("QQQ", 4)]
+    row = payload["quotes"][0]
+    assert row["status"] == "ok"
+    assert row["market_data_type"] == 4
+    assert row["latency_ms"] == 750.0
+    assert fetched["QQQ"].latency_ms == 750.0
+
+
 def test_market_data_type_is_reset_to_live_after_exhausting_the_fallback():
     clock = FakeClock()
     fake_ib = MarketDataTypeIB(clock, set())
