@@ -1026,7 +1026,695 @@ def _extend_unique(target: list[str], values: Iterable[str]) -> None:
             target.append(value)
 
 
-def plan_v2_paper_cycle(  # noqa: C901
+@dataclass(frozen=True)
+class _PreparedCycleInputs:
+    resolved_spec: V2PolicySpec
+    flow_list: list[ExternalCashFlow]
+    split_list: list[CorporateActionSplit]
+    parsed_shares: dict[str, int]
+    nav_s: float
+    ending_equity_usd: float
+    settled_cash_usd: float
+
+
+@dataclass(frozen=True)
+class _EvaluatedCycleContext:
+    hwm_update: FlowAdjustedHwmUpdate
+    scaling_decision: CapitalScalingDecision
+    decision_card_amounts: dict[str, float]
+    notices: list[str]
+    no_new_risk: bool
+    pause_new_money: bool
+    bucket_a_regime_risk_on: bool
+    portfolio_target: V2PortfolioTarget
+
+
+@dataclass(frozen=True)
+class _ResolvedTargetAllocation:
+    lambda_eff: float
+    full_target_weights: dict[str, float]
+    effective_target_weights: dict[str, float]
+    used_simplified_fallback: bool
+    full_deviation_pp: float
+    effective_deviation_pp: float
+    parsed_prices: dict[str, float]
+
+
+def _prepare_cycle_inputs(
+    *,
+    config: V2PaperServiceConfig,
+    prior_hwm_state: FlowAdjustedHwmState,
+    prior_net_deposits_usd: float,
+    ending_equity_usd: float,
+    settled_cash_usd: float,
+    current_shares: Mapping[str, int],
+    spec: V2PolicySpec | None,
+    spec_path: str | Path | None,
+    rebalance: bool,
+    flows: Iterable[ExternalCashFlow],
+    splits: Iterable[CorporateActionSplit],
+    session_ledger_navs: Sequence[float] | None,
+    order_type: str,
+    require_frozen_spec: bool,
+) -> tuple[_PreparedCycleInputs | None, V2PaperCyclePlan | None]:
+    config_errors = validate_v2_paper_service_config(config)
+    if config_errors:
+        return None, _empty_plan(
+            config,
+            config_errors,
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+    if not isinstance(prior_hwm_state, FlowAdjustedHwmState):
+        return None, _empty_plan(
+            config,
+            ("INVALID_PRIOR_HWM_STATE",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+    if not _is_zero_reserve(prior_hwm_state.external_reserve_h_usd):
+        return None, _empty_plan(
+            config,
+            ("EXTERNAL_RESERVE_H_MUST_BE_ZERO",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+
+    allow_draft = bool(
+        not require_frozen_spec
+        and config.dry_run_only
+        and config.allow_draft_spec_for_dry_run
+        and not config.paper_enabled
+    )
+    try:
+        resolved_spec = resolve_v2_paper_spec(
+            spec,
+            spec_path=spec_path,
+            allow_draft=allow_draft,
+        )
+    except V2SpecNotFrozenError:
+        return None, _empty_plan(
+            config,
+            ("V2_SPEC_NOT_FROZEN",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+    except V2PolicySpecError:
+        return None, _empty_plan(
+            config,
+            ("V2_POLICY_SPEC_ERROR",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+    except (OSError, ValueError):
+        return None, _empty_plan(
+            config,
+            ("V2_SPEC_LOAD_FAILED",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+
+    try:
+        flow_list = list(flows)
+        split_list = list(splits)
+    except TypeError:
+        return None, _empty_plan(
+            config,
+            ("INVALID_FLOWS_OR_SPLITS",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+    if not all(isinstance(flow, ExternalCashFlow) for flow in flow_list):
+        return None, _empty_plan(
+            config,
+            ("INVALID_CASH_FLOW_INPUT",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+    if not all(isinstance(split, CorporateActionSplit) for split in split_list):
+        return None, _empty_plan(
+            config,
+            ("INVALID_SPLIT_INPUT",),
+            ending_equity_usd=ending_equity_usd,
+            settled_cash_usd=settled_cash_usd,
+            rebalance=rebalance,
+        )
+
+    input_reasons: list[str] = []
+    if not _is_positive_finite_number(ending_equity_usd):
+        input_reasons.append("INVALID_ENDING_EQUITY_USD")
+    if not _is_non_negative_finite_number(settled_cash_usd):
+        input_reasons.append("INVALID_SETTLED_CASH_USD")
+    if not isinstance(order_type, str) or order_type not in {"market", "limit"}:
+        input_reasons.append("INVALID_ORDER_TYPE")
+    parsed_shares, share_reasons = _parse_current_shares(current_shares)
+    input_reasons.extend(share_reasons)
+    if input_reasons or parsed_shares is None:
+        return None, _empty_plan(
+            config,
+            input_reasons,
+            spec=resolved_spec,
+            ending_equity_usd=(
+                ending_equity_usd if _is_positive_finite_number(ending_equity_usd) else 0.0
+            ),
+            settled_cash_usd=(
+                settled_cash_usd if _is_non_negative_finite_number(settled_cash_usd) else 0.0
+            ),
+            rebalance=rebalance,
+        )
+
+    nav_s, nav_reasons = _nav_s_for_cycle(
+        spec=resolved_spec,
+        prior_net_deposits_usd=prior_net_deposits_usd,
+        flows=flow_list,
+        session_ledger_navs=session_ledger_navs,
+    )
+    if nav_s is None:
+        return None, _empty_plan(
+            config,
+            nav_reasons,
+            spec=resolved_spec,
+            ending_equity_usd=float(ending_equity_usd),
+            settled_cash_usd=float(settled_cash_usd),
+            rebalance=rebalance,
+        )
+
+    return (
+        _PreparedCycleInputs(
+            resolved_spec=resolved_spec,
+            flow_list=flow_list,
+            split_list=split_list,
+            parsed_shares=parsed_shares,
+            nav_s=nav_s,
+            ending_equity_usd=float(ending_equity_usd),
+            settled_cash_usd=float(settled_cash_usd),
+        ),
+        None,
+    )
+
+
+def _evaluate_hwm_scaling_and_signals(
+    *,
+    config: V2PaperServiceConfig,
+    prepared: _PreparedCycleInputs,
+    prior_hwm_state: FlowAdjustedHwmState,
+    prior_scaling_state: CapitalScalingState | None,
+    monthly_total_returns: Mapping[str, Iterable[float]],
+    spy_daily_closes: Iterable[float],
+    prior_regime_risk_on: bool,
+    rebalance: bool,
+    owner_confirmed: bool,
+    initial_peak_nav_s: float | None,
+) -> tuple[_EvaluatedCycleContext | None, V2PaperCyclePlan | None]:
+    resolved_spec = prepared.resolved_spec
+    scaling_cfg = resolved_spec.capital_scaling_config(config.risk_tier)
+    try:
+        hwm_update = advance_flow_adjusted_hwm(
+            prior_hwm_state,
+            ending_equity_usd=prepared.ending_equity_usd,
+            flows=prepared.flow_list,
+            splits=prepared.split_list,
+            tier_loss_budget_d=scaling_cfg.dd_budget,
+        )
+    except (TypeError, ValueError):
+        return None, _empty_plan(
+            config,
+            ("HWM_UPDATE_FAILED",),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+        )
+    if not hwm_update.ok:
+        return None, _empty_plan(
+            config,
+            hwm_update.fail_closed_reasons,
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=hwm_update,
+        )
+
+    if prior_scaling_state is None and not rebalance:
+        return None, _empty_plan(
+            config,
+            ("FIRST_SESSION_MUST_BE_REBALANCE",),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=hwm_update,
+        )
+    try:
+        scaling_decision = advance_capital_scaling(
+            prior_scaling_state,
+            config=scaling_cfg,
+            curve=resolved_spec.lambda_curve,
+            nav_s=prepared.nav_s,
+            twr_index=hwm_update.next_state.twr_index,
+            rebalance=rebalance,
+            owner_confirmed=owner_confirmed,
+            initial_peak_index=(
+                hwm_update.next_state.twr_peak_index
+                if prior_scaling_state is None
+                else None
+            ),
+            initial_peak_nav_s=(
+                initial_peak_nav_s
+                if initial_peak_nav_s is not None
+                else prepared.nav_s
+            )
+            if prior_scaling_state is None
+            else None,
+        )
+    except (TypeError, ValueError):
+        return None, _empty_plan(
+            config,
+            ("CAPITAL_SCALING_FAILED",),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=hwm_update,
+        )
+
+    decision_card_amounts = scaling_decision.card_amounts(prepared.ending_equity_usd)
+    notices: list[str] = []
+    if scaling_decision.action is RiskAction.YELLOW:
+        notices.append("OD12_YELLOW_ALERT")
+    no_new_risk = bool(
+        scaling_decision.action is RiskAction.NO_NEW_RISK
+        or scaling_decision.state.hold
+        or scaling_decision.lambda_eff is None
+    )
+    if no_new_risk:
+        notices.append("OD12_NO_NEW_RISK_NO_AUTO_LIQUIDATE")
+    pause_new_money = bool(
+        not no_new_risk
+        and (
+            scaling_decision.action is RiskAction.PAUSE_NEW_MONEY
+            or not scaling_decision.new_money_to_risk
+        )
+    )
+    if pause_new_money:
+        notices.append("OD12_PAUSE_NEW_MONEY_RISK_BUYS_PAUSED")
+
+    try:
+        bucket_a = compute_v2_bucket_a_target_weights(
+            monthly_total_returns=monthly_total_returns,
+            spy_daily_closes=spy_daily_closes,
+            prior_regime_risk_on=prior_regime_risk_on,
+            policy=resolved_spec.policy,
+        )
+    except (TypeError, ValueError):
+        return None, _empty_plan(
+            config,
+            ("V2_SIGNAL_EVALUATION_FAILED",),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=hwm_update,
+            scaling_decision=scaling_decision,
+            decision_card_amounts=decision_card_amounts,
+            notices=notices,
+        )
+    if not bucket_a.is_valid:
+        return None, _empty_plan(
+            config,
+            bucket_a.reason_codes,
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=hwm_update,
+            scaling_decision=scaling_decision,
+            decision_card_amounts=decision_card_amounts,
+            notices=notices,
+        )
+    try:
+        portfolio_target = compute_v2_portfolio_target_weights(
+            bucket_a=bucket_a,
+            bucket_b_symbol=resolved_spec.bucket_b_symbol,
+            bucket_b_weight=resolved_spec.bucket_b_weight,
+        )
+    except (TypeError, ValueError):
+        return None, _empty_plan(
+            config,
+            ("V2_PORTFOLIO_EVALUATION_FAILED",),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=hwm_update,
+            scaling_decision=scaling_decision,
+            decision_card_amounts=decision_card_amounts,
+            notices=notices,
+        )
+    if not portfolio_target.is_valid:
+        return None, _empty_plan(
+            config,
+            portfolio_target.reason_codes,
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=hwm_update,
+            scaling_decision=scaling_decision,
+            decision_card_amounts=decision_card_amounts,
+            notices=notices,
+            portfolio_target=portfolio_target,
+        )
+
+    return (
+        _EvaluatedCycleContext(
+            hwm_update=hwm_update,
+            scaling_decision=scaling_decision,
+            decision_card_amounts=decision_card_amounts,
+            notices=notices,
+            no_new_risk=no_new_risk,
+            pause_new_money=pause_new_money,
+            bucket_a_regime_risk_on=bucket_a.regime_risk_on,
+            portfolio_target=portfolio_target,
+        ),
+        None,
+    )
+
+
+def _resolve_effective_targets(
+    *,
+    config: V2PaperServiceConfig,
+    prepared: _PreparedCycleInputs,
+    evaluated: _EvaluatedCycleContext,
+    prices_usd: Mapping[str, float],
+    rebalance: bool,
+    cost_drift: ExecutionCostDriftReport | None,
+    twr_ladder: TwrCapitalLadderReport | None,
+    report_reasons: Sequence[str],
+) -> tuple[_ResolvedTargetAllocation | None, V2PaperCyclePlan | None]:
+    resolved_spec = prepared.resolved_spec
+    cash_proxy = resolved_spec.policy.cash_proxy
+    lambda_eff = float(evaluated.scaling_decision.lambda_eff)
+
+    full_target_weights: dict[str, float] = {}
+    for symbol, weight in evaluated.portfolio_target.target_weights.items():
+        full_target_weights[symbol] = full_target_weights.get(symbol, 0.0) + (
+            lambda_eff * float(weight)
+        )
+    full_target_weights[cash_proxy] = full_target_weights.get(cash_proxy, 0.0) + (
+        1.0 - lambda_eff
+    )
+    full_target_weights = {
+        symbol: weight
+        for symbol, weight in sorted(full_target_weights.items())
+        if weight > 0.0
+    }
+
+    simplified_candidates = [
+        resolved_spec.policy.core_equity[0][0],
+        resolved_spec.bucket_b_symbol,
+        cash_proxy,
+    ]
+    required_price_symbols = sorted(
+        set(full_target_weights)
+        | set(simplified_candidates)
+        | set(prepared.parsed_shares)
+        | {cash_proxy}
+    )
+    parsed_prices, price_reasons = _parse_prices(
+        prices_usd,
+        required_price_symbols,
+    )
+    if parsed_prices is None or price_reasons:
+        return None, _empty_plan(
+            config,
+            (*price_reasons, *report_reasons),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=evaluated.hwm_update,
+            scaling_decision=evaluated.scaling_decision,
+            decision_card_amounts=evaluated.decision_card_amounts,
+            portfolio_target=evaluated.portfolio_target,
+            lambda_eff=lambda_eff,
+            full_target_weights=full_target_weights,
+            cost_drift=cost_drift,
+            twr_ladder=twr_ladder,
+            notices=evaluated.notices,
+        )
+
+    try:
+        full_deviation_pp = compute_whole_share_deviation_pp(
+            prepared.ending_equity_usd,
+            full_target_weights,
+            parsed_prices,
+        )
+    except ValueError:
+        return None, _empty_plan(
+            config,
+            ("WHOLE_SHARE_DEVIATION_FAILED", *report_reasons),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=evaluated.hwm_update,
+            scaling_decision=evaluated.scaling_decision,
+            decision_card_amounts=evaluated.decision_card_amounts,
+            portfolio_target=evaluated.portfolio_target,
+            lambda_eff=lambda_eff,
+            full_target_weights=full_target_weights,
+            cost_drift=cost_drift,
+            twr_ladder=twr_ladder,
+            notices=evaluated.notices,
+        )
+
+    representability = resolved_spec.spec["whole_share_representability"]
+    raw_max_deviation = representability.get("max_deviation_pct_points")
+    if not _is_non_negative_finite_number(raw_max_deviation):
+        return None, _empty_plan(
+            config,
+            ("V2_SPEC_INVALID_MAX_DEVIATION", *report_reasons),
+            spec=resolved_spec,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
+            rebalance=rebalance,
+            hwm_update=evaluated.hwm_update,
+            scaling_decision=evaluated.scaling_decision,
+            decision_card_amounts=evaluated.decision_card_amounts,
+            portfolio_target=evaluated.portfolio_target,
+            lambda_eff=lambda_eff,
+            full_target_weights=full_target_weights,
+            cost_drift=cost_drift,
+            twr_ladder=twr_ladder,
+            notices=evaluated.notices,
+        )
+    max_deviation = float(raw_max_deviation)
+    effective_target_weights = full_target_weights
+    effective_deviation_pp = full_deviation_pp
+    used_simplified_fallback = False
+    if full_deviation_pp > max_deviation:
+        try:
+            effective_target_weights = build_v2_simplified_target_weights(
+                spec=resolved_spec,
+                regime_risk_on=evaluated.bucket_a_regime_risk_on,
+                lambda_eff=lambda_eff,
+            )
+            effective_deviation_pp = compute_whole_share_deviation_pp(
+                prepared.ending_equity_usd,
+                effective_target_weights,
+                parsed_prices,
+            )
+        except (V2PolicySpecError, ValueError):
+            return None, _empty_plan(
+                config,
+                ("WHOLE_SHARE_SIMPLIFIED_FALLBACK_FAILED", *report_reasons),
+                spec=resolved_spec,
+                ending_equity_usd=prepared.ending_equity_usd,
+                settled_cash_usd=prepared.settled_cash_usd,
+                nav_s=prepared.nav_s,
+                rebalance=rebalance,
+                hwm_update=evaluated.hwm_update,
+                scaling_decision=evaluated.scaling_decision,
+                decision_card_amounts=evaluated.decision_card_amounts,
+                portfolio_target=evaluated.portfolio_target,
+                lambda_eff=lambda_eff,
+                full_target_weights=full_target_weights,
+                full_deviation_pp=full_deviation_pp,
+                cost_drift=cost_drift,
+                twr_ladder=twr_ladder,
+                notices=evaluated.notices,
+            )
+        used_simplified_fallback = True
+        fallback_section = representability.get("simplified_fallback")
+        emit_notice = (
+            isinstance(fallback_section, Mapping)
+            and fallback_section.get("emit_console_notice") is True
+        )
+        if emit_notice:
+            evaluated.notices.append("WHOLE_SHARE_SIMPLIFIED_FALLBACK_ACTIVE")
+
+    return (
+        _ResolvedTargetAllocation(
+            lambda_eff=lambda_eff,
+            full_target_weights=full_target_weights,
+            effective_target_weights=effective_target_weights,
+            used_simplified_fallback=used_simplified_fallback,
+            full_deviation_pp=full_deviation_pp,
+            effective_deviation_pp=effective_deviation_pp,
+            parsed_prices=parsed_prices,
+        ),
+        None,
+    )
+
+
+def _compute_execution_prices(
+    *,
+    active_symbols: Sequence[str],
+    parsed_shares: Mapping[str, int],
+    gated_target: Mapping[str, int],
+    parsed_prices: Mapping[str, float],
+    quotes: Mapping[str, V2QuoteSnapshot] | None,
+    order_type: str,
+    max_half_spread_bps: float,
+) -> tuple[dict[str, float], dict[str, float], list[str]]:
+    buy_prices: dict[str, float] = dict(parsed_prices)
+    sell_prices: dict[str, float] = dict(parsed_prices)
+    limit_reasons: list[str] = []
+    if order_type == "limit":
+        buy_prices = {}
+        sell_prices = {}
+        for symbol in active_symbols:
+            current = parsed_shares.get(symbol, 0)
+            target = gated_target[symbol]
+            if target > current:
+                ask_price = _limit_price_from_quotes(quotes, symbol, "buy")
+                if ask_price is None:
+                    limit_reasons.append(f"MISSING_LIMIT_QUOTE_{symbol}")
+                else:
+                    buy_prices[symbol] = ask_price
+            elif target < current:
+                bid_price = _limit_price_from_quotes(quotes, symbol, "sell")
+                if bid_price is None:
+                    limit_reasons.append(f"MISSING_LIMIT_QUOTE_{symbol}")
+                else:
+                    sell_prices[symbol] = bid_price
+        # The settled-cash cap reads a price for every symbol, including
+        # no-trade sleeves; missing limit quotes are already failures above.
+        for symbol in active_symbols:
+            buy_prices.setdefault(symbol, parsed_prices[symbol])
+            sell_prices.setdefault(symbol, parsed_prices[symbol])
+    else:
+        # Budget market buys against at least the executable ask plus one
+        # half-spread collar allowance so settled-cash sizing cannot overshoot.
+        market_buy_allowance = 1.0 + (max_half_spread_bps / 10_000.0)
+        for symbol in active_symbols:
+            current = parsed_shares.get(symbol, 0)
+            if gated_target[symbol] > current:
+                ask_price = _limit_price_from_quotes(quotes, symbol, "buy")
+                base_buy_price = (
+                    max(parsed_prices[symbol], ask_price)
+                    if ask_price is not None
+                    else parsed_prices[symbol]
+                )
+                buy_prices[symbol] = base_buy_price * market_buy_allowance
+    return buy_prices, sell_prices, limit_reasons
+
+
+def _build_proposals_and_intents(
+    *,
+    config: V2PaperServiceConfig,
+    active_symbols: Sequence[str],
+    parsed_shares: Mapping[str, int],
+    raw_targets: Mapping[str, int],
+    final_target: Mapping[str, int],
+    parsed_prices: Mapping[str, float],
+    buy_prices: Mapping[str, float],
+    sell_prices: Mapping[str, float],
+    effective_target_weights: Mapping[str, float],
+    ending_equity_usd: float,
+    suppressed_by_od12: Mapping[str, bool],
+    suppressed_by_v7: Mapping[str, bool],
+    trimmed: Mapping[str, bool],
+    order_type: str,
+    limit_reasons: Sequence[str],
+) -> tuple[dict[str, V2PaperOrderProposal], list[OrderIntent]]:
+    proposals: dict[str, V2PaperOrderProposal] = {}
+    for symbol in active_symbols:
+        current = parsed_shares.get(symbol, 0)
+        final = final_target[symbol]
+        delta = final - current
+        price = parsed_prices[symbol]
+        # A limit buy actually costs the ask, not the reference price, so the
+        # proposal must use the same price map as the settled-cash cap.
+        execution_price = buy_prices[symbol] if delta > 0 else price
+        proposals[symbol] = V2PaperOrderProposal(
+            symbol=symbol,
+            current_shares=current,
+            raw_target_shares=raw_targets[symbol],
+            final_target_shares=final,
+            delta_shares=delta,
+            price_usd=price,
+            target_weight=float(effective_target_weights.get(symbol, 0.0)),
+            current_weight=(current * price) / ending_equity_usd,
+            estimated_notional_usd=abs(delta) * execution_price,
+            estimated_commission_usd=estimate_ibkr_commission_usd(
+                abs(delta),
+                execution_price,
+                pricing_plan=config.commission_schedule,
+            ),
+            suppressed_by_od12=suppressed_by_od12[symbol],
+            suppressed_by_v7=suppressed_by_v7[symbol],
+            trimmed_for_settled_cash=trimmed[symbol],
+        )
+
+    order_intents: list[OrderIntent] = []
+    if not limit_reasons:
+        sells = sorted(
+            symbol for symbol, proposal in proposals.items() if proposal.delta_shares < 0
+        )
+        buys = sorted(
+            symbol for symbol, proposal in proposals.items() if proposal.delta_shares > 0
+        )
+        for side, symbols in (("sell", sells), ("buy", buys)):
+            for symbol in symbols:
+                proposal = proposals[symbol]
+                limit_price = sell_prices[symbol] if side == "sell" else buy_prices[symbol]
+                order_intents.append(
+                    OrderIntent(
+                        symbol=symbol,
+                        side=side,
+                        quantity=float(abs(proposal.delta_shares)),
+                        order_type=order_type,
+                        limit_price=limit_price if order_type == "limit" else None,
+                        time_in_force="DAY",
+                        account_id=config.account_id,
+                    )
+                )
+    return proposals, order_intents
+
+
+def plan_v2_paper_cycle(
     *,
     config: V2PaperServiceConfig,
     prior_hwm_state: FlowAdjustedHwmState,
@@ -1063,298 +1751,43 @@ def plan_v2_paper_cycle(  # noqa: C901
             and not config.paper_enabled
         )
 
-    config_errors = validate_v2_paper_service_config(config)
-    if config_errors:
-        return _empty_plan(
-            config,
-            config_errors,
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-    if not isinstance(prior_hwm_state, FlowAdjustedHwmState):
-        return _empty_plan(
-            config,
-            ("INVALID_PRIOR_HWM_STATE",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-    if not _is_zero_reserve(prior_hwm_state.external_reserve_h_usd):
-        return _empty_plan(
-            config,
-            ("EXTERNAL_RESERVE_H_MUST_BE_ZERO",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-
-    allow_draft = bool(
-        not require_frozen_spec
-        and config.dry_run_only
-        and config.allow_draft_spec_for_dry_run
-        and not config.paper_enabled
-    )
-    try:
-        resolved_spec = resolve_v2_paper_spec(
-            spec,
-            spec_path=spec_path,
-            allow_draft=allow_draft,
-        )
-    except V2SpecNotFrozenError:
-        return _empty_plan(
-            config,
-            ("V2_SPEC_NOT_FROZEN",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-    except V2PolicySpecError:
-        return _empty_plan(
-            config,
-            ("V2_POLICY_SPEC_ERROR",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-    except (OSError, ValueError):
-        return _empty_plan(
-            config,
-            ("V2_SPEC_LOAD_FAILED",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-
-    try:
-        flow_list = list(flows)
-        split_list = list(splits)
-    except TypeError:
-        return _empty_plan(
-            config,
-            ("INVALID_FLOWS_OR_SPLITS",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-    if not all(isinstance(flow, ExternalCashFlow) for flow in flow_list):
-        return _empty_plan(
-            config,
-            ("INVALID_CASH_FLOW_INPUT",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-    if not all(isinstance(split, CorporateActionSplit) for split in split_list):
-        return _empty_plan(
-            config,
-            ("INVALID_SPLIT_INPUT",),
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
-            rebalance=rebalance,
-        )
-
-    input_reasons: list[str] = []
-    if not _is_positive_finite_number(ending_equity_usd):
-        input_reasons.append("INVALID_ENDING_EQUITY_USD")
-    if not _is_non_negative_finite_number(settled_cash_usd):
-        input_reasons.append("INVALID_SETTLED_CASH_USD")
-    if not isinstance(order_type, str) or order_type not in {"market", "limit"}:
-        input_reasons.append("INVALID_ORDER_TYPE")
-    parsed_shares, share_reasons = _parse_current_shares(current_shares)
-    input_reasons.extend(share_reasons)
-    if input_reasons:
-        return _empty_plan(
-            config,
-            input_reasons,
-            spec=resolved_spec,
-            ending_equity_usd=ending_equity_usd if _is_positive_finite_number(ending_equity_usd) else 0.0,
-            settled_cash_usd=settled_cash_usd if _is_non_negative_finite_number(settled_cash_usd) else 0.0,
-            rebalance=rebalance,
-        )
-
-    nav_s, nav_reasons = _nav_s_for_cycle(
-        spec=resolved_spec,
+    prepared, early_plan = _prepare_cycle_inputs(
+        config=config,
+        prior_hwm_state=prior_hwm_state,
         prior_net_deposits_usd=prior_net_deposits_usd,
-        flows=flow_list,
+        ending_equity_usd=ending_equity_usd,
+        settled_cash_usd=settled_cash_usd,
+        current_shares=current_shares,
+        spec=spec,
+        spec_path=spec_path,
+        rebalance=rebalance,
+        flows=flows,
+        splits=splits,
         session_ledger_navs=session_ledger_navs,
+        order_type=order_type,
+        require_frozen_spec=require_frozen_spec,
     )
-    if nav_s is None:
-        return _empty_plan(
-            config,
-            nav_reasons,
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            rebalance=rebalance,
-        )
+    if early_plan is not None or prepared is None:
+        assert early_plan is not None
+        return early_plan
 
-    scaling_cfg = resolved_spec.capital_scaling_config(config.risk_tier)
-    try:
-        hwm_update = advance_flow_adjusted_hwm(
-            prior_hwm_state,
-            ending_equity_usd=float(ending_equity_usd),
-            flows=flow_list,
-            splits=split_list,
-            tier_loss_budget_d=scaling_cfg.dd_budget,
-        )
-    except (TypeError, ValueError):
-        return _empty_plan(
-            config,
-            ("HWM_UPDATE_FAILED",),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-        )
-    if not hwm_update.ok:
-        return _empty_plan(
-            config,
-            hwm_update.fail_closed_reasons,
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-        )
-
-    if prior_scaling_state is None and not rebalance:
-        return _empty_plan(
-            config,
-            ("FIRST_SESSION_MUST_BE_REBALANCE",),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-        )
-    try:
-        scaling_decision = advance_capital_scaling(
-            prior_scaling_state,
-            config=scaling_cfg,
-            curve=resolved_spec.lambda_curve,
-            nav_s=nav_s,
-            twr_index=hwm_update.next_state.twr_index,
-            rebalance=rebalance,
-            owner_confirmed=owner_confirmed,
-            initial_peak_index=(
-                hwm_update.next_state.twr_peak_index
-                if prior_scaling_state is None
-                else None
-            ),
-            initial_peak_nav_s=(
-                initial_peak_nav_s if initial_peak_nav_s is not None else nav_s
-            )
-            if prior_scaling_state is None
-            else None,
-        )
-    except (TypeError, ValueError):
-        return _empty_plan(
-            config,
-            ("CAPITAL_SCALING_FAILED",),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-        )
-
-    decision_card_amounts = scaling_decision.card_amounts(float(ending_equity_usd))
-    notices: list[str] = []
-    if scaling_decision.action is RiskAction.YELLOW:
-        notices.append("OD12_YELLOW_ALERT")
-    no_new_risk = bool(
-        scaling_decision.action is RiskAction.NO_NEW_RISK
-        or scaling_decision.state.hold
-        or scaling_decision.lambda_eff is None
+    evaluated, early_plan = _evaluate_hwm_scaling_and_signals(
+        config=config,
+        prepared=prepared,
+        prior_hwm_state=prior_hwm_state,
+        prior_scaling_state=prior_scaling_state,
+        monthly_total_returns=monthly_total_returns,
+        spy_daily_closes=spy_daily_closes,
+        prior_regime_risk_on=prior_regime_risk_on,
+        rebalance=rebalance,
+        owner_confirmed=owner_confirmed,
+        initial_peak_nav_s=initial_peak_nav_s,
     )
-    if no_new_risk:
-        notices.append("OD12_NO_NEW_RISK_NO_AUTO_LIQUIDATE")
-    pause_new_money = bool(
-        not no_new_risk
-        and (
-            scaling_decision.action is RiskAction.PAUSE_NEW_MONEY
-            or not scaling_decision.new_money_to_risk
-        )
-    )
-    if pause_new_money:
-        notices.append("OD12_PAUSE_NEW_MONEY_RISK_BUYS_PAUSED")
+    if early_plan is not None or evaluated is None:
+        assert early_plan is not None
+        return early_plan
 
-    try:
-        bucket_a = compute_v2_bucket_a_target_weights(
-            monthly_total_returns=monthly_total_returns,
-            spy_daily_closes=spy_daily_closes,
-            prior_regime_risk_on=prior_regime_risk_on,
-            policy=resolved_spec.policy,
-        )
-    except (TypeError, ValueError):
-        return _empty_plan(
-            config,
-            ("V2_SIGNAL_EVALUATION_FAILED",),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            notices=notices,
-        )
-    if not bucket_a.is_valid:
-        return _empty_plan(
-            config,
-            bucket_a.reason_codes,
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            notices=notices,
-        )
-    try:
-        portfolio_target = compute_v2_portfolio_target_weights(
-            bucket_a=bucket_a,
-            bucket_b_symbol=resolved_spec.bucket_b_symbol,
-            bucket_b_weight=resolved_spec.bucket_b_weight,
-        )
-    except (TypeError, ValueError):
-        return _empty_plan(
-            config,
-            ("V2_PORTFOLIO_EVALUATION_FAILED",),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            notices=notices,
-        )
-    if not portfolio_target.is_valid:
-        return _empty_plan(
-            config,
-            portfolio_target.reason_codes,
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            notices=notices,
-            portfolio_target=portfolio_target,
-        )
-
+    resolved_spec = prepared.resolved_spec
     cash_proxy = resolved_spec.policy.cash_proxy
     cost_drift, twr_ladder, report_reasons = _optional_cycle_reports(
         fill_observations=fill_observations,
@@ -1362,194 +1795,50 @@ def plan_v2_paper_cycle(  # noqa: C901
         nav_observations=nav_observations,
     )
 
-    if not rebalance:
+    if not rebalance or evaluated.no_new_risk:
         return _empty_plan(
             config,
             report_reasons,
             spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
+            ending_equity_usd=prepared.ending_equity_usd,
+            settled_cash_usd=prepared.settled_cash_usd,
+            nav_s=prepared.nav_s,
             rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            portfolio_target=portfolio_target,
-            lambda_eff=None if no_new_risk else scaling_decision.lambda_eff,
-            projected_settled_cash_usd=float(settled_cash_usd),
+            hwm_update=evaluated.hwm_update,
+            scaling_decision=evaluated.scaling_decision,
+            decision_card_amounts=evaluated.decision_card_amounts,
+            portfolio_target=evaluated.portfolio_target,
+            lambda_eff=(
+                None
+                if evaluated.no_new_risk
+                else evaluated.scaling_decision.lambda_eff
+            ),
+            projected_settled_cash_usd=prepared.settled_cash_usd,
             cost_drift=cost_drift,
             twr_ladder=twr_ladder,
-            promotion_paused=no_new_risk
+            promotion_paused=evaluated.no_new_risk
             or bool(report_reasons)
             or bool(cost_drift is not None and cost_drift.pause_promotion),
-            notices=notices,
+            notices=evaluated.notices,
         )
 
-    if no_new_risk:
-        return _empty_plan(
-            config,
-            report_reasons,
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            portfolio_target=portfolio_target,
-            projected_settled_cash_usd=float(settled_cash_usd),
-            cost_drift=cost_drift,
-            twr_ladder=twr_ladder,
-            promotion_paused=True,
-            notices=notices,
-        )
-
-    lambda_eff = float(scaling_decision.lambda_eff)
-    full_target_weights: dict[str, float] = {}
-    for symbol, weight in portfolio_target.target_weights.items():
-        full_target_weights[symbol] = full_target_weights.get(symbol, 0.0) + (
-            lambda_eff * float(weight)
-        )
-    full_target_weights[cash_proxy] = full_target_weights.get(cash_proxy, 0.0) + (
-        1.0 - lambda_eff
+    allocation, early_plan = _resolve_effective_targets(
+        config=config,
+        prepared=prepared,
+        evaluated=evaluated,
+        prices_usd=prices_usd,
+        rebalance=rebalance,
+        cost_drift=cost_drift,
+        twr_ladder=twr_ladder,
+        report_reasons=report_reasons,
     )
-    full_target_weights = {
-        symbol: weight
-        for symbol, weight in sorted(full_target_weights.items())
-        if weight > 0.0
-    }
-
-    simplified_candidates = [
-        resolved_spec.policy.core_equity[0][0],
-        resolved_spec.bucket_b_symbol,
-        cash_proxy,
-    ]
-    required_price_symbols = sorted(
-        set(full_target_weights)
-        | set(simplified_candidates)
-        | set(parsed_shares)
-        | {cash_proxy}
-    )
-    parsed_prices, price_reasons = _parse_prices(
-        prices_usd,
-        required_price_symbols,
-    )
-    if parsed_prices is None or price_reasons:
-        return _empty_plan(
-            config,
-            (*price_reasons, *report_reasons),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            portfolio_target=portfolio_target,
-            lambda_eff=lambda_eff,
-            full_target_weights=full_target_weights,
-            cost_drift=cost_drift,
-            twr_ladder=twr_ladder,
-            notices=notices,
-        )
-
-    try:
-        full_deviation_pp = compute_whole_share_deviation_pp(
-            float(ending_equity_usd),
-            full_target_weights,
-            parsed_prices,
-        )
-    except ValueError:
-        return _empty_plan(
-            config,
-            ("WHOLE_SHARE_DEVIATION_FAILED", *report_reasons),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            portfolio_target=portfolio_target,
-            lambda_eff=lambda_eff,
-            full_target_weights=full_target_weights,
-            cost_drift=cost_drift,
-            twr_ladder=twr_ladder,
-            notices=notices,
-        )
-
-    representability = resolved_spec.spec["whole_share_representability"]
-    raw_max_deviation = representability.get("max_deviation_pct_points")
-    if not _is_non_negative_finite_number(raw_max_deviation):
-        return _empty_plan(
-            config,
-            ("V2_SPEC_INVALID_MAX_DEVIATION", *report_reasons),
-            spec=resolved_spec,
-            ending_equity_usd=float(ending_equity_usd),
-            settled_cash_usd=float(settled_cash_usd),
-            nav_s=nav_s,
-            rebalance=rebalance,
-            hwm_update=hwm_update,
-            scaling_decision=scaling_decision,
-            decision_card_amounts=decision_card_amounts,
-            portfolio_target=portfolio_target,
-            lambda_eff=lambda_eff,
-            full_target_weights=full_target_weights,
-            cost_drift=cost_drift,
-            twr_ladder=twr_ladder,
-            notices=notices,
-        )
-    max_deviation = float(raw_max_deviation)
-    effective_target_weights = full_target_weights
-    effective_deviation_pp = full_deviation_pp
-    used_simplified_fallback = False
-    if full_deviation_pp > max_deviation:
-        try:
-            effective_target_weights = build_v2_simplified_target_weights(
-                spec=resolved_spec,
-                regime_risk_on=bucket_a.regime_risk_on,
-                lambda_eff=lambda_eff,
-            )
-            effective_deviation_pp = compute_whole_share_deviation_pp(
-                float(ending_equity_usd),
-                effective_target_weights,
-                parsed_prices,
-            )
-        except (V2PolicySpecError, ValueError):
-            return _empty_plan(
-                config,
-                ("WHOLE_SHARE_SIMPLIFIED_FALLBACK_FAILED", *report_reasons),
-                spec=resolved_spec,
-                ending_equity_usd=float(ending_equity_usd),
-                settled_cash_usd=float(settled_cash_usd),
-                nav_s=nav_s,
-                rebalance=rebalance,
-                hwm_update=hwm_update,
-                scaling_decision=scaling_decision,
-                decision_card_amounts=decision_card_amounts,
-                portfolio_target=portfolio_target,
-                lambda_eff=lambda_eff,
-                full_target_weights=full_target_weights,
-                full_deviation_pp=full_deviation_pp,
-                cost_drift=cost_drift,
-                twr_ladder=twr_ladder,
-                notices=notices,
-            )
-        used_simplified_fallback = True
-        fallback_section = representability.get("simplified_fallback")
-        emit_notice = (
-            isinstance(fallback_section, Mapping)
-            and fallback_section.get("emit_console_notice") is True
-        )
-        if emit_notice:
-            notices.append("WHOLE_SHARE_SIMPLIFIED_FALLBACK_ACTIVE")
+    if early_plan is not None or allocation is None:
+        assert early_plan is not None
+        return early_plan
 
     active_symbols = sorted(
-        set(effective_target_weights)
-        | {symbol for symbol, quantity in parsed_shares.items() if quantity > 0}
+        set(allocation.effective_target_weights)
+        | {symbol for symbol, quantity in prepared.parsed_shares.items() if quantity > 0}
         | {cash_proxy}
     )
     v7_tripped, v7_reasons, half_spreads = evaluate_v2_spread_collar(
@@ -1560,162 +1849,94 @@ def plan_v2_paper_cycle(  # noqa: C901
 
     raw_targets: dict[str, int] = {}
     for symbol in active_symbols:
-        weight = effective_target_weights.get(symbol, 0.0)
+        weight = allocation.effective_target_weights.get(symbol, 0.0)
         if weight <= 0.0:
             raw_targets[symbol] = 0
             continue
         try:
             raw_targets[symbol] = int(
-                (
-                    Decimal(str(float(ending_equity_usd)))
-                    * Decimal(str(weight))
-                )
-                // Decimal(str(parsed_prices[symbol]))
+                (Decimal(str(prepared.ending_equity_usd)) * Decimal(str(weight)))
+                // Decimal(str(allocation.parsed_prices[symbol]))
             )
         except (InvalidOperation, ValueError):
             return _empty_plan(
                 config,
                 (f"INVALID_WHOLE_SHARE_TARGET_{symbol}", *report_reasons),
                 spec=resolved_spec,
-                ending_equity_usd=float(ending_equity_usd),
-                settled_cash_usd=float(settled_cash_usd),
-                nav_s=nav_s,
+                ending_equity_usd=prepared.ending_equity_usd,
+                settled_cash_usd=prepared.settled_cash_usd,
+                nav_s=prepared.nav_s,
                 rebalance=rebalance,
-                hwm_update=hwm_update,
-                scaling_decision=scaling_decision,
-                decision_card_amounts=decision_card_amounts,
-                portfolio_target=portfolio_target,
-                lambda_eff=lambda_eff,
-                full_target_weights=full_target_weights,
-                effective_target_weights=effective_target_weights,
-                used_simplified_fallback=used_simplified_fallback,
-                full_deviation_pp=full_deviation_pp,
-                effective_deviation_pp=effective_deviation_pp,
+                hwm_update=evaluated.hwm_update,
+                scaling_decision=evaluated.scaling_decision,
+                decision_card_amounts=evaluated.decision_card_amounts,
+                portfolio_target=evaluated.portfolio_target,
+                lambda_eff=allocation.lambda_eff,
+                full_target_weights=allocation.full_target_weights,
+                effective_target_weights=allocation.effective_target_weights,
+                used_simplified_fallback=allocation.used_simplified_fallback,
+                full_deviation_pp=allocation.full_deviation_pp,
+                effective_deviation_pp=allocation.effective_deviation_pp,
                 v7_spread_collar_tripped=v7_tripped,
                 v7_spread_reasons=v7_reasons,
                 half_spreads_bps=half_spreads,
                 cost_drift=cost_drift,
                 twr_ladder=twr_ladder,
-                notices=notices,
+                notices=evaluated.notices,
             )
 
     gated_target: dict[str, int] = {}
     suppressed_by_od12: dict[str, bool] = {}
     suppressed_by_v7: dict[str, bool] = {}
     for symbol in active_symbols:
-        current = parsed_shares.get(symbol, 0)
+        current = prepared.parsed_shares.get(symbol, 0)
         desired = raw_targets[symbol]
-        od12_blocked = pause_new_money and symbol != cash_proxy and desired > current
+        od12_blocked = (
+            evaluated.pause_new_money and symbol != cash_proxy and desired > current
+        )
         after_od12 = current if od12_blocked else desired
         v7_blocked = v7_tripped and after_od12 > current
-        after_v7 = current if v7_blocked else after_od12
         suppressed_by_od12[symbol] = od12_blocked
         suppressed_by_v7[symbol] = v7_blocked
-        gated_target[symbol] = after_v7
+        gated_target[symbol] = current if v7_blocked else after_od12
 
-    buy_prices: dict[str, float] = dict(parsed_prices)
-    sell_prices: dict[str, float] = dict(parsed_prices)
-    limit_reasons: list[str] = []
-    if order_type == "limit":
-        buy_prices = {}
-        sell_prices = {}
-        for symbol in active_symbols:
-            current = parsed_shares.get(symbol, 0)
-            target = gated_target[symbol]
-            if target > current:
-                ask_price = _limit_price_from_quotes(quotes, symbol, "buy")
-                if ask_price is None:
-                    limit_reasons.append(f"MISSING_LIMIT_QUOTE_{symbol}")
-                else:
-                    buy_prices[symbol] = ask_price
-            elif target < current:
-                bid_price = _limit_price_from_quotes(quotes, symbol, "sell")
-                if bid_price is None:
-                    limit_reasons.append(f"MISSING_LIMIT_QUOTE_{symbol}")
-                else:
-                    sell_prices[symbol] = bid_price
-        # The settled-cash cap reads a price for every symbol, including
-        # no-trade sleeves; missing limit quotes are already failures above.
-        for symbol in active_symbols:
-            buy_prices.setdefault(symbol, parsed_prices[symbol])
-            sell_prices.setdefault(symbol, parsed_prices[symbol])
-    else:
-        # Budget market buys against at least the executable ask plus one
-        # half-spread collar allowance so settled-cash sizing cannot overshoot.
-        market_buy_allowance = 1.0 + (config.max_half_spread_bps / 10_000.0)
-        for symbol in active_symbols:
-            current = parsed_shares.get(symbol, 0)
-            if gated_target[symbol] > current:
-                ask_price = _limit_price_from_quotes(quotes, symbol, "buy")
-                base_buy_price = (
-                    max(parsed_prices[symbol], ask_price)
-                    if ask_price is not None
-                    else parsed_prices[symbol]
-                )
-                buy_prices[symbol] = base_buy_price * market_buy_allowance
+    buy_prices, sell_prices, limit_reasons = _compute_execution_prices(
+        active_symbols=active_symbols,
+        parsed_shares=prepared.parsed_shares,
+        gated_target=gated_target,
+        parsed_prices=allocation.parsed_prices,
+        quotes=quotes,
+        order_type=order_type,
+        max_half_spread_bps=config.max_half_spread_bps,
+    )
 
     final_target, trimmed, projected_settled_cash = _apply_v2_settled_cash_cap(
         gated_target=gated_target,
-        current_shares=parsed_shares,
+        current_shares=prepared.parsed_shares,
         prices=buy_prices,
-        target_weights=effective_target_weights,
-        equity_usd=float(ending_equity_usd),
-        settled_cash_usd=float(settled_cash_usd),
+        target_weights=allocation.effective_target_weights,
+        equity_usd=prepared.ending_equity_usd,
+        settled_cash_usd=prepared.settled_cash_usd,
         pricing_plan=config.commission_schedule,
     )
 
-    proposals: dict[str, V2PaperOrderProposal] = {}
-    for symbol in active_symbols:
-        current = parsed_shares.get(symbol, 0)
-        final = final_target[symbol]
-        delta = final - current
-        price = parsed_prices[symbol]
-        # A limit buy actually costs the ask, not the reference price, so the
-        # proposal must use the same price map as the settled-cash cap.
-        execution_price = buy_prices[symbol] if delta > 0 else price
-        proposals[symbol] = V2PaperOrderProposal(
-            symbol=symbol,
-            current_shares=current,
-            raw_target_shares=raw_targets[symbol],
-            final_target_shares=final,
-            delta_shares=delta,
-            price_usd=price,
-            target_weight=float(effective_target_weights.get(symbol, 0.0)),
-            current_weight=(current * price) / float(ending_equity_usd),
-            estimated_notional_usd=abs(delta) * execution_price,
-            estimated_commission_usd=estimate_ibkr_commission_usd(
-                abs(delta),
-                execution_price,
-                pricing_plan=config.commission_schedule,
-            ),
-            suppressed_by_od12=suppressed_by_od12[symbol],
-            suppressed_by_v7=suppressed_by_v7[symbol],
-            trimmed_for_settled_cash=trimmed[symbol],
-        )
-
-    order_intents: list[OrderIntent] = []
-    if not limit_reasons:
-        sells = sorted(
-            symbol for symbol, proposal in proposals.items() if proposal.delta_shares < 0
-        )
-        buys = sorted(
-            symbol for symbol, proposal in proposals.items() if proposal.delta_shares > 0
-        )
-        for side, symbols in (("sell", sells), ("buy", buys)):
-            for symbol in symbols:
-                proposal = proposals[symbol]
-                limit_price = sell_prices[symbol] if side == "sell" else buy_prices[symbol]
-                order_intents.append(
-                    OrderIntent(
-                        symbol=symbol,
-                        side=side,
-                        quantity=float(abs(proposal.delta_shares)),
-                        order_type=order_type,
-                        limit_price=limit_price if order_type == "limit" else None,
-                        time_in_force="DAY",
-                        account_id=config.account_id,
-                    )
-                )
+    proposals, order_intents = _build_proposals_and_intents(
+        config=config,
+        active_symbols=active_symbols,
+        parsed_shares=prepared.parsed_shares,
+        raw_targets=raw_targets,
+        final_target=final_target,
+        parsed_prices=allocation.parsed_prices,
+        buy_prices=buy_prices,
+        sell_prices=sell_prices,
+        effective_target_weights=allocation.effective_target_weights,
+        ending_equity_usd=prepared.ending_equity_usd,
+        suppressed_by_od12=suppressed_by_od12,
+        suppressed_by_v7=suppressed_by_v7,
+        trimmed=trimmed,
+        order_type=order_type,
+        limit_reasons=limit_reasons,
+    )
 
     fail_closed_reasons = [*report_reasons, *limit_reasons]
     cost_drift_paused = bool(
@@ -1725,20 +1946,20 @@ def plan_v2_paper_cycle(  # noqa: C901
         config,
         fail_closed_reasons,
         spec=resolved_spec,
-        ending_equity_usd=float(ending_equity_usd),
-        settled_cash_usd=float(settled_cash_usd),
-        nav_s=nav_s,
+        ending_equity_usd=prepared.ending_equity_usd,
+        settled_cash_usd=prepared.settled_cash_usd,
+        nav_s=prepared.nav_s,
         rebalance=rebalance,
-        hwm_update=hwm_update,
-        scaling_decision=scaling_decision,
-        decision_card_amounts=decision_card_amounts,
-        portfolio_target=portfolio_target,
-        lambda_eff=lambda_eff,
-        full_target_weights=full_target_weights,
-        effective_target_weights=effective_target_weights,
-        used_simplified_fallback=used_simplified_fallback,
-        full_deviation_pp=full_deviation_pp,
-        effective_deviation_pp=effective_deviation_pp,
+        hwm_update=evaluated.hwm_update,
+        scaling_decision=evaluated.scaling_decision,
+        decision_card_amounts=evaluated.decision_card_amounts,
+        portfolio_target=evaluated.portfolio_target,
+        lambda_eff=allocation.lambda_eff,
+        full_target_weights=allocation.full_target_weights,
+        effective_target_weights=allocation.effective_target_weights,
+        used_simplified_fallback=allocation.used_simplified_fallback,
+        full_deviation_pp=allocation.full_deviation_pp,
+        effective_deviation_pp=allocation.effective_deviation_pp,
         v7_spread_collar_tripped=v7_tripped,
         v7_spread_reasons=v7_reasons,
         half_spreads_bps=half_spreads,
@@ -1751,7 +1972,7 @@ def plan_v2_paper_cycle(  # noqa: C901
         or cost_drift_paused
         or bool(limit_reasons)
         or v7_tripped,
-        notices=notices,
+        notices=evaluated.notices,
     )
 
 
@@ -1929,11 +2150,9 @@ def _validate_reused_guarded_port(
         )
     except ValueError:
         return None, ("V2_PAPER_CONFIG_INVALID",)
-    if getattr(guarded_port, "_config", None) != expected_guard_config:
+    if guarded_port.config != expected_guard_config:
         return None, ("GUARD_PORT_CONFIG_MISMATCH",)
-    if not isinstance(
-        getattr(guarded_port, "_inner_port", None), SessionGuardedExecutionPort
-    ):
+    if not isinstance(guarded_port.inner_port, SessionGuardedExecutionPort):
         return None, ("GUARD_PORT_MISSING_SESSION_GUARD",)
     return guarded_port, ()
 
