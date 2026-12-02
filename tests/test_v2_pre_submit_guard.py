@@ -1494,6 +1494,37 @@ def test_paper_sell_reserves_quantity_across_consecutive_submits_against_same_sn
     assert len(timeout_delegate.submitted) == 1
 
 
+def test_paper_sell_releases_reservation_on_definitive_session_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from quant_platform_kit.common import session_guarded_execution_port as session_guard
+
+    monkeypatch.setattr(session_guard, "datetime", datetime)
+    clock = _Clock(OUTSIDE_SESSION)
+    delegate = _Delegate()
+    guard = build_v2_guarded_execution_port(
+        delegate,
+        config=_paper_config(),
+        load_halt_marker=lambda: _clear_marker(clock.moment),
+        load_heartbeat_observations=lambda: _healthy_observations(clock.moment),
+        load_capital_scaling_decision=_loader(_no_new_risk_decision()),
+        load_paper_positions=lambda: PaperPositionSnapshot(
+            observed_at=clock.moment,
+            positions={"QQQ": 10.0},
+        ),
+        now=clock,
+    )
+    # After-hours sell is definitively refused before reaching the broker.
+    with pytest.raises(SessionGuardRejected):
+        guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert delegate.submitted == []
+
+    # Once regular market hours open, all 10 shares remain sellable.
+    clock.moment = NOW + timedelta(days=1)
+    guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert len(delegate.submitted) == 1
+
+
 def test_pilot_live_rechecks_v2_freshness_after_pilot_cap_io(tmp_path: Path) -> None:
     clock = _Clock(NOW)
     binding = _binding()

@@ -33,7 +33,7 @@ from quant_platform_kit.common.pilot_cap_guarded_execution_port import (
 )
 from quant_platform_kit.common.pilot_cap_state_store import FilePilotCapStateStore
 from quant_platform_kit.common.ports import ExecutionPort
-from quant_platform_kit.execution import SessionGuardedExecutionPort
+from quant_platform_kit.execution import SessionGuardedExecutionPort, SessionGuardRejected
 from quant_platform_kit.risk import broker_heartbeat, central_halt
 from quant_platform_kit.risk.broker_heartbeat import HeartbeatDecision, evaluate_broker_heartbeat
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision, RiskAction
@@ -655,24 +655,7 @@ class V2PreSubmitGuardedExecutionPort:
         if reasons:
             self._block(context.checked_at, symbol, side, reasons, context)
         if self._config.mode == "paper" and side == "sell":
-            # Re-check freshness and atomically reserve the sell quantity under
-            # lock so consecutive sells against a lagged snapshot cannot short.
-            reasons, reservation = self._paper_sell_check_and_reserve(
-                context, checked_order.quantity
-            )
-            if reasons:
-                self._block(context.checked_at, symbol, side, reasons, context)
-            self._last_decision = self._decision(True, context, ())
-            report = self._inner_port.submit_order(checked_order)
-            broker_order_id = getattr(report, "broker_order_id", None)
-            if (
-                reservation is not None
-                and isinstance(broker_order_id, str)
-                and broker_order_id.strip()
-            ):
-                with self._paper_sell_lock:
-                    reservation.broker_order_id = broker_order_id.strip()
-            return report
+            return self._submit_paper_sell(context, checked_order)
 
         reasons = self._recheck_freshness_before_delegate(context)
         if reasons:
@@ -686,6 +669,35 @@ class V2PreSubmitGuardedExecutionPort:
             finally:
                 self._active_context.context = None
         return self._inner_port.submit_order(checked_order)
+
+    def _submit_paper_sell(
+        self, context: _CheckContext, checked_order: OrderIntent
+    ) -> ExecutionReport:
+        reasons, reservation = self._paper_sell_check_and_reserve(
+            context, checked_order.quantity
+        )
+        if reasons:
+            self._block(context.checked_at, context.symbol, context.side, reasons, context)
+        self._last_decision = self._decision(True, context, ())
+        try:
+            report = self._inner_port.submit_order(checked_order)
+        except SessionGuardRejected:
+            # Definitively refused before broker submission: release this
+            # reservation while keeping unknown-outcome errors reserved.
+            if reservation is not None:
+                with self._paper_sell_lock:
+                    if reservation in self._paper_sell_reservations:
+                        self._paper_sell_reservations.remove(reservation)
+            raise
+        broker_order_id = getattr(report, "broker_order_id", None)
+        if (
+            reservation is not None
+            and isinstance(broker_order_id, str)
+            and broker_order_id.strip()
+        ):
+            with self._paper_sell_lock:
+                reservation.broker_order_id = broker_order_id.strip()
+        return report
 
     def cancel_order(self, order_id: str) -> Any:
         """Cancels never add risk; always delegate, even while submits block."""
