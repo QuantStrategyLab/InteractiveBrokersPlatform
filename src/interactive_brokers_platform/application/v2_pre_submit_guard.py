@@ -464,6 +464,15 @@ class PaperPositionSnapshot:
     observed_at: datetime
     positions: Mapping[str, float | Decimal]
     pending_sell_quantities: Mapping[str, float | Decimal] = field(default_factory=dict)
+    reconciled_order_ids: frozenset[str] = frozenset()
+
+
+@dataclass
+class _PaperSellReservation:
+    sent_at: datetime
+    symbol: str
+    quantity: Decimal
+    broker_order_id: str | None = None
 
 
 def _nonnegative_decimal(value: object) -> Decimal | None:
@@ -551,7 +560,7 @@ class V2PreSubmitGuardedExecutionPort:
         self._clock = now if now is not None else _utc_now
         self._last_decision: V2PreSubmitDecision | None = None
         self._paper_sell_lock = Lock()
-        self._paper_sell_reservations: list[tuple[datetime, str, Decimal]] = []
+        self._paper_sell_reservations: list[_PaperSellReservation] = []
         self._active_context = local()
 
         if config.mode == "pilot_live":
@@ -646,11 +655,22 @@ class V2PreSubmitGuardedExecutionPort:
         if self._config.mode == "paper" and side == "sell":
             # Re-check freshness and atomically reserve the sell quantity under
             # lock so consecutive sells against a lagged snapshot cannot short.
-            reasons = self._paper_sell_check_and_reserve(context, checked_order.quantity)
+            reasons, reservation = self._paper_sell_check_and_reserve(
+                context, checked_order.quantity
+            )
             if reasons:
                 self._block(context.checked_at, symbol, side, reasons, context)
             self._last_decision = self._decision(True, context, ())
-            return self._inner_port.submit_order(checked_order)
+            report = self._inner_port.submit_order(checked_order)
+            broker_order_id = getattr(report, "broker_order_id", None)
+            if (
+                reservation is not None
+                and isinstance(broker_order_id, str)
+                and broker_order_id.strip()
+            ):
+                with self._paper_sell_lock:
+                    reservation.broker_order_id = broker_order_id.strip()
+            return report
 
         reasons = self._recheck_freshness_before_delegate(context)
         if reasons:
@@ -790,50 +810,64 @@ class V2PreSubmitGuardedExecutionPort:
 
     def _paper_sell_check_and_reserve(
         self, context: _CheckContext, order_quantity: float | Decimal
-    ) -> tuple[str, ...]:
+    ) -> tuple[tuple[str, ...], _PaperSellReservation | None]:
         if self._load_paper_positions is None:
-            return ("PAPER_SELL_REDUCTION_UNPROVEN",)
+            return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
         try:
             snapshot = self._load_paper_positions()
         except Exception:
-            return ("PAPER_SELL_REDUCTION_UNPROVEN",)
+            return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
         context.checked_at = self._validated_now(context.symbol, context.side)
         if not isinstance(snapshot, PaperPositionSnapshot):
-            return ("PAPER_SELL_REDUCTION_UNPROVEN",)
+            return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
         if not self._paper_positions_fresh(snapshot, context.checked_at):
-            return ("PAPER_SELL_REDUCTION_UNPROVEN",)
+            return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
         if not isinstance(snapshot.positions, Mapping) or not isinstance(
             snapshot.pending_sell_quantities, Mapping
         ):
-            return ("PAPER_SELL_REDUCTION_UNPROVEN",)
+            return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
+        reconciled_ids = snapshot.reconciled_order_ids
+        if not isinstance(reconciled_ids, frozenset) or not all(
+            isinstance(item, str) for item in reconciled_ids
+        ):
+            return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
         held = _nonnegative_decimal(snapshot.positions.get(context.symbol, 0))
         pending_sell = _nonnegative_decimal(snapshot.pending_sell_quantities.get(context.symbol, 0))
         qty = _nonnegative_decimal(order_quantity)
         if held is None or pending_sell is None or qty is None or held <= 0 or qty <= 0:
-            return ("PAPER_SELL_REDUCTION_UNPROVEN",)
+            return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
         context.paper_positions = snapshot
         hold_window = self._config.paper_positions_max_age
         observed_utc = snapshot.observed_at.astimezone(timezone.utc)
         with self._paper_sell_lock:
             freshness_reasons = self._recheck_freshness_before_delegate(context)
             if freshness_reasons:
-                return freshness_reasons
+                return freshness_reasons, None
             active = [
                 entry
                 for entry in self._paper_sell_reservations
-                if entry[0] + hold_window > observed_utc
+                if entry.sent_at + hold_window > observed_utc
+                and not (
+                    entry.broker_order_id is not None
+                    and entry.broker_order_id in reconciled_ids
+                )
             ]
             self._paper_sell_reservations = active
             reserved = sum(
-                (amount for _, sym, amount in active if sym == context.symbol),
+                (entry.quantity for entry in active if entry.symbol == context.symbol),
                 Decimal("0"),
             )
             if qty > held - pending_sell - reserved:
-                return ("PAPER_SELL_REDUCTION_UNPROVEN",)
-            # Retain the reservation until a newer snapshot covers the hold
-            # window so ambiguous delegate outcomes cannot release it early.
-            self._paper_sell_reservations.append((context.checked_at, context.symbol, qty))
-        return ()
+                return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
+            # Retain unreconciled reservations until the broker snapshot
+            # explicitly includes broker_order_id or clears the hold window.
+            reservation = _PaperSellReservation(
+                sent_at=context.checked_at,
+                symbol=context.symbol,
+                quantity=qty,
+            )
+            self._paper_sell_reservations.append(reservation)
+        return (), reservation
 
     def _recheck_active_context_after_pilot_cap(self) -> None:
         context = getattr(self._active_context, "context", None)

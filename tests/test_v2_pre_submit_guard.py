@@ -215,6 +215,7 @@ class _Delegate:
             side=order.side,
             quantity=order.quantity,
             status="submitted",
+            broker_order_id=f"ord-{len(self.submitted)}",
         )
 
     def cancel_order(self, order_id: str) -> dict[str, str]:
@@ -1488,3 +1489,58 @@ def test_pilot_live_rechecks_v2_freshness_after_pilot_cap_io(tmp_path: Path) -> 
         guard.submit_order(_order("buy", symbol="QQQ", quantity=10.0, limit_price=100.0))
     assert any(code.startswith("BROKER_HEARTBEAT:STALE_SOURCE:") for code in exc.value.reason_codes)
     assert delegate.submitted == []
+
+
+def test_paper_sell_reconciled_snapshot_does_not_double_count_reservations() -> None:
+    clock = _Clock(NOW)
+    snapshot = PaperPositionSnapshot(
+        observed_at=NOW,
+        positions={"QQQ": 100.0},
+    )
+    delegate = _Delegate()
+    guard = V2PreSubmitGuardedExecutionPort(
+        delegate,
+        config=_paper_config(paper_positions_max_age=timedelta(minutes=2)),
+        load_halt_marker=lambda: _clear_marker(clock.moment),
+        load_heartbeat_observations=lambda: _healthy_observations(clock.moment),
+        load_capital_scaling_decision=_loader(_no_new_risk_decision()),
+        load_paper_positions=lambda: snapshot,
+        now=clock,
+    )
+
+    # First sell of 40/100 returns broker_order_id="ord-1".
+    first_report = guard.submit_order(_order("sell", symbol="QQQ", quantity=40.0))
+    assert first_report.broker_order_id == "ord-1"
+
+    # A fresh snapshot 10s later already reflects ord-1 in pending_sell_quantities.
+    # Remaining 60 must be sellable (not double-counted down to 20), while 61 blocks.
+    clock.moment = NOW + timedelta(seconds=10)
+    snapshot = PaperPositionSnapshot(
+        observed_at=clock.moment,
+        positions={"QQQ": 100.0},
+        pending_sell_quantities={"QQQ": 40.0},
+        reconciled_order_ids=frozenset({"ord-1"}),
+    )
+    with pytest.raises(V2PreSubmitBlocked) as over_exc:
+        guard.submit_order(_order("sell", symbol="QQQ", quantity=61.0))
+    assert over_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
+
+    second_report = guard.submit_order(_order("sell", symbol="QQQ", quantity=30.0))
+    assert second_report.broker_order_id == "ord-2"
+
+    # Another 10s later, ord-1 and ord-2 are both filled (positions reduced to 30).
+    # Remaining 30 must be sellable without double-counting ord-2.
+    clock.moment = NOW + timedelta(seconds=20)
+    snapshot = PaperPositionSnapshot(
+        observed_at=clock.moment,
+        positions={"QQQ": 30.0},
+        pending_sell_quantities={},
+        reconciled_order_ids=frozenset({"ord-1", "ord-2"}),
+    )
+    with pytest.raises(V2PreSubmitBlocked) as over_filled_exc:
+        guard.submit_order(_order("sell", symbol="QQQ", quantity=31.0))
+    assert over_filled_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
+
+    third_report = guard.submit_order(_order("sell", symbol="QQQ", quantity=30.0))
+    assert third_report.broker_order_id == "ord-3"
+    assert len(delegate.submitted) == 3
