@@ -933,10 +933,9 @@ class V2PreSubmitGuardedExecutionPort:
         self._last_decision = self._decision(True, context, ())
 
     def _recheck_freshness_before_delegate(self, context: _CheckContext) -> tuple[str, ...]:
-        """Re-check halt, heartbeat, and paper-position ages after all loaders finish."""
+        """Reload the central halt marker and re-check safety ages before delegation."""
 
-        context.checked_at = self._validated_now(context.symbol, context.side)
-        reasons = self._evaluate_halt(context, context.halt_marker)
+        reasons = self._halt_reasons(context)
         if reasons:
             return reasons
         reasons = self._evaluate_heartbeat(context, context.heartbeat_observations)

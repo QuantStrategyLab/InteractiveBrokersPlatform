@@ -1662,6 +1662,50 @@ def test_paper_sell_releases_exact_reservation_instance_under_concurrent_equal_s
     assert len(delegate.submitted) == 3
 
 
+def test_pilot_live_reloads_central_halt_before_downstream_delegation(
+    tmp_path: Path,
+) -> None:
+    clock = _Clock(NOW)
+    binding = _binding()
+    record = _record_json(binding, max_capital="10000.00", max_loss="1000.00")
+    store = build_pilot_cap_state_store(tmp_path / "pilot-halt.json")
+    halt_state = {"marker": _clear_marker(NOW)}
+
+    def facts_loader_that_flips_halt() -> PilotAccountFacts:
+        # Owner asserts central halt while pilot cap is loading account facts.
+        halt_state["marker"] = build_halt_marker(
+            halted=True,
+            reason="OWNER_HALT",
+            updated_at=NOW,
+        )
+        return _facts(observed_at=NOW, deployed=0.0, sellable={"QQQ": 100.0})
+
+    wiring = PilotLiveGuardWiring(
+        binding=binding,
+        delegate_account_id=PILOT_ACCOUNT,
+        trusted_record_digest=pilot_cap_record_digest(record),
+        load_record=_loader(record),
+        load_facts=facts_loader_that_flips_halt,
+        state_store=store,
+        max_facts_age=timedelta(minutes=2),
+        reservation_hold=timedelta(seconds=30),
+    )
+    delegate = _Delegate()
+    guard = V2PreSubmitGuardedExecutionPort(
+        delegate,
+        config=_pilot_config(),
+        load_halt_marker=lambda: halt_state["marker"],
+        load_heartbeat_observations=_loader(_healthy_observations(NOW)),
+        load_capital_scaling_decision=_loader(_normal_decision()),
+        pilot_wiring=wiring,
+        now=clock,
+    )
+    with pytest.raises(V2PreSubmitBlocked) as exc:
+        guard.submit_order(_order("buy", symbol="QQQ", quantity=10.0, limit_price=100.0))
+    assert exc.value.reason_codes == ("CENTRAL_HALT:OWNER_HALT",)
+    assert delegate.submitted == []
+
+
 def test_pilot_live_rechecks_v2_freshness_after_pilot_cap_io(tmp_path: Path) -> None:
     clock = _Clock(NOW)
     binding = _binding()
