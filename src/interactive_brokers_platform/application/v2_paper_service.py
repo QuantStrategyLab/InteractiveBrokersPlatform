@@ -1954,6 +1954,32 @@ _TERMINAL_UNFILLED_BUY_STATUSES = frozenset(
 )
 
 
+def _symbol_buy_group_cleared(
+    group: Sequence[_PaperBuyReservation],
+    *,
+    reconciled_order_ids: set[str],
+    snapshot_qty: float,
+    input_qty: int,
+) -> bool:
+    """Return True only when every reservation in a symbol group is reflected."""
+
+    if any(
+        r.broker_order_id is None or r.broker_order_id not in reconciled_order_ids
+        for r in group
+    ):
+        return False
+    frontier: int | None = None
+    for reservation in group:
+        effective_baseline = (
+            reservation.baseline_shares
+            if frontier is None
+            else max(reservation.baseline_shares, frontier)
+        )
+        frontier = effective_baseline + reservation.quantity
+    assert frontier is not None
+    return snapshot_qty >= frontier - 1e-9 and input_qty >= frontier
+
+
 def _is_definitive_unsubmitted_buy_rejection(report: object) -> bool:
     """Return True only when a report proves a buy was never submitted."""
 
@@ -2250,30 +2276,25 @@ class V2PaperExecutionRunner:
             if isinstance(sym, str) and isinstance(qty, int) and not isinstance(qty, bool):
                 normalized_shares[sym.strip().upper()] = qty
 
-        retained: list[_PaperBuyReservation] = []
-        frontier_by_symbol: dict[str, int] = {}
-        blocked_symbols: set[str] = set()
+        by_symbol: dict[str, list[_PaperBuyReservation]] = {}
         for reservation in self._buy_reservations:
-            symbol = reservation.symbol
-            prior_frontier = frontier_by_symbol.get(symbol)
-            if prior_frontier is not None and prior_frontier > reservation.baseline_shares:
-                reservation.baseline_shares = prior_frontier
-            if symbol in blocked_symbols:
-                retained.append(reservation)
-                continue
-            target_shares = reservation.baseline_shares + reservation.quantity
-            reconciled_and_reflected = (
-                reservation.broker_order_id is not None
-                and reservation.broker_order_id in self._buy_reconciled_order_ids
-                and snapshot_positions.get(symbol, 0.0) >= target_shares - 1e-9
-                and normalized_shares.get(symbol, 0) >= target_shares
+            by_symbol.setdefault(reservation.symbol, []).append(reservation)
+
+        cleared_symbols = {
+            symbol
+            for symbol, group in by_symbol.items()
+            if _symbol_buy_group_cleared(
+                group,
+                reconciled_order_ids=self._buy_reconciled_order_ids,
+                snapshot_qty=snapshot_positions.get(symbol, 0.0),
+                input_qty=normalized_shares.get(symbol, 0),
             )
-            if reconciled_and_reflected:
-                frontier_by_symbol[symbol] = target_shares
-            else:
-                blocked_symbols.add(symbol)
-                retained.append(reservation)
-        self._buy_reservations = retained
+        }
+        self._buy_reservations = [
+            reservation
+            for reservation in self._buy_reservations
+            if reservation.symbol not in cleared_symbols
+        ]
 
     def reconcile_terminal_buy_order(
         self,
@@ -2349,11 +2370,9 @@ class V2PaperExecutionRunner:
                 proposal.estimated_notional_usd + proposal.estimated_commission_usd
             )
             baseline_shares = proposal.current_shares
-            desired_delta = max(0, proposal.raw_target_shares - proposal.current_shares)
         else:
             order_cash = float(intent.quantity) * float(intent.limit_price or 0.0)
             baseline_shares = 0
-            desired_delta = intent_qty
 
         with self._buy_lock:
             if any(r.broker_order_id is None for r in self._buy_reservations):
@@ -2364,10 +2383,7 @@ class V2PaperExecutionRunner:
                 )
                 if total_reserved_cash + order_cash > cycle_settled_cash_usd + 1e-9:
                     return None, "INSUFFICIENT_UNRESERVED_SETTLED_CASH"
-            already_reserved = sum(
-                r.quantity for r in self._buy_reservations if r.symbol == symbol
-            )
-            if already_reserved > 0 and already_reserved + intent_qty > desired_delta:
+            if any(r.symbol == symbol for r in self._buy_reservations):
                 return None, "PENDING_BUY_RESERVATION_UNRECONCILED"
             reservation = _PaperBuyReservation(
                 symbol=symbol,

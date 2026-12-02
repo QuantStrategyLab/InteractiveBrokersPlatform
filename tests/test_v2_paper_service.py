@@ -2021,7 +2021,8 @@ def test_execution_runner_reconciles_overlapping_buys_cumulatively(
             broker_order_id="BUY-2",
         ),
     ]
-    # Only the first 5 shares filled while both IDs are visible to reconciliation.
+    # Only 5 shares filled while both IDs are visible: aggregate holdings cannot
+    # distinguish which order filled, so both reservations keep their identity.
     current_snapshot[0] = PaperPositionSnapshot(
         observed_at=NOW + timedelta(minutes=1),
         positions={"QQQ": 5.0},
@@ -2031,23 +2032,44 @@ def test_execution_runner_reconciles_overlapping_buys_cumulatively(
         10_000.0,
         current_shares={"QQQ": 5},
     )
-    assert len(runner._buy_reservations) == 1
-    assert runner._buy_reservations[0].broker_order_id == "BUY-2"
-    assert runner._buy_reservations[0].baseline_shares == 5
-    assert effective_after_first == pytest.approx(7_500.0)
+    assert len(runner._buy_reservations) == 2
+    assert effective_after_first == pytest.approx(5_000.0)
 
-    # Re-checking with the same 5 shares must NOT clear BUY-2 either.
+    # If BUY-1 then cancels unfilled (because BUY-2 was the one that filled),
+    # BUY-1 is still attributable and releasing it lets BUY-2 clear on the 5
+    # shares already held.
+    assert runner.reconcile_terminal_buy_order(
+        "BUY-1",
+        terminal_status="cancelled",
+        filled_quantity=0,
+    ) is True
     assert runner._effective_settled_cash_for_cycle(
         10_000.0,
         current_shares={"QQQ": 5},
-    ) == pytest.approx(7_500.0)
-    assert len(runner._buy_reservations) == 1
+    ) == pytest.approx(10_000.0)
+    assert runner._buy_reservations == []
 
-    # Once all 10 shares are reflected, BUY-2 clears cleanly.
+    # When both 5-share orders fill (10 shares total), both clear together.
+    runner._buy_reservations = [
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=5,
+            reserved_cash_usd=2_500.0,
+            baseline_shares=0,
+            broker_order_id="BUY-1B",
+        ),
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=5,
+            reserved_cash_usd=2_500.0,
+            baseline_shares=0,
+            broker_order_id="BUY-2B",
+        ),
+    ]
     current_snapshot[0] = PaperPositionSnapshot(
         observed_at=NOW + timedelta(minutes=2),
         positions={"QQQ": 10.0},
-        reconciled_order_ids=frozenset({"BUY-1", "BUY-2"}),
+        reconciled_order_ids=frozenset({"BUY-1B", "BUY-2B"}),
     )
     assert runner._effective_settled_cash_for_cycle(
         10_000.0,
