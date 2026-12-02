@@ -17,6 +17,12 @@ InteractiveBrokersPlatform 是 QuantStrategyLab 的 Interactive Brokers 多市�
 - 凭据必须放在 GitHub Secrets、云密钥系统或券商专用密钥系统中，不能提交到 Git。
 - 任何 live 下单路径启用前，都应先从 dry-run 或 paper mode 开始。
 
+## 只读报价采样
+
+`POST /quote-sample` 接受可选的 `{"symbols": [...]}` 请求体，并按 symbol 返回 bid、ask、相对 mid 的 spread（bps）、`last_update_time`、该行使用的行情类型，以及从订阅到首个可用报价的延迟。该入口只读；缺失、过期、交叉或单个 symbol 查询失败的报价都按 symbol 单独报告。`last_update_time` 是 SDK 最后一次处理该 ticker 数据包的本地时间（`ticker.time`），不是交易所报价时间；该值超过阈值即视为过期。
+
+该入口仅限 paper：配置的 IB Gateway 模式和 runtime target 的 execution mode 都必须是 `paper`，实际 Gateway 端口必须是配置的 paper 端口（`4002` 或 `7497`；`4001`、`7496` 等 live 端口会被拒绝），且 `RUNTIME_TARGET_ENABLED` 不能解析为 true。`IBKR_DRY_RUN_ONLY` 不能解析为 false；当它和 `QSL_IBKR_DRY_RUN_ONLY` 都未设置时默认为 true（dry-run），与 `resolve_dry_run_env` 一致。否则该入口返回 403/409 拒绝。
+
 ## 普通 profile 与 snapshot-backed profile
 
 普通 runtime profile 通常可以直接基于 market history 或 portfolio state 执行。Snapshot-backed profile 需要先从对应 snapshot pipeline 获取当前 artifact bundle，平台才应该执行。平台不应该自行判断策略资格，而应消费策略仓和 snapshot 仓发布的状态与产物。

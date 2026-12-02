@@ -190,6 +190,7 @@ from interactive_brokers_platform.application.http_routes import (
     _dispatch_local_monitor,
     _handle_monitor_dispatch,
     _handle_probe,
+    _handle_quote_sample,
     _handle_reconciliation,
     _handle_live_permission_probe,
     health_impl,
@@ -664,6 +665,12 @@ def handle_probe():
     if main.request.method != 'POST':
         return ('Method Not Allowed', 405)
     return main._route_with_runtime_error_fallback(main._handle_probe)
+
+@app.route('/quote-sample', methods=['POST'])
+def handle_quote_sample():
+    if main.request.method != 'POST':
+        return ('Method Not Allowed', 405)
+    return main._handle_quote_sample()
 
 @app.route('/settle', methods=['POST'])
 def handle_order_settlement():

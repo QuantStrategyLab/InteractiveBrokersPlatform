@@ -403,6 +403,15 @@ def test_cli_external_failures_are_redacted_and_never_publish(monkeypatch, capsy
         return subprocess.CompletedProcess(command, 1 if failure == "cloud" else 0,
             PRIVATE if failure == "cloud_json" else json.dumps(_metadata(expected)), PRIVATE)
 
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    # main([]) has no explicit clock and the synthetic listing is anchored to
+    # the fixture month, so pin the diagnostic clock instead of depending on
+    # the wall-clock month this suite happens to run in.
+    monkeypatch.setattr(diagnostic, "datetime", FixedDateTime)
     monkeypatch.setattr(publisher.subprocess, "run", fake_run)
     assert diagnostic.main([]) == 1
     captured = capsys.readouterr()
