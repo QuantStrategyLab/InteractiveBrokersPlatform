@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Rules for AI assistants and maintainers in `InteractiveBrokersPlatform`. Reusable PR governance lives in `Pigbibi/PrGovernance`.
+Rules for AI assistants and maintainers in `InteractiveBrokersPlatform`. Reusable PR governance lives in `CodeGovernanceLab/PrGovernance`.
 
 ## What this repository is
 

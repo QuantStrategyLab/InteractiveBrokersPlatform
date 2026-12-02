@@ -262,7 +262,7 @@ class WorkflowCommandBoundaryTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/engineering-governance.yml").read_text()
         self.assertRegex(
             workflow,
-            r"uses: Pigbibi/PrGovernance/pr-governance@[0-9a-f]{40}",
+            r"uses: CodeGovernanceLab/PrGovernance/pr-governance@[0-9a-f]{40}",
         )
         self.assertIn("mode: scan", workflow)
 
