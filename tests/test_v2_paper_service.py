@@ -1857,6 +1857,163 @@ def test_execute_reused_guard_invalid_config_fails_closed(
     assert "INVALID_MAX_HALF_SPREAD_BPS" in result.session_rejected_reasons
 
 
+def test_execution_runner_reserves_buys_across_repeated_cash_only_cycles(
+    frozen_spec_path: Path,
+) -> None:
+    delegate = _Delegate()
+    current_snapshot = [PaperPositionSnapshot(observed_at=NOW, positions={})]
+    runner = V2PaperExecutionRunner(
+        config=_active_config(),
+        delegate=delegate,
+        load_halt_marker=_loader(_clear_marker()),
+        load_heartbeat_observations=_loader(_healthy_observations()),
+        load_paper_positions=lambda: current_snapshot[0],
+        spec_path=frozen_spec_path,
+        now=_Clock(NOW),
+    )
+    cycle_params = {
+        "prior_hwm_state": _hwm(),
+        "prior_scaling_state": None,
+        "prior_net_deposits_usd": 50_000.0,
+        "ending_equity_usd": 50_000.0,
+        "settled_cash_usd": 50_000.0,
+        "monthly_total_returns": _returns(),
+        "spy_daily_closes": _spy_closes(),
+        "prior_regime_risk_on": True,
+        "prices_usd": _prices(),
+        "current_shares": {},
+        "quotes": _quotes(),
+    }
+    first = runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert first.ok is True
+    assert first.orders_placed > 0
+    first_order_count = len(delegate.submitted)
+    assert first_order_count == first.orders_placed
+
+    # Re-running against the same unreconciled cash-only snapshot must not duplicate buys.
+    second = runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert second.orders_placed == 0
+    assert len(delegate.submitted) == first_order_count
+
+    # Once a newer snapshot reconciles the submitted broker order IDs, reservations clear.
+    reconciled_ids = frozenset(
+        str(report.broker_order_id)
+        for report in first.submitted_reports
+        if report.broker_order_id
+    )
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=1),
+        positions={},
+        reconciled_order_ids=reconciled_ids,
+    )
+    assert runner._effective_settled_cash_for_cycle(50_000.0) == pytest.approx(50_000.0)
+    assert runner._buy_reservations == []
+
+
+def test_execution_runner_retains_unknown_buy_outcome_across_retry(
+    frozen_spec_path: Path,
+) -> None:
+    class _TimeoutOnceDelegate(_Delegate):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def submit_order(self, intent: OrderIntent) -> ExecutionReport:
+            self.calls += 1
+            if self.calls == 1:
+                raise TimeoutError("broker timeout after send")
+            return super().submit_order(intent)
+
+    delegate = _TimeoutOnceDelegate()
+    snapshot = PaperPositionSnapshot(observed_at=NOW, positions={})
+    runner = V2PaperExecutionRunner(
+        config=_active_config(),
+        delegate=delegate,
+        load_halt_marker=_loader(_clear_marker()),
+        load_heartbeat_observations=_loader(_healthy_observations()),
+        load_paper_positions=_loader(snapshot),
+        spec_path=frozen_spec_path,
+        now=_Clock(NOW),
+    )
+    cycle_params = {
+        "prior_hwm_state": _hwm(),
+        "prior_scaling_state": None,
+        "prior_net_deposits_usd": 50_000.0,
+        "ending_equity_usd": 50_000.0,
+        "settled_cash_usd": 50_000.0,
+        "monthly_total_returns": _returns(),
+        "spy_daily_closes": _spy_closes(),
+        "prior_regime_risk_on": True,
+        "prices_usd": _prices(),
+        "current_shares": {},
+        "quotes": _quotes(),
+    }
+    with pytest.raises(TimeoutError):
+        runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert delegate.calls == 1
+
+    retry = runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert retry.ok is False
+    assert retry.orders_placed == 0
+    assert "PENDING_UNKNOWN_BUY_OUTCOME" in retry.session_rejected_reasons
+    assert delegate.calls == 1
+
+
+def test_execute_allows_v7_filtered_sell_reductions(
+    frozen_spec_path: Path,
+) -> None:
+    wide_quotes = dict(_quotes())
+    wide_quotes["QQQ"] = V2QuoteSnapshot("QQQ", 500.0, 505.0)
+    snapshot = PaperPositionSnapshot(observed_at=NOW, positions={"SPY": 75.0})
+    result, delegate = _execute(
+        frozen_spec_path,
+        config=_active_config(),
+        current_shares={"SPY": 75},
+        quotes=wide_quotes,
+        paper_positions=snapshot,
+    )
+    assert result.plan.v7_spread_collar_tripped is True
+    assert result.plan.ok is False
+    assert result.plan.can_submit_orders is True
+    assert result.orders_placed == 1
+    assert len(delegate.submitted) == 1
+    assert delegate.submitted[0].side == "sell"
+    assert delegate.submitted[0].symbol == "SPY"
+    assert all(order.side == "sell" for order in delegate.submitted)
+
+
+def test_market_buy_budget_uses_ask_and_spread_allowance(
+    frozen_spec_path: Path,
+) -> None:
+    prices = dict(_prices())
+    prices["SCHD"] = 28.00
+    quotes = dict(_quotes())
+    quotes["SCHD"] = V2QuoteSnapshot("SCHD", 27.99, 28.02)
+    plan = _plan(
+        frozen_spec_path,
+        config=_config(),
+        ending_equity_usd=50_000.0,
+        settled_cash_usd=28.28,
+        prices_usd=prices,
+        current_shares={},
+        quotes=quotes,
+        order_type="market",
+    )
+    assert plan.ok is True
+    assert plan.proposals["SCHD"].delta_shares == 0
+    total_ask_cost = sum(
+        intent.quantity * quotes[intent.symbol].ask_usd
+        + estimate_ibkr_commission_usd(
+            int(intent.quantity),
+            quotes[intent.symbol].ask_usd,
+            pricing_plan="PRO_TIERED",
+        )
+        for intent in plan.order_intents
+        if intent.side == "buy"
+    )
+    assert total_ask_cost <= 28.28 + 1e-9
+
+
 def test_execution_runner_dry_run_never_requires_delegate(
     frozen_spec_path: Path,
 ) -> None:

@@ -20,6 +20,7 @@ from decimal import Decimal, InvalidOperation
 import math
 from pathlib import Path
 import re
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -63,6 +64,7 @@ from quant_platform_kit.risk.capital_scaling import (
 )
 
 from interactive_brokers_platform.application.v2_pre_submit_guard import (
+    PaperPositionSnapshot,
     V2PreSubmitBlocked,
     V2PreSubmitDecision,
     V2PreSubmitGuardConfig,
@@ -629,6 +631,21 @@ class V2PaperCyclePlan:
             and not self.fail_closed_reasons
             and not self.v7_spread_collar_tripped
         )
+
+    @property
+    def can_submit_orders(self) -> bool:
+        """Whether retained order intents may be submitted through HB1.
+
+        When V7 trips, buys are already suppressed and only risk-reducing sells
+        remain in ``order_intents``; those reductions stay eligible for
+        submission as long as configuration and non-V7 safety checks passed.
+        """
+
+        if not self.config_valid or self.fail_closed_reasons or not self.order_intents:
+            return False
+        if self.v7_spread_collar_tripped:
+            return all(intent.side == "sell" for intent in self.order_intents)
+        return True
 
 
 @dataclass(frozen=True)
@@ -1622,6 +1639,20 @@ def plan_v2_paper_cycle(  # noqa: C901
         for symbol in active_symbols:
             buy_prices.setdefault(symbol, parsed_prices[symbol])
             sell_prices.setdefault(symbol, parsed_prices[symbol])
+    else:
+        # Budget market buys against at least the executable ask plus one
+        # half-spread collar allowance so settled-cash sizing cannot overshoot.
+        market_buy_allowance = 1.0 + (config.max_half_spread_bps / 10_000.0)
+        for symbol in active_symbols:
+            current = parsed_shares.get(symbol, 0)
+            if gated_target[symbol] > current:
+                ask_price = _limit_price_from_quotes(quotes, symbol, "buy")
+                base_buy_price = (
+                    max(parsed_prices[symbol], ask_price)
+                    if ask_price is not None
+                    else parsed_prices[symbol]
+                )
+                buy_prices[symbol] = base_buy_price * market_buy_allowance
 
     final_target, trimmed, projected_settled_cash = _apply_v2_settled_cash_cap(
         gated_target=gated_target,
@@ -1907,6 +1938,16 @@ def _validate_reused_guarded_port(
     return guarded_port, ()
 
 
+@dataclass(eq=False)
+class _PaperBuyReservation:
+    """In-flight, submitted, or unknown-outcome buy reservation owned by a runner."""
+
+    symbol: str
+    quantity: int
+    reserved_cash_usd: float
+    broker_order_id: str | None = None
+
+
 def _submit_planned_cycle(  # noqa: C901
     *,
     plan: V2PaperCyclePlan,
@@ -1921,6 +1962,7 @@ def _submit_planned_cycle(  # noqa: C901
     calendar_name: str,
     timezone_name: str,
     now: Callable[[], datetime] | None,
+    buy_tracker: V2PaperExecutionRunner | None = None,
 ) -> V2PaperCycleExecutionResult:
     """Submit one already-planned cycle through the persistent or fresh guard."""
 
@@ -1942,7 +1984,7 @@ def _submit_planned_cycle(  # noqa: C901
                 ok=False,
             )
 
-    if not plan.ok or not plan.order_intents:
+    if not plan.can_submit_orders:
         return _empty_execution_result(plan)
 
     if port is None:
@@ -2003,18 +2045,40 @@ def _submit_planned_cycle(  # noqa: C901
     blocked_decisions: list[V2PreSubmitDecision] = []
     session_rejected_reasons: list[str] = []
     for intent in plan.order_intents:
+        buy_reservation: _PaperBuyReservation | None = None
+        if buy_tracker is not None and intent.side == "buy":
+            buy_reservation, buy_reject = buy_tracker._reserve_buy_intent(
+                intent=intent,
+                plan=plan,
+            )
+            if buy_reject is not None:
+                session_rejected_reasons.append(buy_reject)
+                break
         try:
             report = port.submit_order(intent)
         except V2PreSubmitBlocked as exc:
+            if buy_tracker is not None and buy_reservation is not None:
+                buy_tracker._release_buy_reservation(buy_reservation)
             blocked_decisions.append(exc.decision)
             break
         except SessionGuardRejected as exc:
+            if buy_tracker is not None and buy_reservation is not None:
+                buy_tracker._release_buy_reservation(buy_reservation)
             session_rejected_reasons.append(exc.reason)
             break
         status_norm = str(getattr(report, "status", "") or "").strip().lower()
+        broker_order_id = str(getattr(report, "broker_order_id", "") or "").strip() or None
+        filled_qty = float(getattr(report, "filled_quantity", 0.0) or 0.0)
         if status_norm not in _ACCEPTED_ORDER_STATUSES:
+            if buy_tracker is not None and buy_reservation is not None:
+                if broker_order_id is None and filled_qty <= 0.0:
+                    buy_tracker._release_buy_reservation(buy_reservation)
+                else:
+                    buy_tracker._attach_buy_order_id(buy_reservation, broker_order_id)
             rejected_reports.append(report)
             break
+        if buy_tracker is not None and buy_reservation is not None:
+            buy_tracker._attach_buy_order_id(buy_reservation, broker_order_id)
         submitted_reports.append(report)
 
     orders_placed = len(submitted_reports)
@@ -2040,8 +2104,9 @@ class V2PaperExecutionRunner:
     """Run consecutive paper cycles behind one persistent HB1 guard.
 
     The runner plans every cycle from fresh inputs but keeps the guard that owns
-    the unsettled sell reservations and paper-position watermark, so a repeated
-    call against an unchanged snapshot cannot oversell.
+    the unsettled sell reservations and paper-position watermark, plus its own
+    cross-cycle buy reservations and cash obligations, so a repeated call
+    against an unchanged snapshot cannot oversell or duplicate buys.
     """
 
     def __init__(
@@ -2075,6 +2140,10 @@ class V2PaperExecutionRunner:
         self._latest_scaling_decision: CapitalScalingDecision | None = None
         self._resolved_spec: V2PolicySpec | None = None
         self._guarded_port: V2PreSubmitGuardedExecutionPort | None = None
+        self._buy_lock = threading.Lock()
+        self._buy_reservations: list[_PaperBuyReservation] = []
+        self._buy_snapshot_watermark: datetime | None = None
+        self._buy_reconciled_order_ids: set[str] = set()
 
         if config.dry_run_only:
             return
@@ -2118,6 +2187,86 @@ class V2PaperExecutionRunner:
     def _get_scaling_decision(self) -> CapitalScalingDecision | None:
         return self._latest_scaling_decision
 
+    def _reconcile_buy_reservations_locked(self) -> None:
+        if self._load_paper_positions is None:
+            return
+        try:
+            snapshot = self._load_paper_positions()
+        except Exception:
+            return
+        if not isinstance(snapshot, PaperPositionSnapshot):
+            return
+        if (
+            self._buy_snapshot_watermark is not None
+            and snapshot.observed_at < self._buy_snapshot_watermark
+        ):
+            return
+        self._buy_snapshot_watermark = snapshot.observed_at
+        self._buy_reconciled_order_ids.update(snapshot.reconciled_order_ids)
+        self._buy_reservations = [
+            reservation
+            for reservation in self._buy_reservations
+            if reservation.broker_order_id is None
+            or reservation.broker_order_id not in self._buy_reconciled_order_ids
+        ]
+
+    def _effective_settled_cash_for_cycle(self, settled_cash_usd: float) -> float:
+        with self._buy_lock:
+            self._reconcile_buy_reservations_locked()
+            reserved_cash = sum(r.reserved_cash_usd for r in self._buy_reservations)
+        if not _is_non_negative_finite_number(settled_cash_usd):
+            return settled_cash_usd
+        return max(0.0, float(settled_cash_usd) - reserved_cash)
+
+    def _reserve_buy_intent(
+        self,
+        *,
+        intent: OrderIntent,
+        plan: V2PaperCyclePlan,
+    ) -> tuple[_PaperBuyReservation | None, str | None]:
+        symbol = str(intent.symbol).strip().upper()
+        intent_qty = int(round(float(intent.quantity)))
+        proposal = plan.proposals.get(symbol)
+        if proposal is not None:
+            order_cash = (
+                proposal.estimated_notional_usd + proposal.estimated_commission_usd
+            )
+            desired_delta = max(0, proposal.raw_target_shares - proposal.current_shares)
+        else:
+            order_cash = float(intent.quantity) * float(intent.limit_price or 0.0)
+            desired_delta = intent_qty
+
+        with self._buy_lock:
+            if any(r.broker_order_id is None for r in self._buy_reservations):
+                return None, "PENDING_UNKNOWN_BUY_OUTCOME"
+            already_reserved = sum(
+                r.quantity for r in self._buy_reservations if r.symbol == symbol
+            )
+            if already_reserved > 0 and already_reserved + intent_qty > desired_delta:
+                return None, "PENDING_BUY_RESERVATION_UNRECONCILED"
+            reservation = _PaperBuyReservation(
+                symbol=symbol,
+                quantity=intent_qty,
+                reserved_cash_usd=order_cash,
+                broker_order_id=None,
+            )
+            self._buy_reservations.append(reservation)
+            return reservation, None
+
+    def _release_buy_reservation(self, reservation: _PaperBuyReservation) -> None:
+        with self._buy_lock:
+            self._buy_reservations = [
+                item for item in self._buy_reservations if item is not reservation
+            ]
+
+    def _attach_buy_order_id(
+        self,
+        reservation: _PaperBuyReservation,
+        broker_order_id: str | None,
+    ) -> None:
+        with self._buy_lock:
+            reservation.broker_order_id = broker_order_id
+
     def run_cycle(  # noqa: C901
         self,
         *,
@@ -2148,13 +2297,18 @@ class V2PaperExecutionRunner:
 
         plan_spec = self._resolved_spec if self._resolved_spec is not None else self._spec
         plan_spec_path = None if self._resolved_spec is not None else self._spec_path
+        effective_settled_cash = (
+            settled_cash_usd
+            if self._config.dry_run_only
+            else self._effective_settled_cash_for_cycle(settled_cash_usd)
+        )
         plan = plan_v2_paper_cycle(
             config=self._config,
             prior_hwm_state=prior_hwm_state,
             prior_scaling_state=prior_scaling_state,
             prior_net_deposits_usd=prior_net_deposits_usd,
             ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=settled_cash_usd,
+            settled_cash_usd=effective_settled_cash,
             monthly_total_returns=monthly_total_returns,
             spy_daily_closes=spy_daily_closes,
             prior_regime_risk_on=prior_regime_risk_on,
@@ -2189,6 +2343,7 @@ class V2PaperExecutionRunner:
             calendar_name=self._calendar_name,
             timezone_name=self._timezone_name,
             now=self._now,
+            buy_tracker=None if self._config.dry_run_only else self,
         )
 
 
