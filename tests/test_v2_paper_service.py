@@ -1959,6 +1959,72 @@ def test_execution_runner_retains_unknown_buy_outcome_across_retry(
     assert delegate.calls == 1
 
 
+def test_execution_runner_serializes_overlapping_cycles_and_enforces_cash_budget(
+    frozen_spec_path: Path,
+) -> None:
+    import threading
+
+    started_first = threading.Event()
+    release_first = threading.Event()
+
+    class _SlowFirstDelegate(_Delegate):
+        def submit_order(self, intent: OrderIntent) -> ExecutionReport:
+            if not started_first.is_set():
+                started_first.set()
+                release_first.wait(timeout=2.0)
+            return super().submit_order(intent)
+
+    delegate = _SlowFirstDelegate()
+    snapshot = PaperPositionSnapshot(observed_at=NOW, positions={})
+    runner = V2PaperExecutionRunner(
+        config=_active_config(),
+        delegate=delegate,
+        load_halt_marker=_loader(_clear_marker()),
+        load_heartbeat_observations=_loader(_healthy_observations()),
+        load_paper_positions=_loader(snapshot),
+        spec_path=frozen_spec_path,
+        now=_Clock(NOW),
+    )
+    cycle_params = {
+        "prior_hwm_state": _hwm(),
+        "prior_scaling_state": None,
+        "prior_net_deposits_usd": 50_000.0,
+        "ending_equity_usd": 50_000.0,
+        "settled_cash_usd": 1_000.0,
+        "monthly_total_returns": _returns(),
+        "spy_daily_closes": _spy_closes(),
+        "prior_regime_risk_on": True,
+        "prices_usd": _prices(),
+        "current_shares": {},
+        "quotes": _quotes(),
+    }
+    placed_counts: list[int] = []
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            placed_counts.append(runner.run_cycle(**cycle_params).orders_placed)  # type: ignore[arg-type]
+        except BaseException as exc:  # pragma: no cover - defensive
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_run)
+    t2 = threading.Thread(target=_run)
+    t1.start()
+    assert started_first.wait(timeout=2.0)
+    t2.start()
+    release_first.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors
+    assert len(placed_counts) == 2
+    total_reserved_cash = sum(r.reserved_cash_usd for r in runner._buy_reservations)
+    assert total_reserved_cash <= 1_000.0 + 1e-9
+    placed_counts.sort()
+    assert placed_counts[0] == 0
+    assert placed_counts[1] > 0
+
+
 def test_execute_allows_v7_filtered_sell_reductions(
     frozen_spec_path: Path,
 ) -> None:

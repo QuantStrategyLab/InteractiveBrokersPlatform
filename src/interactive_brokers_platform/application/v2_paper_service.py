@@ -1963,6 +1963,7 @@ def _submit_planned_cycle(  # noqa: C901
     timezone_name: str,
     now: Callable[[], datetime] | None,
     buy_tracker: V2PaperExecutionRunner | None = None,
+    cycle_settled_cash_usd: float | None = None,
 ) -> V2PaperCycleExecutionResult:
     """Submit one already-planned cycle through the persistent or fresh guard."""
 
@@ -2050,6 +2051,7 @@ def _submit_planned_cycle(  # noqa: C901
             buy_reservation, buy_reject = buy_tracker._reserve_buy_intent(
                 intent=intent,
                 plan=plan,
+                cycle_settled_cash_usd=cycle_settled_cash_usd,
             )
             if buy_reject is not None:
                 session_rejected_reasons.append(buy_reject)
@@ -2140,6 +2142,7 @@ class V2PaperExecutionRunner:
         self._latest_scaling_decision: CapitalScalingDecision | None = None
         self._resolved_spec: V2PolicySpec | None = None
         self._guarded_port: V2PreSubmitGuardedExecutionPort | None = None
+        self._cycle_lock = threading.Lock()
         self._buy_lock = threading.Lock()
         self._buy_reservations: list[_PaperBuyReservation] = []
         self._buy_snapshot_watermark: datetime | None = None
@@ -2223,6 +2226,7 @@ class V2PaperExecutionRunner:
         *,
         intent: OrderIntent,
         plan: V2PaperCyclePlan,
+        cycle_settled_cash_usd: float | None = None,
     ) -> tuple[_PaperBuyReservation | None, str | None]:
         symbol = str(intent.symbol).strip().upper()
         intent_qty = int(round(float(intent.quantity)))
@@ -2239,6 +2243,12 @@ class V2PaperExecutionRunner:
         with self._buy_lock:
             if any(r.broker_order_id is None for r in self._buy_reservations):
                 return None, "PENDING_UNKNOWN_BUY_OUTCOME"
+            if cycle_settled_cash_usd is not None:
+                total_reserved_cash = sum(
+                    r.reserved_cash_usd for r in self._buy_reservations
+                )
+                if total_reserved_cash + order_cash > cycle_settled_cash_usd + 1e-9:
+                    return None, "INSUFFICIENT_UNRESERVED_SETTLED_CASH"
             already_reserved = sum(
                 r.quantity for r in self._buy_reservations if r.symbol == symbol
             )
@@ -2295,56 +2305,67 @@ class V2PaperExecutionRunner:
     ) -> V2PaperCycleExecutionResult:
         """Plan one cycle, refresh the guard decision, then submit it."""
 
-        plan_spec = self._resolved_spec if self._resolved_spec is not None else self._spec
-        plan_spec_path = None if self._resolved_spec is not None else self._spec_path
-        effective_settled_cash = (
-            settled_cash_usd
-            if self._config.dry_run_only
-            else self._effective_settled_cash_for_cycle(settled_cash_usd)
-        )
-        plan = plan_v2_paper_cycle(
-            config=self._config,
-            prior_hwm_state=prior_hwm_state,
-            prior_scaling_state=prior_scaling_state,
-            prior_net_deposits_usd=prior_net_deposits_usd,
-            ending_equity_usd=ending_equity_usd,
-            settled_cash_usd=effective_settled_cash,
-            monthly_total_returns=monthly_total_returns,
-            spy_daily_closes=spy_daily_closes,
-            prior_regime_risk_on=prior_regime_risk_on,
-            prices_usd=prices_usd,
-            current_shares=current_shares,
-            quotes=quotes,
-            spec=plan_spec,
-            spec_path=plan_spec_path,
-            rebalance=rebalance,
-            owner_confirmed=owner_confirmed,
-            flows=flows,
-            splits=splits,
-            initial_peak_nav_s=initial_peak_nav_s,
-            session_ledger_navs=session_ledger_navs,
-            order_type=order_type,
-            fill_observations=fill_observations,
-            cost_drift_config=cost_drift_config,
-            nav_observations=nav_observations,
-            require_frozen_spec=require_frozen_spec,
-        )
-        self._latest_scaling_decision = plan.scaling_decision
-        return _submit_planned_cycle(
-            plan=plan,
-            config=self._config,
-            delegate=self._delegate,
-            load_halt_marker=self._load_halt_marker,
-            load_heartbeat_observations=self._load_heartbeat_observations,
-            load_paper_positions=self._load_paper_positions,
-            guarded_port=self._guarded_port,
-            spec=self._resolved_spec,
-            spec_path=None if self._resolved_spec is not None else self._spec_path,
-            calendar_name=self._calendar_name,
-            timezone_name=self._timezone_name,
-            now=self._now,
-            buy_tracker=None if self._config.dry_run_only else self,
-        )
+        with self._cycle_lock:
+            plan_spec = (
+                self._resolved_spec if self._resolved_spec is not None else self._spec
+            )
+            plan_spec_path = (
+                None if self._resolved_spec is not None else self._spec_path
+            )
+            effective_settled_cash = (
+                settled_cash_usd
+                if self._config.dry_run_only
+                else self._effective_settled_cash_for_cycle(settled_cash_usd)
+            )
+            plan = plan_v2_paper_cycle(
+                config=self._config,
+                prior_hwm_state=prior_hwm_state,
+                prior_scaling_state=prior_scaling_state,
+                prior_net_deposits_usd=prior_net_deposits_usd,
+                ending_equity_usd=ending_equity_usd,
+                settled_cash_usd=effective_settled_cash,
+                monthly_total_returns=monthly_total_returns,
+                spy_daily_closes=spy_daily_closes,
+                prior_regime_risk_on=prior_regime_risk_on,
+                prices_usd=prices_usd,
+                current_shares=current_shares,
+                quotes=quotes,
+                spec=plan_spec,
+                spec_path=plan_spec_path,
+                rebalance=rebalance,
+                owner_confirmed=owner_confirmed,
+                flows=flows,
+                splits=splits,
+                initial_peak_nav_s=initial_peak_nav_s,
+                session_ledger_navs=session_ledger_navs,
+                order_type=order_type,
+                fill_observations=fill_observations,
+                cost_drift_config=cost_drift_config,
+                nav_observations=nav_observations,
+                require_frozen_spec=require_frozen_spec,
+            )
+            self._latest_scaling_decision = plan.scaling_decision
+            return _submit_planned_cycle(
+                plan=plan,
+                config=self._config,
+                delegate=self._delegate,
+                load_halt_marker=self._load_halt_marker,
+                load_heartbeat_observations=self._load_heartbeat_observations,
+                load_paper_positions=self._load_paper_positions,
+                guarded_port=self._guarded_port,
+                spec=self._resolved_spec,
+                spec_path=None if self._resolved_spec is not None else self._spec_path,
+                calendar_name=self._calendar_name,
+                timezone_name=self._timezone_name,
+                now=self._now,
+                buy_tracker=None if self._config.dry_run_only else self,
+                cycle_settled_cash_usd=(
+                    None
+                    if self._config.dry_run_only
+                    or not _is_non_negative_finite_number(settled_cash_usd)
+                    else float(settled_cash_usd)
+                ),
+            )
 
 
 __all__ = (
