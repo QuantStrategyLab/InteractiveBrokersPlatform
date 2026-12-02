@@ -1445,13 +1445,53 @@ def test_paper_sell_reserves_quantity_across_consecutive_submits_against_same_sn
     assert second_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
     assert len(delegate.submitted) == 1
 
-    # Once a reconciled snapshot is newer than the hold window, prior
-    # reservation clears on the same guard instance and remaining shares sell.
+    # Even after paper_positions_max_age elapses, a snapshot that does NOT
+    # explicitly reconcile ord-1 must NOT drop the reservation.
     later = NOW + timedelta(minutes=3)
     clock.moment = later
-    snapshot = PaperPositionSnapshot(observed_at=later, positions={"QQQ": 4.0})
+    snapshot = PaperPositionSnapshot(observed_at=later, positions={"QQQ": 10.0})
+    with pytest.raises(V2PreSubmitBlocked) as unreconciled_exc:
+        guard.submit_order(_order("sell", symbol="QQQ", quantity=4.0))
+    assert unreconciled_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
+    assert len(delegate.submitted) == 1
+
+    # Once the broker snapshot explicitly reconciles ord-1, remaining shares sell.
+    snapshot = PaperPositionSnapshot(
+        observed_at=later,
+        positions={"QQQ": 4.0},
+        reconciled_order_ids=frozenset({"ord-1"}),
+    )
     guard.submit_order(_order("sell", symbol="QQQ", quantity=4.0))
     assert len(delegate.submitted) == 2
+
+    # Unknown-outcome submission (delegate raises before returning an order ID)
+    # retains its reservation permanently rather than expiring on snapshot age.
+    class _TimeoutDelegate(_Delegate):
+        def submit_order(self, order: OrderIntent) -> ExecutionReport:
+            self.submitted.append(order)
+            raise TimeoutError("broker ack timed out")
+
+    clock_u = _Clock(NOW)
+    snap_u = PaperPositionSnapshot(observed_at=NOW, positions={"QQQ": 10.0})
+    timeout_delegate = _TimeoutDelegate()
+    guard_u = V2PreSubmitGuardedExecutionPort(
+        timeout_delegate,
+        config=_paper_config(paper_positions_max_age=timedelta(minutes=2)),
+        load_halt_marker=lambda: _clear_marker(clock_u.moment),
+        load_heartbeat_observations=lambda: _healthy_observations(clock_u.moment),
+        load_capital_scaling_decision=_loader(_no_new_risk_decision()),
+        load_paper_positions=lambda: snap_u,
+        now=clock_u,
+    )
+    with pytest.raises(TimeoutError):
+        guard_u.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+
+    clock_u.moment = NOW + timedelta(minutes=10)
+    snap_u = PaperPositionSnapshot(observed_at=clock_u.moment, positions={"QQQ": 10.0})
+    with pytest.raises(V2PreSubmitBlocked) as unknown_exc:
+        guard_u.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert unknown_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
+    assert len(timeout_delegate.submitted) == 1
 
 
 def test_pilot_live_rechecks_v2_freshness_after_pilot_cap_io(tmp_path: Path) -> None:

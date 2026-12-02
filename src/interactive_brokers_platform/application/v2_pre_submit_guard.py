@@ -839,7 +839,6 @@ class V2PreSubmitGuardedExecutionPort:
         if held is None or pending_sell is None or qty is None or held <= 0 or qty <= 0:
             return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
         context.paper_positions = snapshot
-        hold_window = self._config.paper_positions_max_age
         observed_utc = snapshot.observed_at.astimezone(timezone.utc)
         with self._paper_sell_lock:
             freshness_reasons = self._recheck_freshness_before_delegate(context)
@@ -853,11 +852,13 @@ class V2PreSubmitGuardedExecutionPort:
                     and not self._paper_reconciled_ids.issubset(reconciled_ids)
                 ):
                     return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
+            # Retain every in-flight or unknown-outcome reservation until the
+            # snapshot explicitly reconciles its broker_order_id; snapshot age
+            # alone never proves an earlier submission did not execute.
             active = [
                 entry
                 for entry in self._paper_sell_reservations
-                if entry.sent_at + hold_window > observed_utc
-                and not (
+                if not (
                     entry.broker_order_id is not None
                     and entry.broker_order_id in reconciled_ids
                 )
@@ -878,8 +879,6 @@ class V2PreSubmitGuardedExecutionPort:
             else:
                 self._paper_reconciled_ids.update(reconciled_ids)
             self._paper_sell_reservations = active
-            # Retain unreconciled reservations until the broker snapshot
-            # explicitly includes broker_order_id or clears the hold window.
             reservation = _PaperSellReservation(
                 sent_at=context.checked_at,
                 symbol=context.symbol,
