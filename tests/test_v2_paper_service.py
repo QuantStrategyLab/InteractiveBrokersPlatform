@@ -2084,6 +2084,48 @@ def test_execution_runner_reconciles_overlapping_buys_cumulatively(
     ) == pytest.approx(10_000.0)
     assert runner._buy_reservations == []
 
+    # Reverse-order reconciliation: if BUY-6 appears in reconciled_order_ids
+    # before BUY-5, neither clears prematurely and BUY-5's baseline is untouched;
+    # once both reconcile at 8 shares, both clear cleanly.
+    runner._buy_reservations = [
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=5,
+            reserved_cash_usd=2_500.0,
+            baseline_shares=0,
+            broker_order_id="BUY-5",
+        ),
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=3,
+            reserved_cash_usd=1_500.0,
+            baseline_shares=2,
+            broker_order_id="BUY-6",
+        ),
+    ]
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=4),
+        positions={"QQQ": 5.0},
+        reconciled_order_ids=frozenset({"BUY-6"}),
+    )
+    assert runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        current_shares={"QQQ": 5},
+    ) == pytest.approx(6_000.0)
+    assert len(runner._buy_reservations) == 2
+    assert runner._buy_reservations[0].baseline_shares == 0
+
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=5),
+        positions={"QQQ": 8.0},
+        reconciled_order_ids=frozenset({"BUY-5", "BUY-6"}),
+    )
+    assert runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        current_shares={"QQQ": 8},
+    ) == pytest.approx(10_000.0)
+    assert runner._buy_reservations == []
+
 
 def test_execution_runner_reconciles_cancelled_buy_terminal_outcome(
     frozen_spec_path: Path,

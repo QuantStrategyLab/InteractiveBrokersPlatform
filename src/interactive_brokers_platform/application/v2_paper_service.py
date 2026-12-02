@@ -2252,31 +2252,27 @@ class V2PaperExecutionRunner:
 
         retained: list[_PaperBuyReservation] = []
         frontier_by_symbol: dict[str, int] = {}
+        blocked_symbols: set[str] = set()
         for reservation in self._buy_reservations:
-            prior_frontier = frontier_by_symbol.get(reservation.symbol)
-            effective_baseline = (
-                reservation.baseline_shares
-                if prior_frontier is None
-                else max(reservation.baseline_shares, prior_frontier)
-            )
-            target_shares = effective_baseline + reservation.quantity
+            symbol = reservation.symbol
+            prior_frontier = frontier_by_symbol.get(symbol)
+            if prior_frontier is not None and prior_frontier > reservation.baseline_shares:
+                reservation.baseline_shares = prior_frontier
+            if symbol in blocked_symbols:
+                retained.append(reservation)
+                continue
+            target_shares = reservation.baseline_shares + reservation.quantity
             reconciled_and_reflected = (
                 reservation.broker_order_id is not None
                 and reservation.broker_order_id in self._buy_reconciled_order_ids
-                and snapshot_positions.get(reservation.symbol, 0.0) >= target_shares - 1e-9
-                and normalized_shares.get(reservation.symbol, 0) >= target_shares
+                and snapshot_positions.get(symbol, 0.0) >= target_shares - 1e-9
+                and normalized_shares.get(symbol, 0) >= target_shares
             )
             if reconciled_and_reflected:
-                frontier_by_symbol[reservation.symbol] = target_shares
+                frontier_by_symbol[symbol] = target_shares
             else:
+                blocked_symbols.add(symbol)
                 retained.append(reservation)
-        # Advance baseline_shares to the cleared holdings frontier so the same
-        # fill cannot clear another reservation on a subsequent cycle without
-        # double-counting partial fills already included in later baselines.
-        for reservation in retained:
-            frontier = frontier_by_symbol.get(reservation.symbol)
-            if frontier is not None and frontier > reservation.baseline_shares:
-                reservation.baseline_shares = frontier
         self._buy_reservations = retained
 
     def reconcile_terminal_buy_order(
