@@ -1987,6 +1987,127 @@ def test_execution_runner_retains_buy_reservation_on_indeterminate_status(
     assert delegate.calls == 1
 
 
+def test_execution_runner_reconciles_overlapping_buys_cumulatively(
+    frozen_spec_path: Path,
+) -> None:
+    from interactive_brokers_platform.application.v2_paper_service import (
+        _PaperBuyReservation,
+    )
+
+    delegate = _Delegate()
+    current_snapshot = [PaperPositionSnapshot(observed_at=NOW, positions={})]
+    runner = V2PaperExecutionRunner(
+        config=_active_config(),
+        delegate=delegate,
+        load_halt_marker=_loader(_clear_marker()),
+        load_heartbeat_observations=_loader(_healthy_observations()),
+        load_paper_positions=lambda: current_snapshot[0],
+        spec_path=frozen_spec_path,
+        now=_Clock(NOW),
+    )
+    runner._buy_reservations = [
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=5,
+            reserved_cash_usd=2_500.0,
+            baseline_shares=0,
+            broker_order_id="BUY-1",
+        ),
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=5,
+            reserved_cash_usd=2_500.0,
+            baseline_shares=0,
+            broker_order_id="BUY-2",
+        ),
+    ]
+    # Only the first 5 shares filled while both IDs are visible to reconciliation.
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=1),
+        positions={"QQQ": 5.0},
+        reconciled_order_ids=frozenset({"BUY-1", "BUY-2"}),
+    )
+    effective_after_first = runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        current_shares={"QQQ": 5},
+    )
+    assert len(runner._buy_reservations) == 1
+    assert runner._buy_reservations[0].broker_order_id == "BUY-2"
+    assert runner._buy_reservations[0].baseline_shares == 5
+    assert effective_after_first == pytest.approx(7_500.0)
+
+    # Re-checking with the same 5 shares must NOT clear BUY-2 either.
+    assert runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        current_shares={"QQQ": 5},
+    ) == pytest.approx(7_500.0)
+    assert len(runner._buy_reservations) == 1
+
+    # Once all 10 shares are reflected, BUY-2 clears cleanly.
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=2),
+        positions={"QQQ": 10.0},
+        reconciled_order_ids=frozenset({"BUY-1", "BUY-2"}),
+    )
+    assert runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        current_shares={"QQQ": 10},
+    ) == pytest.approx(10_000.0)
+    assert runner._buy_reservations == []
+
+
+def test_execution_runner_reconciles_cancelled_buy_terminal_outcome(
+    frozen_spec_path: Path,
+) -> None:
+    delegate = _Delegate()
+    snapshot = PaperPositionSnapshot(observed_at=NOW, positions={})
+    runner = V2PaperExecutionRunner(
+        config=_active_config(),
+        delegate=delegate,
+        load_halt_marker=_loader(_clear_marker()),
+        load_heartbeat_observations=_loader(_healthy_observations()),
+        load_paper_positions=_loader(snapshot),
+        spec_path=frozen_spec_path,
+        now=_Clock(NOW),
+    )
+    cycle_params = {
+        "prior_hwm_state": _hwm(),
+        "prior_scaling_state": None,
+        "prior_net_deposits_usd": 50_000.0,
+        "ending_equity_usd": 50_000.0,
+        "settled_cash_usd": 50_000.0,
+        "monthly_total_returns": _returns(),
+        "spy_daily_closes": _spy_closes(),
+        "prior_regime_risk_on": True,
+        "prices_usd": _prices(),
+        "current_shares": {},
+        "quotes": _quotes(),
+    }
+    first = runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert first.orders_placed > 0
+    order_ids = [
+        str(report.broker_order_id)
+        for report in first.submitted_reports
+        if report.broker_order_id
+    ]
+    assert order_ids
+
+    with pytest.raises(ValueError, match="NON_TERMINAL_BUY_STATUS"):
+        runner.reconcile_terminal_buy_order(order_ids[0], terminal_status="submitted")
+
+    for order_id in order_ids:
+        assert runner.reconcile_terminal_buy_order(
+            order_id,
+            terminal_status="cancelled",
+            filled_quantity=0,
+        ) is True
+    assert runner._buy_reservations == []
+    assert runner._effective_settled_cash_for_cycle(
+        50_000.0,
+        current_shares={},
+    ) == pytest.approx(50_000.0)
+
+
 def test_execution_runner_retains_unknown_buy_outcome_across_retry(
     frozen_spec_path: Path,
 ) -> None:

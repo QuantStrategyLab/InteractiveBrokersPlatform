@@ -1949,6 +1949,11 @@ class _PaperBuyReservation:
     broker_order_id: str | None = None
 
 
+_TERMINAL_UNFILLED_BUY_STATUSES = frozenset(
+    {"cancelled", "canceled", "expired", "rejected", "inactive", "done_for_day"}
+)
+
+
 def _is_definitive_unsubmitted_buy_rejection(report: object) -> bool:
     """Return True only when a report proves a buy was never submitted."""
 
@@ -2246,17 +2251,77 @@ class V2PaperExecutionRunner:
                 normalized_shares[sym.strip().upper()] = qty
 
         retained: list[_PaperBuyReservation] = []
+        cleared_by_symbol: dict[str, int] = {}
         for reservation in self._buy_reservations:
-            target_shares = reservation.baseline_shares + reservation.quantity
+            prior_cleared = cleared_by_symbol.get(reservation.symbol, 0)
+            target_shares = (
+                reservation.baseline_shares + prior_cleared + reservation.quantity
+            )
             reconciled_and_reflected = (
                 reservation.broker_order_id is not None
                 and reservation.broker_order_id in self._buy_reconciled_order_ids
                 and snapshot_positions.get(reservation.symbol, 0.0) >= target_shares - 1e-9
                 and normalized_shares.get(reservation.symbol, 0) >= target_shares
             )
-            if not reconciled_and_reflected:
+            if reconciled_and_reflected:
+                cleared_by_symbol[reservation.symbol] = (
+                    prior_cleared + reservation.quantity
+                )
+            else:
                 retained.append(reservation)
+        # Advance baseline_shares on any remaining reservations for symbols that
+        # had a reservation cleared so the same fill cannot clear another order
+        # on a subsequent cycle.
+        for reservation in retained:
+            cleared_qty = cleared_by_symbol.get(reservation.symbol, 0)
+            if cleared_qty > 0:
+                reservation.baseline_shares += cleared_qty
         self._buy_reservations = retained
+
+    def reconcile_terminal_buy_order(
+        self,
+        broker_order_id: str,
+        *,
+        terminal_status: str,
+        filled_quantity: int = 0,
+    ) -> bool:
+        """Release unfilled cash/share obligations for a confirmed terminal buy.
+
+        Only terminal non-working statuses (such as ``cancelled`` or
+        ``expired``) are accepted; working statuses are rejected so active
+        broker orders cannot prematurely free their cash reservation.
+        """
+
+        order_id = str(broker_order_id or "").strip()
+        if not order_id:
+            raise ValueError("INVALID_BROKER_ORDER_ID")
+        status_norm = str(terminal_status or "").strip().lower()
+        if status_norm not in _TERMINAL_UNFILLED_BUY_STATUSES:
+            raise ValueError(f"NON_TERMINAL_BUY_STATUS: {terminal_status!r}")
+        if (
+            isinstance(filled_quantity, bool)
+            or not isinstance(filled_quantity, int)
+            or filled_quantity < 0
+        ):
+            raise ValueError("INVALID_FILLED_QUANTITY")
+
+        with self._cycle_lock, self._buy_lock:
+            matched = False
+            updated: list[_PaperBuyReservation] = []
+            for reservation in self._buy_reservations:
+                if reservation.broker_order_id != order_id:
+                    updated.append(reservation)
+                    continue
+                matched = True
+                if filled_quantity == 0:
+                    continue
+                if filled_quantity < reservation.quantity:
+                    scale = filled_quantity / reservation.quantity
+                    reservation.quantity = filled_quantity
+                    reservation.reserved_cash_usd *= scale
+                updated.append(reservation)
+            self._buy_reservations = updated
+            return matched
 
     def _effective_settled_cash_for_cycle(
         self,
