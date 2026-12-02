@@ -592,6 +592,18 @@ class V2PreSubmitGuardedExecutionPort:
             self._inner_port = delegate
 
     @property
+    def config(self) -> V2PreSubmitGuardConfig:
+        """The validated immutable configuration bound to this guard."""
+
+        return self._config
+
+    @property
+    def inner_port(self) -> ExecutionPort:
+        """The downstream execution port wrapped by this guard."""
+
+        return self._inner_port
+
+    @property
     def last_decision(self) -> V2PreSubmitDecision | None:
         """The receipt for the most recent submit attempt, if any."""
 
