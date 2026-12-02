@@ -1525,6 +1525,62 @@ def test_paper_sell_releases_reservation_on_definitive_session_rejection(
     assert len(delegate.submitted) == 1
 
 
+def test_paper_sell_releases_reservation_only_on_definitive_rejection_report() -> None:
+    class _RejectionDelegate(_Delegate):
+        def __init__(self) -> None:
+            super().__init__()
+            self.responses: list[ExecutionReport] = []
+
+        def submit_order(self, order: OrderIntent) -> ExecutionReport:
+            self.submitted.append(order)
+            return self.responses.pop(0)
+
+    delegate = _RejectionDelegate()
+    delegate.responses = [
+        ExecutionReport(
+            symbol="QQQ",
+            side="sell",
+            quantity=10.0,
+            status="rejected",
+            broker_order_id=None,
+        ),
+        ExecutionReport(
+            symbol="QQQ",
+            side="sell",
+            quantity=10.0,
+            status="rejected",
+            filled_quantity=2.0,
+            broker_order_id=None,
+        ),
+    ]
+    guard = V2PreSubmitGuardedExecutionPort(
+        delegate,
+        config=_paper_config(),
+        load_halt_marker=_loader(_clear_marker(NOW)),
+        load_heartbeat_observations=_loader(_healthy_observations(NOW)),
+        load_capital_scaling_decision=_loader(_no_new_risk_decision()),
+        load_paper_positions=_loader(
+            PaperPositionSnapshot(observed_at=NOW, positions={"QQQ": 10.0})
+        ),
+        now=_Clock(NOW),
+    )
+
+    # Pure rejection with no broker_order_id and zero fills releases reservation.
+    first = guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert first.status == "rejected"
+
+    # Subsequent sell of all 10 shares is therefore still allowed.
+    second = guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert second.filled_quantity == 2.0
+
+    # A report with non-zero filled_quantity and no order ID keeps reservation
+    # fail-closed, blocking a third 10-share sell.
+    with pytest.raises(V2PreSubmitBlocked) as third_exc:
+        guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert third_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
+    assert len(delegate.submitted) == 2
+
+
 def test_pilot_live_rechecks_v2_freshness_after_pilot_cap_io(tmp_path: Path) -> None:
     clock = _Clock(NOW)
     binding = _binding()

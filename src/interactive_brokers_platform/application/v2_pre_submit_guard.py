@@ -670,6 +670,29 @@ class V2PreSubmitGuardedExecutionPort:
                 self._active_context.context = None
         return self._inner_port.submit_order(checked_order)
 
+    @staticmethod
+    def _is_definitive_unsubmitted_rejection(report: object) -> bool:
+        broker_order_id = getattr(report, "broker_order_id", None)
+        if isinstance(broker_order_id, str) and broker_order_id.strip():
+            return False
+        status = str(getattr(report, "status", "") or "").strip().lower()
+        if status not in ("rejected", "skipped"):
+            return False
+        filled = getattr(report, "filled_quantity", None)
+        if filled is None:
+            return True
+        filled_dec = _nonnegative_decimal(filled)
+        return filled_dec is not None and filled_dec == 0
+
+    def _release_paper_sell_reservation(
+        self, reservation: _PaperSellReservation | None
+    ) -> None:
+        if reservation is None:
+            return
+        with self._paper_sell_lock:
+            if reservation in self._paper_sell_reservations:
+                self._paper_sell_reservations.remove(reservation)
+
     def _submit_paper_sell(
         self, context: _CheckContext, checked_order: OrderIntent
     ) -> ExecutionReport:
@@ -684,11 +707,11 @@ class V2PreSubmitGuardedExecutionPort:
         except SessionGuardRejected:
             # Definitively refused before broker submission: release this
             # reservation while keeping unknown-outcome errors reserved.
-            if reservation is not None:
-                with self._paper_sell_lock:
-                    if reservation in self._paper_sell_reservations:
-                        self._paper_sell_reservations.remove(reservation)
+            self._release_paper_sell_reservation(reservation)
             raise
+        if self._is_definitive_unsubmitted_rejection(report):
+            self._release_paper_sell_reservation(reservation)
+            return report
         broker_order_id = getattr(report, "broker_order_id", None)
         if (
             reservation is not None
