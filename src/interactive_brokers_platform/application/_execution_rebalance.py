@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from quant_platform_kit.execution import SessionGuardRejected
+
 from interactive_brokers_platform.application.paper_execution_admission import evaluate_ibkr_paper_execution_admission
 
 from interactive_brokers_platform.application._execution_account_state import (
@@ -43,6 +45,69 @@ from interactive_brokers_platform.application._execution_order_steps import (
     _refresh_post_sell_buying_power,
     _resolve_buy_block_reason,
 )
+
+_ORDER_EVIDENCE_KEYS = (
+    "orders_submitted",
+    "orders_pending",
+    "orders_filled",
+    "orders_partially_filled",
+    "option_orders_submitted",
+    "option_orders_pending",
+    "option_orders_filled",
+    "option_orders_partially_filled",
+)
+
+
+def _skipped_order_reached_broker(order: Any) -> bool:
+    """A skipped order still counts as evidence once the broker saw or filled it."""
+    if not isinstance(order, dict):
+        return False
+    try:
+        filled = float(order.get("filled_quantity") or 0)
+    except (TypeError, ValueError):
+        filled = 0.0
+    return bool(order.get("broker_order_id")) or filled > 0
+
+
+def _has_recorded_order_evidence(execution_summary: dict[str, Any]) -> bool:
+    if any(execution_summary.get(key) for key in _ORDER_EVIDENCE_KEYS):
+        return True
+    # e.g. a sell that partly filled and was then Cancelled is classified as skipped,
+    # but it is real broker activity and must keep the cycle from reading as no_action.
+    return any(
+        _skipped_order_reached_broker(order)
+        for key in ("orders_skipped", "option_orders_skipped")
+        for order in (execution_summary.get(key) or ())
+    )
+
+
+def _session_guard_refusal_outcome(
+    execution_summary: dict[str, Any],
+    trade_logs: list[str],
+    exc: SessionGuardRejected,
+    *,
+    buying_power: float,
+) -> _RebalanceOrderOutcome | None:
+    """Keep orders already accepted before a same-cycle guard refusal.
+
+    A refusal with no earlier order evidence keeps the established fail-closed
+    propagation so the route can report the cycle as skipped.  Once any order
+    was recorded, the partial result must survive: the refusal is attached to
+    the summary and the cycle is finalized with that evidence.
+    """
+    if not _has_recorded_order_evidence(execution_summary):
+        return None
+    reason = str(getattr(exc, "reason", "") or "session_guard_rejected")
+    execution_summary["session_guard_rejected"] = reason
+    execution_summary.setdefault("skipped_reasons", []).append(
+        f"session_guard_rejected:{reason}"
+    )
+    return _RebalanceOrderOutcome(
+        trade_logs=trade_logs,
+        buying_power=buying_power,
+        finalized_early=False,
+        session_guard_rejected=reason,
+    )
 
 def _execute_rebalance_orders(
     ib,
@@ -233,26 +298,37 @@ def _execute_rebalance_orders(
     ):
         return _RebalanceOrderOutcome(trade_logs=trade_logs, finalized_early=True)
 
-    (
-        sell_executed,
-        projected_sell_release_value,
-        dry_run_sale_proceeds,
-        pending_sell_release_symbols,
-        sell_unknown,
-    ) = _execute_sell_orders(
-        ib,
-        positions=positions,
-        allocation_plan=allocation_plan,
-        current_mv=current_mv,
-        target_mv=target_mv,
-        prices=prices,
-        cash_sweep_quantity=cash_sweep_quantity,
-        claimed_submitter=claimed_submitter,
-        order_intent_cls=order_intent_cls,
-        translator=translator,
-        trade_logs=trade_logs,
-        dry_run_only=options.dry_run_only,
-    )
+    try:
+        (
+            sell_executed,
+            projected_sell_release_value,
+            dry_run_sale_proceeds,
+            pending_sell_release_symbols,
+            sell_unknown,
+        ) = _execute_sell_orders(
+            ib,
+            positions=positions,
+            allocation_plan=allocation_plan,
+            current_mv=current_mv,
+            target_mv=target_mv,
+            prices=prices,
+            cash_sweep_quantity=cash_sweep_quantity,
+            claimed_submitter=claimed_submitter,
+            order_intent_cls=order_intent_cls,
+            translator=translator,
+            trade_logs=trade_logs,
+            dry_run_only=options.dry_run_only,
+        )
+    except SessionGuardRejected as exc:
+        refusal = _session_guard_refusal_outcome(
+            execution_summary,
+            trade_logs,
+            exc,
+            buying_power=anticipated_buying_power,
+        )
+        if refusal is None:
+            raise
+        return refusal
     if sell_unknown:
         return _RebalanceOrderOutcome(trade_logs=trade_logs, finalized_early=True)
 
@@ -287,37 +363,59 @@ def _execute_rebalance_orders(
         translator=translator,
         options=options,
     )
-    buy_unknown = _execute_buy_orders(
-        ib,
-        positions=positions,
-        allocation_plan=allocation_plan,
-        current_mv=current_mv,
-        target_mv=target_mv,
-        prices=prices,
-        investable_buying_power=investable_buying_power,
-        buy_needed_symbols=buy_needed_symbols,
-        buys_blocked_reason=buys_blocked_reason,
-        claimed_submitter=claimed_submitter,
-        order_intent_cls=order_intent_cls,
-        translator=translator,
-        trade_logs=trade_logs,
-        options=options,
-    )
+    try:
+        buy_unknown = _execute_buy_orders(
+            ib,
+            positions=positions,
+            allocation_plan=allocation_plan,
+            current_mv=current_mv,
+            target_mv=target_mv,
+            prices=prices,
+            investable_buying_power=investable_buying_power,
+            buy_needed_symbols=buy_needed_symbols,
+            buys_blocked_reason=buys_blocked_reason,
+            claimed_submitter=claimed_submitter,
+            order_intent_cls=order_intent_cls,
+            translator=translator,
+            trade_logs=trade_logs,
+            options=options,
+        )
+    except SessionGuardRejected as exc:
+        refusal = _session_guard_refusal_outcome(
+            execution_summary,
+            trade_logs,
+            exc,
+            buying_power=buying_power,
+        )
+        if refusal is None:
+            raise
+        return refusal
     if buy_unknown:
         return _RebalanceOrderOutcome(trade_logs=trade_logs, finalized_early=True)
 
-    buying_power = _execute_option_order_intents(
-        ib,
-        allocation_plan.option_order_intents,
-        submit_order_intent=claimed_submitter,
-        order_intent_cls=order_intent_cls,
-        translator=translator,
-        execution_summary=execution_summary,
-        trade_logs=trade_logs,
-        dry_run_only=options.dry_run_only,
-        order_account_id=allocation_plan.order_account_id,
-        buying_power=buying_power,
-    )
+    try:
+        buying_power = _execute_option_order_intents(
+            ib,
+            allocation_plan.option_order_intents,
+            submit_order_intent=claimed_submitter,
+            order_intent_cls=order_intent_cls,
+            translator=translator,
+            execution_summary=execution_summary,
+            trade_logs=trade_logs,
+            dry_run_only=options.dry_run_only,
+            order_account_id=allocation_plan.order_account_id,
+            buying_power=buying_power,
+        )
+    except SessionGuardRejected as exc:
+        refusal = _session_guard_refusal_outcome(
+            execution_summary,
+            trade_logs,
+            exc,
+            buying_power=buying_power,
+        )
+        if refusal is None:
+            raise
+        return refusal
     return _RebalanceOrderOutcome(
         trade_logs=trade_logs,
         buying_power=buying_power,
@@ -497,6 +595,14 @@ def execute_rebalance(
         buying_power=order_outcome.buying_power,
         drift_context=order_outcome.drift_context,
     )
+    if order_outcome.session_guard_rejected:
+        # The cycle did execute: the earlier orders remain the receipt fact.
+        # The refusal reason explains why the remaining orders are absent.
+        summary["session_guard_rejected"] = order_outcome.session_guard_rejected
+        summary["no_op_reason"] = order_outcome.session_guard_rejected
+        order_outcome.trade_logs.append(
+            translator("failed", reason=f"session_guard_rejected:{order_outcome.session_guard_rejected}")
+        )
     return _finalize_result(
         order_outcome.trade_logs,
         summary,

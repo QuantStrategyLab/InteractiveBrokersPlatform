@@ -1,8 +1,11 @@
 from tests.synthetic_account_refresh import SyntheticAccountRefresh, with_synthetic_account_refresh
 import json
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pandas_market_calendars
 
 from tests.conftest import synthetic_account_submission
 
@@ -1498,6 +1501,7 @@ def test_no_target_brake_through_real_session_and_guarded_wrapper(tmp_path, monk
     monkeypatch.setenv("PORTFOLIO_LOSS_STOPLOSS_ENABLED", "true")
     import pytest
     platform = strategy_module_factory()
+    monkeypatch.setitem(sys.modules, "pandas_market_calendars", pandas_market_calendars)
     from types import SimpleNamespace
     from quant_platform_kit.common.account_domain import account_domain_key
     from quant_platform_kit.common.account_identity import BrokerAccountIdentity

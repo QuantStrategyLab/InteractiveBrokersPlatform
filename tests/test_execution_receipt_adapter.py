@@ -205,3 +205,86 @@ def test_legacy_request_preserves_cycle_result_without_receipt(
     else:
         assert report["diagnostics"]["failure_category"] == "strategy_execution_blocked"
         assert report["errors"][0]["stage"] == "strategy_execution"
+
+
+def test_partial_submission_before_guard_refusal_is_not_no_action(tmp_path):
+    """Orders accepted before a same-cycle guard refusal stay receipt evidence."""
+
+    from types import SimpleNamespace
+
+    from quant_platform_kit.common.models import OrderIntent
+    from quant_platform_kit.execution import SessionGuardRejected
+
+    from tests.synthetic_account_refresh import SyntheticAccountRefresh
+    from tests.test_execution_service import (
+        _signal_metadata,
+        execute_rebalance,
+        translate,
+    )
+
+    class FakeIB(SyntheticAccountRefresh):
+        def openTrades(self):
+            return []
+
+        reqAllOpenOrders = openTrades
+
+        def accountValues(self):
+            return [
+                SimpleNamespace(tag="AvailableFunds", currency="USD", value="5000"),
+                SimpleNamespace(tag="SettledCash", currency="USD", value="5000", account="DU00000003"),
+            ]
+
+    submitted = []
+
+    def fake_submit_order_intent(_ib, intent):
+        submitted.append(intent)
+        if len(submitted) == 1:
+            return SimpleNamespace(broker_order_id="1", status="Submitted")
+        raise SessionGuardRejected("FUSE_SESSION_BLOCKED")
+
+    trade_logs, execution_summary = execute_rebalance(
+        FakeIB(),
+        {"VOO": 0.5, "QQQ": 0.5},
+        {},
+        {"peak_equity_usd": 5000.0, "equity": 5000.0, "buying_power": 5000.0},
+        fetch_quote_snapshots=lambda _ib, symbols: {
+            symbol: SimpleNamespace(last_price=100.0) for symbol in symbols
+        },
+        submit_order_intent=fake_submit_order_intent,
+        order_intent_cls=OrderIntent,
+        acquire_execution_claim=lambda: True,
+        translator=translate,
+        strategy_symbols=["VOO", "QQQ"],
+        strategy_profile="tech_communication_pullback_enhancement",
+        signal_metadata=_signal_metadata(
+            {"VOO": 0.5, "QQQ": 0.5},
+            risk_symbols=("VOO", "QQQ"),
+            trade_date="2026-04-01",
+            snapshot_as_of="2026-03-31",
+        ),
+        dry_run_only=False,
+        cash_reserve_ratio=0.0,
+        rebalance_threshold_ratio=0.02,
+        limit_buy_premium=1.0,
+        sell_settle_delay_sec=0,
+        execution_lock_dir=tmp_path,
+        return_summary=True,
+    )
+
+    assert len(submitted) == 2
+    assert execution_summary["session_guard_rejected"] == "FUSE_SESSION_BLOCKED"
+    assert execution_summary["no_op_reason"] == "FUSE_SESSION_BLOCKED"
+    # The first order was accepted (IBKR reports "Submitted"; the platform
+    # correctly keeps it pending confirmation) and must not disappear.
+    assert len(execution_summary["orders_pending"]) == 1
+    assert execution_summary["orders_pending"][0]["symbol"] == "VOO"
+    assert execution_summary["execution_status"] == "pending_reconciliation"
+    assert "session_guard_rejected:FUSE_SESSION_BLOCKED" in execution_summary["skipped_reasons"]
+    assert any("session_guard_rejected:FUSE_SESSION_BLOCKED" in log for log in trade_logs)
+
+    report = _report()
+    attach_cycle_execution_receipt(report, execution_summary, {}, execution_failed=False)
+
+    # A partially submitted cycle is reconciliation evidence, never no_action.
+    assert report["execution_receipt"]["outcome"] == "reconciliation_required"
+    assert report["execution_receipt"]["broker_confirmation"] == "reconciliation_required"

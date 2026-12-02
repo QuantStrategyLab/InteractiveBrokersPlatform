@@ -138,6 +138,86 @@ def test_persistence_failure_blocks_before_submit(tmp_path):
                          attempt_id='a' * 64, source_run_id='synthetic-run')
 
 
+def test_pre_submit_failure_is_not_counted_or_left_pending(tmp_path):
+    s = store(tmp_path)
+    class SessionGuardRefused(RuntimeError):
+        reason = 'FUSE_SESSION_BLOCKED'
+    with pytest.raises(SessionGuardRefused):
+        track_submission(NS(client=NS(clientId=7)), OrderIntent('TQQQ', 'sell', 3),
+                         submit=lambda b: (_ for _ in ()).throw(SessionGuardRefused('blocked')),
+                         store=s, attempt_id='a' * 64, source_run_id='synthetic-run',
+                         clock=lambda: NOW)
+    summary = settlement_summary(s)
+    assert summary['orders_submitted'] == []
+    assert summary['orders_pending'] == []
+    assert summary['execution_status'] == 'completed'
+    record = s.records()[0]
+    assert record['submitted'] is False
+    assert record['not_submitted_reason'] == 'FUSE_SESSION_BLOCKED'
+    # No broker id exists, so settlement must not try to resolve it.
+    result = settle_pending(s, object(), resolver=lambda *a, **k: pytest.fail('no broker read'))
+    assert result['orders_submitted'] == []
+
+
+def test_transient_marker_write_failure_is_retried(tmp_path):
+    s = store(tmp_path)
+    real_mark = s.mark_not_submitted
+    calls = []
+
+    def flaky_mark(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OSError('synthetic-journal-hiccup')
+        return real_mark(*args, **kwargs)
+
+    s.mark_not_submitted = flaky_mark
+
+    class SessionGuardRefused(RuntimeError):
+        reason = 'FUSE_SESSION_BLOCKED'
+
+    with pytest.raises(SessionGuardRefused):
+        track_submission(NS(client=NS(clientId=7)), OrderIntent('TQQQ', 'sell', 3),
+                         submit=lambda b: (_ for _ in ()).throw(SessionGuardRefused('blocked')),
+                         store=s, attempt_id='a' * 64, source_run_id='synthetic-run',
+                         clock=lambda: NOW)
+    assert len(calls) == 2
+    summary = settlement_summary(s)
+    assert summary['orders_submitted'] == []
+    assert summary['orders_pending'] == []
+
+
+def test_persistent_marker_write_failure_is_reported_on_the_refusal(tmp_path):
+    s = store(tmp_path)
+
+    def always_fail(*args, **kwargs):
+        raise OSError('synthetic-journal-down')
+
+    s.mark_not_submitted = always_fail
+
+    class SessionGuardRefused(RuntimeError):
+        reason = 'FUSE_SESSION_BLOCKED'
+
+    with pytest.raises(SessionGuardRefused) as caught:
+        track_submission(NS(client=NS(clientId=7)), OrderIntent('TQQQ', 'sell', 3),
+                         submit=lambda b: (_ for _ in ()).throw(SessionGuardRefused('blocked')),
+                         store=s, attempt_id='a' * 64, source_run_id='synthetic-run',
+                         clock=lambda: NOW)
+    assert any('marker write failed' in note for note in getattr(caught.value, '__notes__', []))
+
+
+def test_returned_rejection_before_place_order_is_not_counted(tmp_path):
+    s = store(tmp_path)
+    report = ExecutionReport('TQQQ', 'sell', 3, 'rejected',
+                             raw_payload={'detail': 'account_new_risk_gate'})
+    track_submission(NS(client=NS(clientId=7)), OrderIntent('TQQQ', 'sell', 3),
+                     submit=lambda b: report, store=s, attempt_id='a' * 64,
+                     source_run_id='synthetic-run', clock=lambda: NOW)
+    summary = settlement_summary(s)
+    assert summary['orders_submitted'] == []
+    assert summary['orders_pending'] == []
+    assert s.records()[0]['not_submitted_reason'] == 'account_new_risk_gate'
+
+
 def test_lost_receipt_is_recovered_from_place_order_capture(tmp_path):
     s = store(tmp_path)
     class Broker:

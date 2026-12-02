@@ -2,6 +2,8 @@ import importlib
 import json
 import sys
 import types
+from datetime import datetime as real_datetime
+from datetime import timezone
 from pathlib import Path
 
 import pytest
@@ -12,6 +14,36 @@ SRC = ROOT / "src"
 for _candidate in (ROOT, SRC):
     if str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
+
+
+@pytest.fixture(autouse=True)
+def _fixed_session_guard_clock(monkeypatch):
+    """Pin the submit-time guard to an open NYSE session for unrelated tests.
+
+    Session-guard tests replace this clock with an explicit closed/opening
+    instant.  Production still reads the wall clock.
+    """
+    from quant_platform_kit.common import session_guarded_execution_port as guard
+
+    market_open = real_datetime(2026, 12, 9, 17, 0, tzinfo=timezone.utc)  # 12:00 ET
+
+    class FrozenDatetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            target = tz or timezone.utc
+            local = market_open.astimezone(target)
+            return cls(
+                local.year,
+                local.month,
+                local.day,
+                local.hour,
+                local.minute,
+                local.second,
+                local.microsecond,
+                tzinfo=target,
+            )
+
+    monkeypatch.setattr(guard, "datetime", FrozenDatetime)
 
 
 def synthetic_account_submission(venue, *, local_dir, metadata, profile, account_id, receipt=None):

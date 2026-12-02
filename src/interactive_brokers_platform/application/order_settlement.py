@@ -58,6 +58,21 @@ class SettlementStore:
             raise ValueError('settlement_order_id_invalid')
         self._create(attempt, 'broker', {'order_id': str(order_id)})
 
+    def mark_not_submitted(self, attempt, reason):
+        """Record a durable non-submission without creating a broker identity.
+
+        The pending marker is written before the broker call so a crash cannot
+        hide a submission.  When the guarded submit refuses (or otherwise fails
+        before ``placeOrder``), this marker keeps the record out of the
+        submitted/pending counts instead of leaving an id-less order that can
+        never be settled.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('settlement_reason_invalid')
+        if self._read(attempt, 'pending') is None:
+            raise RuntimeError('settlement_pending_record_missing')
+        self._create(attempt, 'not_submitted', {'reason': reason.strip()})
+
     def records(self):
         # Reuse the marker store's backend and bounded enumeration. Truncation
         # is a failed read, never a claim that the remaining records settled.
@@ -84,23 +99,37 @@ class SettlementStore:
         if set(events) != set(records):
             raise RuntimeError('settlement_pending_record_missing')
         for attempt, record in records.items():
-            event = events[attempt]
-            if 'broker' in event:
-                record['order_id'] = event['broker']['order_id']
-            if 'permanent' in event:
-                record['permanent_id'] = event['permanent']['permanent_id']
-            observations = sorted((key, value) for key, value in event.items() if key.startswith('observed/'))
-            previous = None
-            for index, (key, value) in enumerate(observations, 1):
-                if key != f'observed/{index:08d}' or value['sequence'] != index:
-                    raise RuntimeError('settlement_sequence_invalid')
-                self._validate_outcome(record, value['outcome'])
-                if previous is not None:
-                    if previous['terminal'] or (previous['filled_qty'] or 0) > (value['outcome']['filled_qty'] or 0):
-                        raise RuntimeError('settlement_history_invalid')
-                previous = value['outcome']
-                record['observations'].append(value)
+            self._apply_events(record, events[attempt])
         return [records[key] for key in sorted(records)]
+
+    def _apply_events(self, record, event):
+        not_submitted = event.get('not_submitted')
+        if not_submitted is not None:
+            reason = not_submitted.get('reason')
+            if not isinstance(reason, str) or not reason:
+                raise RuntimeError('settlement_record_invalid')
+            if 'broker' in event or any(key.startswith('observed/') for key in event):
+                raise RuntimeError('settlement_record_invalid')
+            record['submitted'] = False
+            record['not_submitted_reason'] = reason
+        else:
+            record['submitted'] = True
+            record['not_submitted_reason'] = None
+        if 'broker' in event:
+            record['order_id'] = event['broker']['order_id']
+        if 'permanent' in event:
+            record['permanent_id'] = event['permanent']['permanent_id']
+        observations = sorted((key, value) for key, value in event.items() if key.startswith('observed/'))
+        previous = None
+        for index, (key, value) in enumerate(observations, 1):
+            if key != f'observed/{index:08d}' or value['sequence'] != index:
+                raise RuntimeError('settlement_sequence_invalid')
+            self._validate_outcome(record, value['outcome'])
+            if previous is not None:
+                if previous['terminal'] or (previous['filled_qty'] or 0) > (value['outcome']['filled_qty'] or 0):
+                    raise RuntimeError('settlement_history_invalid')
+            previous = value['outcome']
+            record['observations'].append(value)
 
     @staticmethod
     def _validate_outcome(record, outcome):
@@ -151,6 +180,10 @@ def settlement_summary(store):
         'orders_rejected_or_cancelled', 'orders_pending', 'option_orders_filled', 'option_orders_pending',
         'option_orders_partially_filled')}
     for record in store.records():
+        if not record.get('submitted', True):
+            # A refusal/failure before placeOrder is not a submission and has no
+            # broker identity to reconcile, so it must not stay pending forever.
+            continue
         observed = record['observations'][-1] if record['observations'] else None
         outcome = observed['outcome'] if observed else asdict(OrderOutcome(record['order_id'], 'unknown'))
         terminal = outcome['terminal']
@@ -187,7 +220,7 @@ def settle_pending(store, ib, *, wait_seconds=0, max_orders=100, timeout_seconds
     read_deadline = monotonic() + timeout_seconds
     if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 30:
         raise ValueError('settlement_timeout_invalid')
-    records = store.records()
+    records = [r for r in store.records() if r.get('submitted', True)]
     pending = [r for r in records if not r['observations'] or not r['observations'][-1]['outcome']['terminal']]
     if len(pending) > max_orders:
         raise RuntimeError('settlement_batch_incomplete')
@@ -214,15 +247,28 @@ def settle_pending(store, ib, *, wait_seconds=0, max_orders=100, timeout_seconds
 class _CaptureOrder:
     def __init__(self, ib, store, attempt):
         self._ib, self._store, self._attempt = ib, store, attempt
+        # Whether the broker submit was actually attempted.  Exceptions raised
+        # before this flag is set (session refusal, qualification failure,
+        # pre-trade gate) are definitive non-submissions.
+        self.place_attempted = False
+        self.trade = None
 
     def __getattr__(self, name):
         return getattr(self._ib, name)
 
     def placeOrder(self, contract, order):
+        self.place_attempted = True
         trade = self._ib.placeOrder(contract, order)
         self._store.bind_order(self._attempt, str(trade.order.orderId))
         self.trade = trade
         return trade
+
+
+def _not_submitted_reason(exc):
+    reason = getattr(exc, 'reason', None)
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    return type(exc).__name__ or 'not_submitted'
 
 
 def track_submission(ib, intent, *, submit, store, attempt_id, source_run_id,
@@ -231,9 +277,39 @@ def track_submission(ib, intent, *, submit, store, attempt_id, source_run_id,
         client_id=int(getattr(getattr(ib, 'client', None), 'clientId', 0)),
         submitted_at=clock().isoformat(), source_run_id=source_run_id, source_started_at=source_started_at)
     capture = _CaptureOrder(ib, store, attempt_id)
-    report = submit(capture)
+    try:
+        report = submit(capture)
+    except Exception as exc:
+        if not capture.place_attempted:
+            # The guarded submit refused before the broker call (or another
+            # pre-submit step failed).  Keep the refusal durable, but mark the
+            # pending record as never submitted so it is not counted as an
+            # order and never stays in the unsettled set.
+            reason = _not_submitted_reason(exc)
+            last_error = None
+            for _ in range(2):  # one retry for a transient journal write failure
+                try:
+                    store.mark_not_submitted(attempt_id, reason)
+                    last_error = None
+                    break
+                except Exception as marker_exc:
+                    last_error = marker_exc
+            if last_error is not None:
+                # Never mask the original submission failure, but do not lose
+                # the marker failure either: the pending record stays visible
+                # (over-reported, never under-reported) and this note travels
+                # with the refusal into the cycle's error report.
+                note = ("settlement not_submitted marker write failed: "
+                        + type(last_error).__name__)
+                if hasattr(exc, "add_note"):
+                    exc.add_note(note)
+        raise
     if report.broker_order_id:
         store.bind_order(attempt_id, report.broker_order_id)
+    elif not capture.place_attempted:
+        payload = getattr(report, 'raw_payload', None)
+        detail = payload.get('detail') if isinstance(payload, dict) else None
+        store.mark_not_submitted(attempt_id, str(detail or report.status or 'not_submitted'))
     permanent_id = getattr(getattr(getattr(capture, 'trade', None), 'order', None), 'permId', None)
     if type(permanent_id) is int and permanent_id > 0:
         store._create(attempt_id, 'permanent', {'permanent_id': permanent_id})
