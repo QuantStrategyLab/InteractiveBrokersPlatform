@@ -29,10 +29,10 @@ def trade(**changes):
                                                               if value is not None}), encoding="unicode")
 
 
-def ledger(section="<Trades/>", *, twr=True):
-    native = '<ChangeInNAV fromDate="20260101" toDate="20260131" twr="1.25"/>' if twr else ""
+def ledger(section="<Trades/>", *, twr=True, from_date="20260101", to_date="20260131"):
+    native = f'<ChangeInNAV fromDate="{from_date}" toDate="{to_date}" twr="1.25"/>' if twr else ""
     content = (f'<FlexQueryResponse type="AF"><FlexStatements><FlexStatement accountId="{ACCOUNT}" '
-               f'fromDate="20260101" toDate="20260131"><AccountInformation currency="USD"/>{native}'
+               f'fromDate="{from_date}" toDate="{to_date}"><AccountInformation currency="USD"/>{native}'
                f'{section}</FlexStatement></FlexStatements></FlexQueryResponse>').encode()
     report = FlexReport(content_sha256=hashlib.sha256(content).hexdigest(), content=content)
     return build_flex_ledger(report, expected_account_ids=(ACCOUNT,))
@@ -97,6 +97,40 @@ def test_us_overnight_fill_dated_to_next_trade_date_is_accepted(trade_date, date
     assert record["trade_date"] == f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}"
     assert record["local_time"] == local
     assert record["time_zone"] is None
+
+
+@pytest.mark.parametrize("trade_date,date_time,local", [
+    ("20261030", "20261029;203000", "2026-10-29T20:30:00"),   # Thursday before DST ends (EDT)
+    ("20261103", "20261102;203000", "2026-11-02T20:30:00"),   # Monday after DST ends (EST)
+    ("20270312", "20270311;203000", "2027-03-11T20:30:00"),   # Thursday before DST starts (EST)
+    ("20270316", "20270315;203000", "2027-03-15T20:30:00"),   # Monday after DST starts (EDT)
+])
+def test_us_overnight_fill_rollover_holds_across_dst_changes(trade_date, date_time, local):
+    source = ledger(
+        f"<Trades>{trade(tradeDate=trade_date, dateTime=date_time)}</Trades>",
+        from_date=f"{trade_date[:6]}01",
+        to_date=trade_date,
+    )
+    assert source["executions"]["status"] == "available"
+    record = source["executions"]["records"][0]
+    assert record["trade_date"] == f"{trade_date[:4]}-{trade_date[4:6]}-{trade_date[6:]}"
+    assert record["local_time"] == local
+
+
+@pytest.mark.parametrize("trade_date,date_time", [
+    ("20261030", "20261029;195959"),   # before 20:00 ET before DST ends (EDT)
+    ("20261103", "20261102;195959"),   # before 20:00 ET after DST ends (EST)
+    ("20270312", "20270311;195959"),   # before 20:00 ET before DST starts (EST)
+    ("20270316", "20270315;195959"),   # before 20:00 ET after DST starts (EDT)
+])
+def test_before_2000_et_does_not_roll_over_across_dst_changes(trade_date, date_time):
+    source = ledger(
+        f"<Trades>{trade(tradeDate=trade_date, dateTime=date_time)}</Trades>",
+        from_date=f"{trade_date[:6]}01",
+        to_date=trade_date,
+    )
+    assert source["executions"]["status"] == "source_unavailable"
+    assert source["executions"]["diagnostic"]["reason"] == "execution_datetime_invalid"
 
 
 @pytest.mark.parametrize("changes", [{"currency": "HKD"}, {"assetCategory": "OPT"}])

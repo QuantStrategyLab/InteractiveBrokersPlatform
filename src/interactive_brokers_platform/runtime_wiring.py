@@ -486,7 +486,7 @@ def submit_market_order_intent(ib, order_intent, *, account_execution_session=No
         from interactive_brokers_platform.application.settlement_reporting import settlement_enabled
 
         def submit(broker):
-            return main.submit_order_intent(broker, order_intent, stock_exchange=main.MARKET_EXCHANGE, stock_currency=main.MARKET_CURRENCY, **kwargs)
+            return main.submit_order_intent(broker, order_intent, stock_exchange=main.MARKET_EXCHANGE, stock_currency=main.MARKET_CURRENCY, market_calendar=main.MARKET_CALENDAR, market_timezone=main.MARKET_TIMEZONE, **kwargs)
         if not settlement_enabled():
             return submit(ib)
         from interactive_brokers_platform.application.order_settlement import SettlementStore, track_submission

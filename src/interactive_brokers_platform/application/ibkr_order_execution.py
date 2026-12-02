@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from typing import Any, Callable
 
@@ -11,7 +12,12 @@ from interactive_brokers_platform.application.account_new_risk_gate_support impo
     is_effective_new_risk_gate_enabled,
     new_risk_buy_prohibited,
 )
+from interactive_brokers_platform.runtime_config_support import (
+    DEFAULT_MARKET_CALENDAR,
+    DEFAULT_MARKET_TIMEZONE,
+)
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
+from quant_platform_kit.execution import SessionGuardedExecutionPort
 from quant_platform_kit.ibkr.execution import submit_order_intent as _submit_order_intent
 
 DEFAULT_TIME_IN_FORCE = "DAY"
@@ -94,6 +100,16 @@ def probe_order_write_access(
     return what_if_order(contract, order)
 
 
+class _SubmitOrderAdapter:
+    """Minimal ExecutionPort adapter around one bound IBKR submit call."""
+
+    def __init__(self, submit: Callable[[OrderIntent], ExecutionReport]) -> None:
+        self._submit = submit
+
+    def submit_order(self, order: OrderIntent) -> ExecutionReport:
+        return self._submit(order)
+
+
 def submit_order_intent(
     ib: Any,
     order_intent: OrderIntent,
@@ -108,6 +124,8 @@ def submit_order_intent(
     limit_order_factory: Callable[..., Any] | None = None,
     stock_exchange: str = "SMART",
     stock_currency: str = "USD",
+    market_calendar: str | None = None,
+    market_timezone: str | None = None,
     reduction_position: float | None = None,
     reduction_pending_quantity: float | None = None,
 ) -> ExecutionReport:
@@ -131,22 +149,45 @@ def submit_order_intent(
                         "live_authority_granted": admission.live_authority_granted,
                     },
                 )
-    return _submit_order_intent(
-        ib,
-        intent,
-        account_id=account_id,
-        wait_seconds=wait_seconds,
-        stock_factory=_stock_factory_for_market(
-            stock_factory,
-            exchange=str(stock_exchange or "SMART").upper(),
-            currency=str(stock_currency or "USD").upper(),
-        ),
-        option_factory=option_factory,
-        combo_contract_factory=combo_contract_factory,
-        combo_leg_factory=combo_leg_factory,
-        market_order_factory=_market_order_factory_with_time_in_force(
-            market_order_factory,
-            time_in_force=intent.time_in_force or DEFAULT_TIME_IN_FORCE,
-        ),
-        limit_order_factory=limit_order_factory,
+    def submit_to_broker(order: OrderIntent) -> ExecutionReport:
+        return _submit_order_intent(
+            ib,
+            order,
+            account_id=account_id,
+            wait_seconds=wait_seconds,
+            stock_factory=_stock_factory_for_market(
+                stock_factory,
+                exchange=str(stock_exchange or "SMART").upper(),
+                currency=str(stock_currency or "USD").upper(),
+            ),
+            option_factory=option_factory,
+            combo_contract_factory=combo_contract_factory,
+            combo_leg_factory=combo_leg_factory,
+            market_order_factory=_market_order_factory_with_time_in_force(
+                market_order_factory,
+                time_in_force=intent.time_in_force or DEFAULT_TIME_IN_FORCE,
+            ),
+            limit_order_factory=limit_order_factory,
+            # Last-moment authorization: QPK calls this after contract
+            # qualification/order construction and immediately before
+            # placeOrder, so a blocking qualification cannot carry a submit
+            # across the regular-session close.
+            pre_place_check=guard.require_open_now,
+        )
+
+    calendar_name = (
+        market_calendar
+        or (os.getenv("IBKR_MARKET_CALENDAR") or "").strip()
+        or DEFAULT_MARKET_CALENDAR
     )
+    timezone_name = (
+        market_timezone
+        or (os.getenv("IBKR_MARKET_TIMEZONE") or "").strip()
+        or DEFAULT_MARKET_TIMEZONE
+    )
+    guard = SessionGuardedExecutionPort(
+        _SubmitOrderAdapter(submit_to_broker),
+        calendar_name=calendar_name,
+        timezone_name=timezone_name,
+    )
+    return guard.submit_order(intent)

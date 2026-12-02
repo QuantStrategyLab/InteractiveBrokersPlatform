@@ -1,6 +1,8 @@
 from tests.synthetic_account_refresh import SyntheticAccountRefresh
+import sys
 from types import SimpleNamespace
 
+import pandas_market_calendars
 import pytest
 
 from interactive_brokers_platform.application.runtime_broker_adapters import (
@@ -775,6 +777,7 @@ def persistent_real_caller(tmp_path, monkeypatch, strategy_module_factory):
     from ib_insync.order import LimitOrder, MarketOrder
 
     module = strategy_module_factory()
+    monkeypatch.setitem(sys.modules, "pandas_market_calendars", pandas_market_calendars)
     account = "U00000003"
     receipt = {"attestation_state": "self_attested", "release_id": "synthetic-release",
                "strategy_release": {"strategy_revision": "a" * 40}, "loaded_at": "synthetic-time-a"}

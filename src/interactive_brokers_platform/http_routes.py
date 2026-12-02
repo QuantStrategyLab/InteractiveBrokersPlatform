@@ -154,6 +154,7 @@ from quant_platform_kit.ibkr import (
 )
 from interactive_brokers_platform.application.ibkr_market_data import fetch_quote_snapshots_with_expected_error_summary
 from interactive_brokers_platform.application.ibkr_order_execution import probe_order_write_access, submit_order_intent
+from quant_platform_kit.execution import SessionGuardRejected
 from interactive_brokers_platform.application.monitor_dispatcher import (
     dispatch_due_monitor_targets,
     load_monitor_targets,
@@ -208,6 +209,30 @@ def _is_execution_failure(execution_status, no_op_reason) -> bool:
         return False
     reason = str(no_op_reason or '').strip().lower()
     return not reason.startswith(main.EXPECTED_EXECUTION_GUARD_REASON_PREFIXES)
+
+_SESSION_GUARD_MESSAGES = {
+    'FUSE_SESSION_BLOCKED': 'Order submission refused because the regular market session is closed',
+    'calendar_unresolved': 'Order submission refused because the market calendar could not be resolved',
+    'SESSION_CLOCK_INVALID': 'Order submission refused because the session clock is invalid',
+}
+
+def session_guard_rejection_message(reason, *, partial: bool=False) -> str:
+    """Describe the exact guard reason; never call unresolved state "closed"."""
+    normalized = str(reason or '').strip()
+    detail = _SESSION_GUARD_MESSAGES.get(
+        normalized,
+        f'Order submission refused by the session guard: {normalized or "unknown reason"}',
+    )
+    if partial:
+        return 'Earlier orders were already submitted; ' + detail[:1].lower() + detail[1:]
+    return detail
+
+def session_guard_rejection_body(reason) -> str:
+    """Keep a true close as Market Closed; surface every other reason verbatim."""
+    normalized = str(reason or '').strip()
+    if normalized == 'FUSE_SESSION_BLOCKED':
+        return 'Market Closed'
+    return f'Session Unavailable - {normalized or "unknown reason"}'
 
 def log_runtime_event(log_context, event, **fields):
     return main.build_composer().build_reporting_adapters().log_event(log_context, event, **fields)
@@ -453,6 +478,7 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         notification_delivery_events: list[dict] = []
         cycle_result = main.coerce_strategy_cycle_result(main.with_notification_run(report, main.run_strategy_core, strategy_plugin_signals=strategy_plugin_signals, strategy_plugin_error=strategy_plugin_error, dry_run_only_override=dry_run_only_override, notification_delivery_events=notification_delivery_events))
         execution_summary = dict(cycle_result.execution_summary or {})
+        session_guard_rejected = str(execution_summary.get('session_guard_rejected') or '').strip()
         reconciliation_record = dict(cycle_result.reconciliation_record or {})
         signal_metadata = dict(cycle_result.signal_metadata or {})
         signal_snapshot = dict(signal_metadata.get('signal_snapshot') or {})
@@ -496,6 +522,13 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         if execution_failed:
             main.append_runtime_report_error(report, stage='strategy_execution', message=f"Strategy execution status is {execution_status}; reason={report_summary.get('no_op_reason') or 'unspecified'}", error_type='StrategyExecutionBlocked', failure_category='strategy_execution_blocked')
         report_diagnostics = {'result': cycle_result.result, 'price_source_mode': execution_summary.get('price_source_mode') or reconciliation_record.get('price_source_mode'), 'snapshot_price_fallback_symbols': execution_summary.get('snapshot_price_fallback_symbols') or reconciliation_record.get('snapshot_price_fallback_symbols') or [], **({'signal_snapshot': signal_snapshot} if has_signal_snapshot else {})}
+        if session_guard_rejected:
+            # A partial cycle keeps the orders already accepted; the refusal
+            # reason explains why the rest of the cycle did not reach the broker.
+            report_diagnostics['skip_reason'] = session_guard_rejected
+            report_diagnostics['session_guard_reason'] = session_guard_rejected
+            report_diagnostics['session_guard_message'] = session_guard_rejection_message(session_guard_rejected, partial=True)
+            main.log_runtime_event(log_context, 'session_guard_rejected', message=session_guard_rejection_message(session_guard_rejected, partial=True), execution_window=execution_window, skip_reason=session_guard_rejected, session_guard_reason=session_guard_rejected, partial_submission=True, orders_submitted_count=report_summary.get('orders_submitted_count'), market=main.MARKET, market_calendar=main.MARKET_CALENDAR, market_timezone=main.MARKET_TIMEZONE)
         if execution_failed:
             report_diagnostics['failure_category'] = 'strategy_execution_blocked'
         main.attach_cycle_execution_receipt(report, receipt_summary, reconciliation_record, execution_failed=execution_failed)
@@ -522,6 +555,11 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         error_msg = f'🚨 【IBKR 执行条件异常】\n{str(exc)}'
         main._publish_runtime_failure_notification(detailed_text=error_msg, compact_text=error_msg, exc=exc)
         return ('Error', 503)
+    except SessionGuardRejected as exc:
+        reason = str(getattr(exc, 'reason', '') or '').strip()
+        main.finalize_runtime_report(report, status='skipped', diagnostics={'skip_reason': reason, 'session_guard_reason': reason, 'session_guard_message': session_guard_rejection_message(reason)})
+        main.log_runtime_event(log_context, 'session_guard_rejected', message=session_guard_rejection_message(reason), execution_window=execution_window, skip_reason=reason, session_guard_reason=reason, market=main.MARKET, market_calendar=main.MARKET_CALENDAR, market_timezone=main.MARKET_TIMEZONE)
+        return (session_guard_rejection_body(reason), 200)
     except Exception as exc:
         main.append_runtime_report_error(report, stage='strategy_cycle', message='strategy_cycle_failed', error_type=type(exc).__name__)
         main.finalize_runtime_report(report, status='error')

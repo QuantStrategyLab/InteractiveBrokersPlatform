@@ -1550,8 +1550,17 @@ def run_strategy_core(
         execution_status = str((execution_summary or {}).get("execution_status") or "").strip().lower()
         execution_blocked = execution_status in {"blocked", "error", "failed", "failure"}
         execution_reason = str((execution_summary or {}).get("no_op_reason") or "execution_blocked")
+        session_guard_rejected = str(
+            (execution_summary or {}).get("session_guard_rejected") or ""
+        ).strip()
+        if session_guard_rejected:
+            result = f"Partially submitted - {session_guard_rejected}"
+        elif execution_blocked:
+            result = f"Blocked - {execution_reason}"
+        else:
+            result = "OK - executed"
         return StrategyCycleResult(
-            result=f"Blocked - {execution_reason}" if execution_blocked else "OK - executed",
+            result=result,
             signal_metadata=dict(signal_metadata or {}),
             target_weights=dict(resolved_target_weights or {}),
             execution_summary=dict(execution_summary or {}),

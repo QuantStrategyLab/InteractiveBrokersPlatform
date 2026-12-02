@@ -861,6 +861,11 @@ class _RebalanceOrderOutcome:
     buying_power: float = 0.0
     finalized_early: bool = False
     drift_context: _DriftNotesContext | None = None
+    # A session-guard refusal can arrive after earlier orders in the same
+    # cycle were already accepted by the broker.  The reason is carried back
+    # so the cycle keeps its partial results instead of being rewritten as a
+    # no-action/skipped outcome.
+    session_guard_rejected: str | None = None
 
 
 def _resolve_rebalance_options(
