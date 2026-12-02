@@ -23,7 +23,12 @@ def _fixed_session_guard_clock(monkeypatch):
     Session-guard tests replace this clock with an explicit closed/opening
     instant.  Production still reads the wall clock.
     """
-    from quant_platform_kit.common import session_guarded_execution_port as guard
+    try:
+        from quant_platform_kit.common import session_guarded_execution_port as guard
+    except ImportError:
+        # The tqqq-offline-risk job pins an older QPK without the guard; its
+        # tests never reach the submit path, so there is nothing to pin.
+        return
 
     market_open = real_datetime(2026, 12, 9, 17, 0, tzinfo=timezone.utc)  # 12:00 ET
 
