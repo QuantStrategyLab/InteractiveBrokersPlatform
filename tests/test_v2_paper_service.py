@@ -1912,19 +1912,19 @@ def test_execution_runner_reserves_buys_across_repeated_cash_only_cycles(
     assert len(delegate.submitted) == first_order_count
     assert len(runner._buy_reservations) == first_order_count
 
-    # Once both snapshot.positions and current_shares reflect the fills,
-    # the reservations clear.
-    filled_positions = {
-        order.symbol: int(round(order.quantity)) for order in delegate.submitted
-    }
+    # Once the account snapshot certifies settled_buy_order_ids AND the
+    # monotonic PaperPositionSnapshot includes those IDs, reservations clear.
     current_snapshot[0] = PaperPositionSnapshot(
         observed_at=NOW + timedelta(minutes=2),
-        positions={sym: float(qty) for sym, qty in filled_positions.items()},
+        positions={
+            order.symbol: float(int(round(order.quantity)))
+            for order in delegate.submitted
+        },
         reconciled_order_ids=reconciled_ids,
     )
     assert runner._effective_settled_cash_for_cycle(
         50_000.0,
-        current_shares=filled_positions,
+        settled_buy_order_ids=reconciled_ids,
     ) == pytest.approx(50_000.0)
     assert runner._buy_reservations == []
 
@@ -1987,7 +1987,7 @@ def test_execution_runner_retains_buy_reservation_on_indeterminate_status(
     assert delegate.calls == 1
 
 
-def test_execution_runner_reconciles_overlapping_buys_cumulatively(
+def test_execution_runner_reconciles_buys_by_explicit_order_id(
     frozen_spec_path: Path,
 ) -> None:
     from interactive_brokers_platform.application.v2_paper_service import (
@@ -2010,142 +2010,46 @@ def test_execution_runner_reconciles_overlapping_buys_cumulatively(
             symbol="QQQ",
             quantity=5,
             reserved_cash_usd=2_500.0,
-            baseline_shares=0,
             broker_order_id="BUY-1",
         ),
         _PaperBuyReservation(
             symbol="QQQ",
             quantity=5,
             reserved_cash_usd=2_500.0,
-            baseline_shares=0,
             broker_order_id="BUY-2",
         ),
     ]
-    # Only 5 shares filled while both IDs are visible: aggregate holdings cannot
-    # distinguish which order filled, so both reservations keep their identity.
+    # Reconciling only BUY-2 via settled_buy_order_ids clears BUY-2 without
+    # disturbing BUY-1, even if intervening sells changed net holdings.
     current_snapshot[0] = PaperPositionSnapshot(
         observed_at=NOW + timedelta(minutes=1),
+        positions={"QQQ": 0.0},
+        reconciled_order_ids=frozenset({"BUY-1", "BUY-2"}),
+    )
+    assert runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        settled_buy_order_ids=("BUY-2",),
+    ) == pytest.approx(7_500.0)
+    assert [r.broker_order_id for r in runner._buy_reservations] == ["BUY-1"]
+
+    # An out-of-order older snapshot must not clear remaining reservations.
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW,
         positions={"QQQ": 5.0},
         reconciled_order_ids=frozenset({"BUY-1", "BUY-2"}),
     )
-    effective_after_first = runner._effective_settled_cash_for_cycle(
+    assert runner._effective_settled_cash_for_cycle(
         10_000.0,
-        current_shares={"QQQ": 5},
-    )
-    assert len(runner._buy_reservations) == 2
-    assert effective_after_first == pytest.approx(5_000.0)
+        settled_buy_order_ids=("BUY-1",),
+    ) == pytest.approx(7_500.0)
+    assert [r.broker_order_id for r in runner._buy_reservations] == ["BUY-1"]
 
-    # If BUY-1 then cancels unfilled (because BUY-2 was the one that filled),
-    # BUY-1 is still attributable and releasing it lets BUY-2 clear on the 5
-    # shares already held.
+    # Explicit terminal cancellation clears BUY-1 cleanly.
     assert runner.reconcile_terminal_buy_order(
         "BUY-1",
         terminal_status="cancelled",
         filled_quantity=0,
     ) is True
-    assert runner._effective_settled_cash_for_cycle(
-        10_000.0,
-        current_shares={"QQQ": 5},
-    ) == pytest.approx(10_000.0)
-    assert runner._buy_reservations == []
-
-    # When both 5-share orders fill (10 shares total), both clear together.
-    runner._buy_reservations = [
-        _PaperBuyReservation(
-            symbol="QQQ",
-            quantity=5,
-            reserved_cash_usd=2_500.0,
-            baseline_shares=0,
-            broker_order_id="BUY-1B",
-        ),
-        _PaperBuyReservation(
-            symbol="QQQ",
-            quantity=5,
-            reserved_cash_usd=2_500.0,
-            baseline_shares=0,
-            broker_order_id="BUY-2B",
-        ),
-    ]
-    current_snapshot[0] = PaperPositionSnapshot(
-        observed_at=NOW + timedelta(minutes=2),
-        positions={"QQQ": 10.0},
-        reconciled_order_ids=frozenset({"BUY-1B", "BUY-2B"}),
-    )
-    assert runner._effective_settled_cash_for_cycle(
-        10_000.0,
-        current_shares={"QQQ": 10},
-    ) == pytest.approx(10_000.0)
-    assert runner._buy_reservations == []
-
-    # Partial-fill overlap: 5 shares from baseline=0 followed by 3 shares from
-    # baseline=2 produces 8 total shares (not 10).
-    runner._buy_reservations = [
-        _PaperBuyReservation(
-            symbol="QQQ",
-            quantity=5,
-            reserved_cash_usd=2_500.0,
-            baseline_shares=0,
-            broker_order_id="BUY-3",
-        ),
-        _PaperBuyReservation(
-            symbol="QQQ",
-            quantity=3,
-            reserved_cash_usd=1_500.0,
-            baseline_shares=2,
-            broker_order_id="BUY-4",
-        ),
-    ]
-    current_snapshot[0] = PaperPositionSnapshot(
-        observed_at=NOW + timedelta(minutes=3),
-        positions={"QQQ": 8.0},
-        reconciled_order_ids=frozenset({"BUY-3", "BUY-4"}),
-    )
-    assert runner._effective_settled_cash_for_cycle(
-        10_000.0,
-        current_shares={"QQQ": 8},
-    ) == pytest.approx(10_000.0)
-    assert runner._buy_reservations == []
-
-    # Reverse-order reconciliation: if BUY-6 appears in reconciled_order_ids
-    # before BUY-5, neither clears prematurely and BUY-5's baseline is untouched;
-    # once both reconcile at 8 shares, both clear cleanly.
-    runner._buy_reservations = [
-        _PaperBuyReservation(
-            symbol="QQQ",
-            quantity=5,
-            reserved_cash_usd=2_500.0,
-            baseline_shares=0,
-            broker_order_id="BUY-5",
-        ),
-        _PaperBuyReservation(
-            symbol="QQQ",
-            quantity=3,
-            reserved_cash_usd=1_500.0,
-            baseline_shares=2,
-            broker_order_id="BUY-6",
-        ),
-    ]
-    current_snapshot[0] = PaperPositionSnapshot(
-        observed_at=NOW + timedelta(minutes=4),
-        positions={"QQQ": 5.0},
-        reconciled_order_ids=frozenset({"BUY-6"}),
-    )
-    assert runner._effective_settled_cash_for_cycle(
-        10_000.0,
-        current_shares={"QQQ": 5},
-    ) == pytest.approx(6_000.0)
-    assert len(runner._buy_reservations) == 2
-    assert runner._buy_reservations[0].baseline_shares == 0
-
-    current_snapshot[0] = PaperPositionSnapshot(
-        observed_at=NOW + timedelta(minutes=5),
-        positions={"QQQ": 8.0},
-        reconciled_order_ids=frozenset({"BUY-5", "BUY-6"}),
-    )
-    assert runner._effective_settled_cash_for_cycle(
-        10_000.0,
-        current_shares={"QQQ": 8},
-    ) == pytest.approx(10_000.0)
     assert runner._buy_reservations == []
 
 
@@ -2185,8 +2089,14 @@ def test_execution_runner_reconciles_cancelled_buy_terminal_outcome(
     ]
     assert order_ids
 
-    with pytest.raises(ValueError, match="NON_TERMINAL_BUY_STATUS"):
+    with pytest.raises(ValueError, match="NON_TERMINAL_UNFILLED_BUY_STATUS"):
         runner.reconcile_terminal_buy_order(order_ids[0], terminal_status="submitted")
+    with pytest.raises(ValueError, match="NON_TERMINAL_UNFILLED_BUY_STATUS"):
+        runner.reconcile_terminal_buy_order(
+            order_ids[0],
+            terminal_status="filled",
+            filled_quantity=10,
+        )
 
     for order_id in order_ids:
         assert runner.reconcile_terminal_buy_order(
@@ -2195,79 +2105,7 @@ def test_execution_runner_reconciles_cancelled_buy_terminal_outcome(
             filled_quantity=0,
         ) is True
     assert runner._buy_reservations == []
-    assert runner._effective_settled_cash_for_cycle(
-        50_000.0,
-        current_shares={},
-    ) == pytest.approx(50_000.0)
-
-
-def test_execution_runner_accounts_for_intervening_sells_and_terminal_fill(
-    frozen_spec_path: Path,
-) -> None:
-    from interactive_brokers_platform.application.v2_paper_service import (
-        _PaperBuyReservation,
-    )
-
-    delegate = _Delegate()
-    current_snapshot = [
-        PaperPositionSnapshot(observed_at=NOW, positions={"SPY": 5.0})
-    ]
-    runner = V2PaperExecutionRunner(
-        config=_active_config(),
-        delegate=delegate,
-        load_halt_marker=_loader(_clear_marker()),
-        load_heartbeat_observations=_loader(_healthy_observations()),
-        load_paper_positions=lambda: current_snapshot[0],
-        spec_path=frozen_spec_path,
-        now=_Clock(NOW),
-    )
-    # 10-share buy from baseline=0 partially filled 5 shares; an intervening
-    # sell disposes of those 5 shares, then the remaining 5 shares fill so net
-    # holdings finish at 5 shares.
-    runner._buy_reservations = [
-        _PaperBuyReservation(
-            symbol="SPY",
-            quantity=10,
-            reserved_cash_usd=5_000.0,
-            baseline_shares=0,
-            broker_order_id="BUY-SPY-10",
-        )
-    ]
-    runner._record_intervening_sell(symbol="SPY", quantity=5)
-    current_snapshot[0] = PaperPositionSnapshot(
-        observed_at=NOW + timedelta(minutes=1),
-        positions={"SPY": 5.0},
-        reconciled_order_ids=frozenset({"BUY-SPY-10"}),
-    )
-    assert runner._effective_settled_cash_for_cycle(
-        10_000.0,
-        current_shares={"SPY": 5},
-    ) == pytest.approx(10_000.0)
-    assert runner._buy_reservations == []
-
-    # Explicit terminal filled reconciliation also releases a completed buy
-    # (and rejects under-filled counts).
-    runner._buy_reservations = [
-        _PaperBuyReservation(
-            symbol="QQQ",
-            quantity=10,
-            reserved_cash_usd=5_000.0,
-            baseline_shares=0,
-            broker_order_id="BUY-QQQ-10",
-        )
-    ]
-    with pytest.raises(ValueError, match="FILLED_QUANTITY_BELOW_RESERVED_QUANTITY"):
-        runner.reconcile_terminal_buy_order(
-            "BUY-QQQ-10",
-            terminal_status="filled",
-            filled_quantity=5,
-        )
-    assert runner.reconcile_terminal_buy_order(
-        "BUY-QQQ-10",
-        terminal_status="filled",
-        filled_quantity=10,
-    ) is True
-    assert runner._buy_reservations == []
+    assert runner._effective_settled_cash_for_cycle(50_000.0) == pytest.approx(50_000.0)
 
 
 def test_execution_runner_retains_unknown_buy_outcome_across_retry(

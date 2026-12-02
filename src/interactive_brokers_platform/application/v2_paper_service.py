@@ -1945,40 +1945,12 @@ class _PaperBuyReservation:
     symbol: str
     quantity: int
     reserved_cash_usd: float
-    baseline_shares: int = 0
     broker_order_id: str | None = None
 
 
 _TERMINAL_UNFILLED_BUY_STATUSES = frozenset(
     {"cancelled", "canceled", "expired", "rejected", "inactive", "done_for_day"}
 )
-_TERMINAL_BUY_STATUSES = _TERMINAL_UNFILLED_BUY_STATUSES | frozenset({"filled"})
-
-
-def _symbol_buy_group_cleared(
-    group: Sequence[_PaperBuyReservation],
-    *,
-    reconciled_order_ids: set[str],
-    snapshot_qty: float,
-    input_qty: int,
-) -> bool:
-    """Return True only when every reservation in a symbol group is reflected."""
-
-    if any(
-        r.broker_order_id is None or r.broker_order_id not in reconciled_order_ids
-        for r in group
-    ):
-        return False
-    frontier: int | None = None
-    for reservation in group:
-        effective_baseline = (
-            reservation.baseline_shares
-            if frontier is None
-            else max(reservation.baseline_shares, frontier)
-        )
-        frontier = effective_baseline + reservation.quantity
-    assert frontier is not None
-    return snapshot_qty >= frontier - 1e-9 and input_qty >= frontier
 
 
 def _is_definitive_unsubmitted_buy_rejection(report: object) -> bool:
@@ -2134,11 +2106,6 @@ def _submit_planned_cycle(  # noqa: C901
             break
         if buy_tracker is not None and buy_reservation is not None:
             buy_tracker._attach_buy_order_id(buy_reservation, broker_order_id)
-        elif buy_tracker is not None and intent.side == "sell":
-            buy_tracker._record_intervening_sell(
-                symbol=str(intent.symbol).strip().upper(),
-                quantity=int(round(float(intent.quantity))),
-            )
         submitted_reports.append(report)
 
     orders_placed = len(submitted_reports)
@@ -2251,64 +2218,53 @@ class V2PaperExecutionRunner:
     def _reconcile_buy_reservations_locked(
         self,
         *,
-        current_shares: Mapping[str, int],
+        settled_buy_order_ids: Iterable[str] = (),
     ) -> None:
-        if self._load_paper_positions is None:
-            return
-        try:
-            snapshot = self._load_paper_positions()
-        except Exception:
-            return
-        if not isinstance(snapshot, PaperPositionSnapshot):
-            return
-        if (
-            self._buy_snapshot_watermark is not None
-            and snapshot.observed_at < self._buy_snapshot_watermark
-        ):
-            return
-        self._buy_snapshot_watermark = snapshot.observed_at
-        self._buy_reconciled_order_ids.update(snapshot.reconciled_order_ids)
-        snapshot_positions: dict[str, float] = {}
-        for sym, qty in snapshot.positions.items():
-            if isinstance(sym, str) and not isinstance(qty, bool):
-                try:
-                    qty_val = float(qty)
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(qty_val):
-                    snapshot_positions[sym.strip().upper()] = qty_val
-        normalized_shares: dict[str, int] = {}
-        for sym, qty in current_shares.items():
-            if isinstance(sym, str) and isinstance(qty, int) and not isinstance(qty, bool):
-                normalized_shares[sym.strip().upper()] = qty
-
-        by_symbol: dict[str, list[_PaperBuyReservation]] = {}
-        for reservation in self._buy_reservations:
-            by_symbol.setdefault(reservation.symbol, []).append(reservation)
-
-        cleared_symbols = {
-            symbol
-            for symbol, group in by_symbol.items()
-            if _symbol_buy_group_cleared(
-                group,
-                reconciled_order_ids=self._buy_reconciled_order_ids,
-                snapshot_qty=snapshot_positions.get(symbol, 0.0),
-                input_qty=normalized_shares.get(symbol, 0),
-            )
+        confirmed_settled = {
+            str(order_id).strip()
+            for order_id in settled_buy_order_ids
+            if isinstance(order_id, str) and order_id.strip()
         }
+        if not confirmed_settled:
+            return
+        if self._load_paper_positions is not None:
+            try:
+                snapshot = self._load_paper_positions()
+            except Exception:
+                return
+            if not isinstance(snapshot, PaperPositionSnapshot):
+                return
+            if (
+                self._buy_snapshot_watermark is not None
+                and snapshot.observed_at < self._buy_snapshot_watermark
+            ):
+                return
+            self._buy_snapshot_watermark = snapshot.observed_at
+            self._buy_reconciled_order_ids.update(snapshot.reconciled_order_ids)
+            confirmed_settled &= self._buy_reconciled_order_ids
+        if not confirmed_settled:
+            return
         self._buy_reservations = [
             reservation
             for reservation in self._buy_reservations
-            if reservation.symbol not in cleared_symbols
+            if reservation.broker_order_id is None
+            or reservation.broker_order_id not in confirmed_settled
         ]
 
-    def _record_intervening_sell(self, *, symbol: str, quantity: int) -> None:
-        if quantity <= 0:
-            return
+    def _effective_settled_cash_for_cycle(
+        self,
+        settled_cash_usd: float,
+        *,
+        settled_buy_order_ids: Iterable[str] = (),
+    ) -> float:
         with self._buy_lock:
-            for reservation in self._buy_reservations:
-                if reservation.symbol == symbol:
-                    reservation.baseline_shares -= quantity
+            self._reconcile_buy_reservations_locked(
+                settled_buy_order_ids=settled_buy_order_ids
+            )
+            reserved_cash = sum(r.reserved_cash_usd for r in self._buy_reservations)
+        if not _is_non_negative_finite_number(settled_cash_usd):
+            return settled_cash_usd
+        return max(0.0, float(settled_cash_usd) - reserved_cash)
 
     def reconcile_terminal_buy_order(
         self,
@@ -2317,20 +2273,20 @@ class V2PaperExecutionRunner:
         terminal_status: str,
         filled_quantity: int = 0,
     ) -> bool:
-        """Release obligations for a confirmed terminal buy order outcome.
+        """Release unfilled cash/share obligations for a confirmed terminal buy.
 
-        Accepts confirmed terminal non-working statuses (``filled``,
-        ``cancelled``, ``canceled``, ``expired``, ``rejected``, ``inactive``,
-        ``done_for_day``) and rejects working statuses so active broker orders
-        cannot prematurely free their cash reservation.
+        Only terminal non-working unfilled/partial statuses (``cancelled``,
+        ``canceled``, ``expired``, ``rejected``, ``inactive``, ``done_for_day``)
+        are accepted. Completed fills must be released via ``run_cycle`` with
+        ``settled_buy_order_ids`` once the account snapshot reflects the fill.
         """
 
         order_id = str(broker_order_id or "").strip()
         if not order_id:
             raise ValueError("INVALID_BROKER_ORDER_ID")
         status_norm = str(terminal_status or "").strip().lower()
-        if status_norm not in _TERMINAL_BUY_STATUSES:
-            raise ValueError(f"NON_TERMINAL_BUY_STATUS: {terminal_status!r}")
+        if status_norm not in _TERMINAL_UNFILLED_BUY_STATUSES:
+            raise ValueError(f"NON_TERMINAL_UNFILLED_BUY_STATUS: {terminal_status!r}")
         if (
             isinstance(filled_quantity, bool)
             or not isinstance(filled_quantity, int)
@@ -2345,11 +2301,6 @@ class V2PaperExecutionRunner:
                 if reservation.broker_order_id != order_id:
                     updated.append(reservation)
                     continue
-                if status_norm == "filled":
-                    if filled_quantity < reservation.quantity:
-                        raise ValueError("FILLED_QUANTITY_BELOW_RESERVED_QUANTITY")
-                    matched = True
-                    continue
                 matched = True
                 if filled_quantity == 0:
                     continue
@@ -2360,20 +2311,6 @@ class V2PaperExecutionRunner:
                 updated.append(reservation)
             self._buy_reservations = updated
             return matched
-
-    def _effective_settled_cash_for_cycle(
-        self,
-        settled_cash_usd: float,
-        *,
-        current_shares: Mapping[str, int] = (),  # type: ignore[assignment]
-    ) -> float:
-        shares_map = current_shares if isinstance(current_shares, Mapping) else {}
-        with self._buy_lock:
-            self._reconcile_buy_reservations_locked(current_shares=shares_map)
-            reserved_cash = sum(r.reserved_cash_usd for r in self._buy_reservations)
-        if not _is_non_negative_finite_number(settled_cash_usd):
-            return settled_cash_usd
-        return max(0.0, float(settled_cash_usd) - reserved_cash)
 
     def _reserve_buy_intent(
         self,
@@ -2389,10 +2326,8 @@ class V2PaperExecutionRunner:
             order_cash = (
                 proposal.estimated_notional_usd + proposal.estimated_commission_usd
             )
-            baseline_shares = proposal.current_shares
         else:
             order_cash = float(intent.quantity) * float(intent.limit_price or 0.0)
-            baseline_shares = 0
 
         with self._buy_lock:
             if any(r.broker_order_id is None for r in self._buy_reservations):
@@ -2409,7 +2344,6 @@ class V2PaperExecutionRunner:
                 symbol=symbol,
                 quantity=intent_qty,
                 reserved_cash_usd=order_cash,
-                baseline_shares=baseline_shares,
                 broker_order_id=None,
             )
             self._buy_reservations.append(reservation)
@@ -2454,6 +2388,7 @@ class V2PaperExecutionRunner:
         cost_drift_config: ExecutionCostDriftConfig | None = None,
         nav_observations: Iterable[NavCashFlowObservation] = (),
         require_frozen_spec: bool | None = None,
+        settled_buy_order_ids: Iterable[str] = (),
     ) -> V2PaperCycleExecutionResult:
         """Plan one cycle, refresh the guard decision, then submit it."""
 
@@ -2469,7 +2404,7 @@ class V2PaperExecutionRunner:
                 if self._config.dry_run_only
                 else self._effective_settled_cash_for_cycle(
                     settled_cash_usd,
-                    current_shares=current_shares,
+                    settled_buy_order_ids=settled_buy_order_ids,
                 )
             )
             plan = plan_v2_paper_cycle(
