@@ -561,6 +561,8 @@ class V2PreSubmitGuardedExecutionPort:
         self._last_decision: V2PreSubmitDecision | None = None
         self._paper_sell_lock = Lock()
         self._paper_sell_reservations: list[_PaperSellReservation] = []
+        self._paper_positions_watermark: datetime | None = None
+        self._paper_reconciled_ids: set[str] = set()
         self._active_context = local()
 
         if config.mode == "pilot_live":
@@ -843,6 +845,14 @@ class V2PreSubmitGuardedExecutionPort:
             freshness_reasons = self._recheck_freshness_before_delegate(context)
             if freshness_reasons:
                 return freshness_reasons, None
+            if self._paper_positions_watermark is not None:
+                if observed_utc < self._paper_positions_watermark:
+                    return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
+                if (
+                    observed_utc == self._paper_positions_watermark
+                    and not self._paper_reconciled_ids.issubset(reconciled_ids)
+                ):
+                    return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
             active = [
                 entry
                 for entry in self._paper_sell_reservations
@@ -852,13 +862,22 @@ class V2PreSubmitGuardedExecutionPort:
                     and entry.broker_order_id in reconciled_ids
                 )
             ]
-            self._paper_sell_reservations = active
             reserved = sum(
                 (entry.quantity for entry in active if entry.symbol == context.symbol),
                 Decimal("0"),
             )
             if qty > held - pending_sell - reserved:
                 return ("PAPER_SELL_REDUCTION_UNPROVEN",), None
+            # Advance watermark and prune reconciled reservations only on acceptance.
+            if (
+                self._paper_positions_watermark is None
+                or observed_utc > self._paper_positions_watermark
+            ):
+                self._paper_positions_watermark = observed_utc
+                self._paper_reconciled_ids = set(reconciled_ids)
+            else:
+                self._paper_reconciled_ids.update(reconciled_ids)
+            self._paper_sell_reservations = active
             # Retain unreconciled reservations until the broker snapshot
             # explicitly includes broker_order_id or clears the hold window.
             reservation = _PaperSellReservation(

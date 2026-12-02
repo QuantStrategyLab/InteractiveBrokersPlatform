@@ -1544,3 +1544,16 @@ def test_paper_sell_reconciled_snapshot_does_not_double_count_reservations() -> 
     third_report = guard.submit_order(_order("sell", symbol="QQQ", quantity=30.0))
     assert third_report.broker_order_id == "ord-3"
     assert len(delegate.submitted) == 3
+
+    # An out-of-order older (yet still fresh) snapshot cannot be reused after
+    # reconciliation pruned earlier reservations.
+    snapshot = PaperPositionSnapshot(
+        observed_at=NOW,
+        positions={"QQQ": 100.0},
+        pending_sell_quantities={},
+        reconciled_order_ids=frozenset(),
+    )
+    with pytest.raises(V2PreSubmitBlocked) as older_exc:
+        guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert older_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
+    assert len(delegate.submitted) == 3
