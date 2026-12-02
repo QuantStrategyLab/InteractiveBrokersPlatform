@@ -1945,7 +1945,29 @@ class _PaperBuyReservation:
     symbol: str
     quantity: int
     reserved_cash_usd: float
+    baseline_shares: int = 0
     broker_order_id: str | None = None
+
+
+def _is_definitive_unsubmitted_buy_rejection(report: object) -> bool:
+    """Return True only when a report proves a buy was never submitted."""
+
+    broker_order_id = getattr(report, "broker_order_id", None)
+    if isinstance(broker_order_id, str) and broker_order_id.strip():
+        return False
+    status = str(getattr(report, "status", "") or "").strip().lower()
+    if status not in ("rejected", "skipped"):
+        return False
+    filled = getattr(report, "filled_quantity", None)
+    if filled is None:
+        return True
+    if isinstance(filled, bool):
+        return False
+    try:
+        filled_val = float(filled)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(filled_val) and filled_val == 0.0
 
 
 def _submit_planned_cycle(  # noqa: C901
@@ -2070,10 +2092,9 @@ def _submit_planned_cycle(  # noqa: C901
             break
         status_norm = str(getattr(report, "status", "") or "").strip().lower()
         broker_order_id = str(getattr(report, "broker_order_id", "") or "").strip() or None
-        filled_qty = float(getattr(report, "filled_quantity", 0.0) or 0.0)
         if status_norm not in _ACCEPTED_ORDER_STATUSES:
             if buy_tracker is not None and buy_reservation is not None:
-                if broker_order_id is None and filled_qty <= 0.0:
+                if _is_definitive_unsubmitted_buy_rejection(report):
                     buy_tracker._release_buy_reservation(buy_reservation)
                 else:
                     buy_tracker._attach_buy_order_id(buy_reservation, broker_order_id)
@@ -2190,7 +2211,11 @@ class V2PaperExecutionRunner:
     def _get_scaling_decision(self) -> CapitalScalingDecision | None:
         return self._latest_scaling_decision
 
-    def _reconcile_buy_reservations_locked(self) -> None:
+    def _reconcile_buy_reservations_locked(
+        self,
+        *,
+        current_shares: Mapping[str, int],
+    ) -> None:
         if self._load_paper_positions is None:
             return
         try:
@@ -2206,16 +2231,42 @@ class V2PaperExecutionRunner:
             return
         self._buy_snapshot_watermark = snapshot.observed_at
         self._buy_reconciled_order_ids.update(snapshot.reconciled_order_ids)
-        self._buy_reservations = [
-            reservation
-            for reservation in self._buy_reservations
-            if reservation.broker_order_id is None
-            or reservation.broker_order_id not in self._buy_reconciled_order_ids
-        ]
+        snapshot_positions: dict[str, float] = {}
+        for sym, qty in snapshot.positions.items():
+            if isinstance(sym, str) and not isinstance(qty, bool):
+                try:
+                    qty_val = float(qty)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(qty_val):
+                    snapshot_positions[sym.strip().upper()] = qty_val
+        normalized_shares: dict[str, int] = {}
+        for sym, qty in current_shares.items():
+            if isinstance(sym, str) and isinstance(qty, int) and not isinstance(qty, bool):
+                normalized_shares[sym.strip().upper()] = qty
 
-    def _effective_settled_cash_for_cycle(self, settled_cash_usd: float) -> float:
+        retained: list[_PaperBuyReservation] = []
+        for reservation in self._buy_reservations:
+            target_shares = reservation.baseline_shares + reservation.quantity
+            reconciled_and_reflected = (
+                reservation.broker_order_id is not None
+                and reservation.broker_order_id in self._buy_reconciled_order_ids
+                and snapshot_positions.get(reservation.symbol, 0.0) >= target_shares - 1e-9
+                and normalized_shares.get(reservation.symbol, 0) >= target_shares
+            )
+            if not reconciled_and_reflected:
+                retained.append(reservation)
+        self._buy_reservations = retained
+
+    def _effective_settled_cash_for_cycle(
+        self,
+        settled_cash_usd: float,
+        *,
+        current_shares: Mapping[str, int] = (),  # type: ignore[assignment]
+    ) -> float:
+        shares_map = current_shares if isinstance(current_shares, Mapping) else {}
         with self._buy_lock:
-            self._reconcile_buy_reservations_locked()
+            self._reconcile_buy_reservations_locked(current_shares=shares_map)
             reserved_cash = sum(r.reserved_cash_usd for r in self._buy_reservations)
         if not _is_non_negative_finite_number(settled_cash_usd):
             return settled_cash_usd
@@ -2235,9 +2286,11 @@ class V2PaperExecutionRunner:
             order_cash = (
                 proposal.estimated_notional_usd + proposal.estimated_commission_usd
             )
+            baseline_shares = proposal.current_shares
             desired_delta = max(0, proposal.raw_target_shares - proposal.current_shares)
         else:
             order_cash = float(intent.quantity) * float(intent.limit_price or 0.0)
+            baseline_shares = 0
             desired_delta = intent_qty
 
         with self._buy_lock:
@@ -2258,6 +2311,7 @@ class V2PaperExecutionRunner:
                 symbol=symbol,
                 quantity=intent_qty,
                 reserved_cash_usd=order_cash,
+                baseline_shares=baseline_shares,
                 broker_order_id=None,
             )
             self._buy_reservations.append(reservation)
@@ -2315,7 +2369,10 @@ class V2PaperExecutionRunner:
             effective_settled_cash = (
                 settled_cash_usd
                 if self._config.dry_run_only
-                else self._effective_settled_cash_for_cycle(settled_cash_usd)
+                else self._effective_settled_cash_for_cycle(
+                    settled_cash_usd,
+                    current_shares=current_shares,
+                )
             )
             plan = plan_v2_paper_cycle(
                 config=self._config,

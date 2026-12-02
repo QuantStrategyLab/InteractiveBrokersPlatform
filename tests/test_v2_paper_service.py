@@ -1895,7 +1895,8 @@ def test_execution_runner_reserves_buys_across_repeated_cash_only_cycles(
     assert second.orders_placed == 0
     assert len(delegate.submitted) == first_order_count
 
-    # Once a newer snapshot reconciles the submitted broker order IDs, reservations clear.
+    # A working order visible in reconciled_order_ids without filled positions
+    # must NOT clear the cash reservation.
     reconciled_ids = frozenset(
         str(report.broker_order_id)
         for report in first.submitted_reports
@@ -1906,8 +1907,84 @@ def test_execution_runner_reserves_buys_across_repeated_cash_only_cycles(
         positions={},
         reconciled_order_ids=reconciled_ids,
     )
-    assert runner._effective_settled_cash_for_cycle(50_000.0) == pytest.approx(50_000.0)
+    working_retry = runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert working_retry.orders_placed == 0
+    assert len(delegate.submitted) == first_order_count
+    assert len(runner._buy_reservations) == first_order_count
+
+    # Once both snapshot.positions and current_shares reflect the fills,
+    # the reservations clear.
+    filled_positions = {
+        order.symbol: int(round(order.quantity)) for order in delegate.submitted
+    }
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=2),
+        positions={sym: float(qty) for sym, qty in filled_positions.items()},
+        reconciled_order_ids=reconciled_ids,
+    )
+    assert runner._effective_settled_cash_for_cycle(
+        50_000.0,
+        current_shares=filled_positions,
+    ) == pytest.approx(50_000.0)
     assert runner._buy_reservations == []
+
+
+def test_execution_runner_retains_buy_reservation_on_indeterminate_status(
+    frozen_spec_path: Path,
+) -> None:
+    class _UnknownStatusOnceDelegate(_Delegate):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def submit_order(self, intent: OrderIntent) -> ExecutionReport:
+            self.calls += 1
+            if self.calls == 1:
+                return ExecutionReport(
+                    symbol=intent.symbol,
+                    side=intent.side,
+                    quantity=intent.quantity,
+                    status="unknown",
+                    broker_order_id=None,
+                    filled_quantity=0.0,
+                )
+            return super().submit_order(intent)
+
+    delegate = _UnknownStatusOnceDelegate()
+    snapshot = PaperPositionSnapshot(observed_at=NOW, positions={})
+    runner = V2PaperExecutionRunner(
+        config=_active_config(),
+        delegate=delegate,
+        load_halt_marker=_loader(_clear_marker()),
+        load_heartbeat_observations=_loader(_healthy_observations()),
+        load_paper_positions=_loader(snapshot),
+        spec_path=frozen_spec_path,
+        now=_Clock(NOW),
+    )
+    cycle_params = {
+        "prior_hwm_state": _hwm(),
+        "prior_scaling_state": None,
+        "prior_net_deposits_usd": 50_000.0,
+        "ending_equity_usd": 50_000.0,
+        "settled_cash_usd": 50_000.0,
+        "monthly_total_returns": _returns(),
+        "spy_daily_closes": _spy_closes(),
+        "prior_regime_risk_on": True,
+        "prices_usd": _prices(),
+        "current_shares": {},
+        "quotes": _quotes(),
+    }
+    first = runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert first.ok is False
+    assert first.orders_placed == 0
+    assert len(first.rejected_reports) == 1
+    assert delegate.calls == 1
+
+    retry = runner.run_cycle(**cycle_params)  # type: ignore[arg-type]
+    assert retry.ok is False
+    assert retry.orders_placed == 0
+    assert "PENDING_UNKNOWN_BUY_OUTCOME" in retry.session_rejected_reasons
+    assert delegate.calls == 1
 
 
 def test_execution_runner_retains_unknown_buy_outcome_across_retry(
