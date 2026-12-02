@@ -2055,6 +2055,35 @@ def test_execution_runner_reconciles_overlapping_buys_cumulatively(
     ) == pytest.approx(10_000.0)
     assert runner._buy_reservations == []
 
+    # Partial-fill overlap: 5 shares from baseline=0 followed by 3 shares from
+    # baseline=2 produces 8 total shares (not 10).
+    runner._buy_reservations = [
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=5,
+            reserved_cash_usd=2_500.0,
+            baseline_shares=0,
+            broker_order_id="BUY-3",
+        ),
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=3,
+            reserved_cash_usd=1_500.0,
+            baseline_shares=2,
+            broker_order_id="BUY-4",
+        ),
+    ]
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=3),
+        positions={"QQQ": 8.0},
+        reconciled_order_ids=frozenset({"BUY-3", "BUY-4"}),
+    )
+    assert runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        current_shares={"QQQ": 8},
+    ) == pytest.approx(10_000.0)
+    assert runner._buy_reservations == []
+
 
 def test_execution_runner_reconciles_cancelled_buy_terminal_outcome(
     frozen_spec_path: Path,
