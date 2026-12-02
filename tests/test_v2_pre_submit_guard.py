@@ -1414,3 +1414,77 @@ def test_paper_sell_requires_proven_long_and_pending_reduction(decision_case: ob
     guard_with_snap.submit_order(_order("sell", symbol="QQQ", quantity=6.0))
     assert len(delegate.submitted) == 1
     assert delegate.submitted[0].quantity == 6.0
+
+
+def test_paper_sell_reserves_quantity_across_consecutive_submits_against_same_snapshot() -> None:
+    clock = _Clock(NOW)
+    snapshot = PaperPositionSnapshot(
+        observed_at=NOW,
+        positions={"QQQ": 10.0},
+    )
+    delegate = _Delegate()
+    guard = V2PreSubmitGuardedExecutionPort(
+        delegate,
+        config=_paper_config(paper_positions_max_age=timedelta(minutes=2)),
+        load_halt_marker=lambda: _clear_marker(clock.moment),
+        load_heartbeat_observations=lambda: _healthy_observations(clock.moment),
+        load_capital_scaling_decision=_loader(_no_new_risk_decision()),
+        load_paper_positions=lambda: snapshot,
+        now=clock,
+    )
+
+    # First 10-share sell succeeds and reserves all 10 shares.
+    guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert len(delegate.submitted) == 1
+
+    # Second sell against the same still-fresh snapshot must be refused.
+    clock.moment = NOW + timedelta(seconds=10)
+    with pytest.raises(V2PreSubmitBlocked) as second_exc:
+        guard.submit_order(_order("sell", symbol="QQQ", quantity=10.0))
+    assert second_exc.value.reason_codes == ("PAPER_SELL_REDUCTION_UNPROVEN",)
+    assert len(delegate.submitted) == 1
+
+    # Once a reconciled snapshot is newer than the hold window, prior
+    # reservation clears on the same guard instance and remaining shares sell.
+    later = NOW + timedelta(minutes=3)
+    clock.moment = later
+    snapshot = PaperPositionSnapshot(observed_at=later, positions={"QQQ": 4.0})
+    guard.submit_order(_order("sell", symbol="QQQ", quantity=4.0))
+    assert len(delegate.submitted) == 2
+
+
+def test_pilot_live_rechecks_v2_freshness_after_pilot_cap_io(tmp_path: Path) -> None:
+    clock = _Clock(NOW)
+    binding = _binding()
+    record = _record_json(binding, max_capital="10000.00", max_loss="1000.00")
+    store = build_pilot_cap_state_store(tmp_path / "pilot.json")
+
+    def slow_facts_loader() -> PilotAccountFacts:
+        # Advance past heartbeat_max_age while pilot cap loads fresh facts.
+        clock.moment = NOW + timedelta(seconds=60)
+        return _facts(observed_at=clock.moment, deployed=0.0, sellable={"QQQ": 100.0})
+
+    wiring = PilotLiveGuardWiring(
+        binding=binding,
+        delegate_account_id=PILOT_ACCOUNT,
+        trusted_record_digest=pilot_cap_record_digest(record),
+        load_record=_loader(record),
+        load_facts=slow_facts_loader,
+        state_store=store,
+        max_facts_age=timedelta(minutes=2),
+        reservation_hold=timedelta(seconds=30),
+    )
+    delegate = _Delegate()
+    guard = V2PreSubmitGuardedExecutionPort(
+        delegate,
+        config=_pilot_config(heartbeat_max_age=timedelta(minutes=2)),
+        load_halt_marker=_loader(_clear_marker(NOW)),
+        load_heartbeat_observations=_loader(_healthy_observations(NOW - timedelta(seconds=90))),
+        load_capital_scaling_decision=_loader(_normal_decision()),
+        pilot_wiring=wiring,
+        now=clock,
+    )
+    with pytest.raises(V2PreSubmitBlocked) as exc:
+        guard.submit_order(_order("buy", symbol="QQQ", quantity=10.0, limit_price=100.0))
+    assert any(code.startswith("BROKER_HEARTBEAT:STALE_SOURCE:") for code in exc.value.reason_codes)
+    assert delegate.submitted == []

@@ -21,6 +21,7 @@ from decimal import Decimal, InvalidOperation
 from math import isfinite
 from pathlib import Path
 import re
+from threading import Lock, local
 from typing import Any, NoReturn
 
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
@@ -491,6 +492,29 @@ class _CheckContext:
     paper_positions: PaperPositionSnapshot | None = None
 
 
+class _PostCapFreshnessPort:
+    """Delegate wrapper placed downstream of ``PilotCapGuardedExecutionPort``.
+
+    Re-checks V2 halt/heartbeat freshness immediately after the pilot cap guard
+    finishes its record, facts, and durable state-store I/O.
+    """
+
+    def __init__(
+        self,
+        delegate: ExecutionPort,
+        recheck: Callable[[], None],
+    ) -> None:
+        self._delegate = delegate
+        self._recheck = recheck
+
+    def submit_order(self, order: OrderIntent) -> ExecutionReport:
+        self._recheck()
+        return self._delegate.submit_order(order)
+
+    def cancel_order(self, order_id: str) -> Any:
+        return self._delegate.cancel_order(order_id)  # type: ignore[attr-defined]
+
+
 class V2PreSubmitGuardedExecutionPort:
     """Run the V2 safety checks and then delegate exactly one submit call."""
 
@@ -526,13 +550,20 @@ class V2PreSubmitGuardedExecutionPort:
         self._load_paper_positions = load_paper_positions
         self._clock = now if now is not None else _utc_now
         self._last_decision: V2PreSubmitDecision | None = None
+        self._paper_sell_lock = Lock()
+        self._paper_sell_reservations: list[tuple[datetime, str, Decimal]] = []
+        self._active_context = local()
 
         if config.mode == "pilot_live":
             if pilot_wiring is None:
                 raise ValueError("PILOT_WIRING_REQUIRED")
             _validate_pilot_live_wiring(config, pilot_wiring)
-            self._inner_port: ExecutionPort = PilotCapGuardedExecutionPort(
+            downstream_port = _PostCapFreshnessPort(
                 delegate,
+                self._recheck_active_context_after_pilot_cap,
+            )
+            self._inner_port: ExecutionPort = PilotCapGuardedExecutionPort(
+                downstream_port,
                 binding=pilot_wiring.binding,
                 account_id=config.account_id,
                 delegate_account_id=pilot_wiring.delegate_account_id,
@@ -613,14 +644,25 @@ class V2PreSubmitGuardedExecutionPort:
         if reasons:
             self._block(context.checked_at, symbol, side, reasons, context)
         if self._config.mode == "paper" and side == "sell":
-            reasons = self._paper_sell_reduction_reasons(context, checked_order.quantity)
+            # Re-check freshness and atomically reserve the sell quantity under
+            # lock so consecutive sells against a lagged snapshot cannot short.
+            reasons = self._paper_sell_check_and_reserve(context, checked_order.quantity)
             if reasons:
                 self._block(context.checked_at, symbol, side, reasons, context)
+            self._last_decision = self._decision(True, context, ())
+            return self._inner_port.submit_order(checked_order)
+
         reasons = self._recheck_freshness_before_delegate(context)
         if reasons:
             self._block(context.checked_at, symbol, side, reasons, context)
 
         self._last_decision = self._decision(True, context, ())
+        if self._config.mode == "pilot_live":
+            self._active_context.context = context
+            try:
+                return self._inner_port.submit_order(checked_order)
+            finally:
+                self._active_context.context = None
         return self._inner_port.submit_order(checked_order)
 
     def cancel_order(self, order_id: str) -> Any:
@@ -746,7 +788,7 @@ class V2PreSubmitGuardedExecutionPort:
             return False
         return (checked_at - observed_utc) <= self._config.paper_positions_max_age
 
-    def _paper_sell_reduction_reasons(
+    def _paper_sell_check_and_reserve(
         self, context: _CheckContext, order_quantity: float | Decimal
     ) -> tuple[str, ...]:
         if self._load_paper_positions is None:
@@ -769,10 +811,38 @@ class V2PreSubmitGuardedExecutionPort:
         qty = _nonnegative_decimal(order_quantity)
         if held is None or pending_sell is None or qty is None or held <= 0 or qty <= 0:
             return ("PAPER_SELL_REDUCTION_UNPROVEN",)
-        if qty > held - pending_sell:
-            return ("PAPER_SELL_REDUCTION_UNPROVEN",)
         context.paper_positions = snapshot
+        hold_window = self._config.paper_positions_max_age
+        observed_utc = snapshot.observed_at.astimezone(timezone.utc)
+        with self._paper_sell_lock:
+            freshness_reasons = self._recheck_freshness_before_delegate(context)
+            if freshness_reasons:
+                return freshness_reasons
+            active = [
+                entry
+                for entry in self._paper_sell_reservations
+                if entry[0] + hold_window > observed_utc
+            ]
+            self._paper_sell_reservations = active
+            reserved = sum(
+                (amount for _, sym, amount in active if sym == context.symbol),
+                Decimal("0"),
+            )
+            if qty > held - pending_sell - reserved:
+                return ("PAPER_SELL_REDUCTION_UNPROVEN",)
+            # Retain the reservation until a newer snapshot covers the hold
+            # window so ambiguous delegate outcomes cannot release it early.
+            self._paper_sell_reservations.append((context.checked_at, context.symbol, qty))
         return ()
+
+    def _recheck_active_context_after_pilot_cap(self) -> None:
+        context = getattr(self._active_context, "context", None)
+        if not isinstance(context, _CheckContext):
+            raise RuntimeError("V2_PRE_SUBMIT_MISSING_CONTEXT")
+        reasons = self._recheck_freshness_before_delegate(context)
+        if reasons:
+            self._block(context.checked_at, context.symbol, context.side, reasons, context)
+        self._last_decision = self._decision(True, context, ())
 
     def _recheck_freshness_before_delegate(self, context: _CheckContext) -> tuple[str, ...]:
         """Re-check halt, heartbeat, and paper-position ages after all loaders finish."""
