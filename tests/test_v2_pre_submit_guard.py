@@ -1581,6 +1581,87 @@ def test_paper_sell_releases_reservation_only_on_definitive_rejection_report() -
     assert len(delegate.submitted) == 2
 
 
+def test_paper_sell_releases_exact_reservation_instance_under_concurrent_equal_sells() -> None:
+    import threading
+
+    first_started = threading.Event()
+    allow_first_finish = threading.Event()
+
+    class _ConcurrentDelegate(_Delegate):
+        def __init__(self) -> None:
+            super().__init__()
+            self._lock = threading.Lock()
+            self._calls = 0
+
+        def submit_order(self, order: OrderIntent) -> ExecutionReport:
+            with self._lock:
+                self._calls += 1
+                call_no = self._calls
+                self.submitted.append(order)
+            if call_no == 1:
+                first_started.set()
+                allow_first_finish.wait(timeout=5)
+                return ExecutionReport(
+                    symbol="QQQ",
+                    side="sell",
+                    quantity=5.0,
+                    status="submitted",
+                    broker_order_id="ord-first",
+                )
+            return ExecutionReport(
+                symbol="QQQ",
+                side="sell",
+                quantity=5.0,
+                status="rejected",
+                broker_order_id=None,
+            )
+
+    clock = _Clock(NOW)
+    snapshot = PaperPositionSnapshot(observed_at=NOW, positions={"QQQ": 10.0})
+    delegate = _ConcurrentDelegate()
+    guard = V2PreSubmitGuardedExecutionPort(
+        delegate,
+        config=_paper_config(),
+        load_halt_marker=lambda: _clear_marker(clock.moment),
+        load_heartbeat_observations=lambda: _healthy_observations(clock.moment),
+        load_capital_scaling_decision=_loader(_no_new_risk_decision()),
+        load_paper_positions=lambda: snapshot,
+        now=clock,
+    )
+
+    errors: list[Exception] = []
+
+    def run_first() -> None:
+        try:
+            guard.submit_order(_order("sell", symbol="QQQ", quantity=5.0))
+        except Exception as exc:  # pragma: no cover - failure detail
+            errors.append(exc)
+
+    thread = threading.Thread(target=run_first)
+    thread.start()
+    assert first_started.wait(timeout=5)
+
+    # Second identical 5-share sell at the exact same clock timestamp is rejected.
+    rejected = guard.submit_order(_order("sell", symbol="QQQ", quantity=5.0))
+    assert rejected.status == "rejected"
+
+    # Let the first sell complete and attach broker_order_id="ord-first".
+    allow_first_finish.set()
+    thread.join(timeout=5)
+    assert not errors
+
+    # Once ord-first is reconciled, the remaining 5 shares must be sellable.
+    snapshot = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(seconds=5),
+        positions={"QQQ": 5.0},
+        reconciled_order_ids=frozenset({"ord-first"}),
+    )
+    clock.moment = NOW + timedelta(seconds=5)
+    third = guard.submit_order(_order("sell", symbol="QQQ", quantity=5.0))
+    assert third.status == "rejected"
+    assert len(delegate.submitted) == 3
+
+
 def test_pilot_live_rechecks_v2_freshness_after_pilot_cap_io(tmp_path: Path) -> None:
     clock = _Clock(NOW)
     binding = _binding()

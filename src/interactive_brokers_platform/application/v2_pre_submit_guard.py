@@ -467,7 +467,7 @@ class PaperPositionSnapshot:
     reconciled_order_ids: frozenset[str] = frozenset()
 
 
-@dataclass
+@dataclass(eq=False)
 class _PaperSellReservation:
     sent_at: datetime
     symbol: str
@@ -690,8 +690,9 @@ class V2PreSubmitGuardedExecutionPort:
         if reservation is None:
             return
         with self._paper_sell_lock:
-            if reservation in self._paper_sell_reservations:
-                self._paper_sell_reservations.remove(reservation)
+            self._paper_sell_reservations = [
+                entry for entry in self._paper_sell_reservations if entry is not reservation
+            ]
 
     def _submit_paper_sell(
         self, context: _CheckContext, checked_order: OrderIntent
