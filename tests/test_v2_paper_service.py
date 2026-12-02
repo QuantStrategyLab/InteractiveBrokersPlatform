@@ -2201,6 +2201,75 @@ def test_execution_runner_reconciles_cancelled_buy_terminal_outcome(
     ) == pytest.approx(50_000.0)
 
 
+def test_execution_runner_accounts_for_intervening_sells_and_terminal_fill(
+    frozen_spec_path: Path,
+) -> None:
+    from interactive_brokers_platform.application.v2_paper_service import (
+        _PaperBuyReservation,
+    )
+
+    delegate = _Delegate()
+    current_snapshot = [
+        PaperPositionSnapshot(observed_at=NOW, positions={"SPY": 5.0})
+    ]
+    runner = V2PaperExecutionRunner(
+        config=_active_config(),
+        delegate=delegate,
+        load_halt_marker=_loader(_clear_marker()),
+        load_heartbeat_observations=_loader(_healthy_observations()),
+        load_paper_positions=lambda: current_snapshot[0],
+        spec_path=frozen_spec_path,
+        now=_Clock(NOW),
+    )
+    # 10-share buy from baseline=0 partially filled 5 shares; an intervening
+    # sell disposes of those 5 shares, then the remaining 5 shares fill so net
+    # holdings finish at 5 shares.
+    runner._buy_reservations = [
+        _PaperBuyReservation(
+            symbol="SPY",
+            quantity=10,
+            reserved_cash_usd=5_000.0,
+            baseline_shares=0,
+            broker_order_id="BUY-SPY-10",
+        )
+    ]
+    runner._record_intervening_sell(symbol="SPY", quantity=5)
+    current_snapshot[0] = PaperPositionSnapshot(
+        observed_at=NOW + timedelta(minutes=1),
+        positions={"SPY": 5.0},
+        reconciled_order_ids=frozenset({"BUY-SPY-10"}),
+    )
+    assert runner._effective_settled_cash_for_cycle(
+        10_000.0,
+        current_shares={"SPY": 5},
+    ) == pytest.approx(10_000.0)
+    assert runner._buy_reservations == []
+
+    # Explicit terminal filled reconciliation also releases a completed buy
+    # (and rejects under-filled counts).
+    runner._buy_reservations = [
+        _PaperBuyReservation(
+            symbol="QQQ",
+            quantity=10,
+            reserved_cash_usd=5_000.0,
+            baseline_shares=0,
+            broker_order_id="BUY-QQQ-10",
+        )
+    ]
+    with pytest.raises(ValueError, match="FILLED_QUANTITY_BELOW_RESERVED_QUANTITY"):
+        runner.reconcile_terminal_buy_order(
+            "BUY-QQQ-10",
+            terminal_status="filled",
+            filled_quantity=5,
+        )
+    assert runner.reconcile_terminal_buy_order(
+        "BUY-QQQ-10",
+        terminal_status="filled",
+        filled_quantity=10,
+    ) is True
+    assert runner._buy_reservations == []
+
+
 def test_execution_runner_retains_unknown_buy_outcome_across_retry(
     frozen_spec_path: Path,
 ) -> None:

@@ -1952,6 +1952,7 @@ class _PaperBuyReservation:
 _TERMINAL_UNFILLED_BUY_STATUSES = frozenset(
     {"cancelled", "canceled", "expired", "rejected", "inactive", "done_for_day"}
 )
+_TERMINAL_BUY_STATUSES = _TERMINAL_UNFILLED_BUY_STATUSES | frozenset({"filled"})
 
 
 def _symbol_buy_group_cleared(
@@ -2133,6 +2134,11 @@ def _submit_planned_cycle(  # noqa: C901
             break
         if buy_tracker is not None and buy_reservation is not None:
             buy_tracker._attach_buy_order_id(buy_reservation, broker_order_id)
+        elif buy_tracker is not None and intent.side == "sell":
+            buy_tracker._record_intervening_sell(
+                symbol=str(intent.symbol).strip().upper(),
+                quantity=int(round(float(intent.quantity))),
+            )
         submitted_reports.append(report)
 
     orders_placed = len(submitted_reports)
@@ -2296,6 +2302,14 @@ class V2PaperExecutionRunner:
             if reservation.symbol not in cleared_symbols
         ]
 
+    def _record_intervening_sell(self, *, symbol: str, quantity: int) -> None:
+        if quantity <= 0:
+            return
+        with self._buy_lock:
+            for reservation in self._buy_reservations:
+                if reservation.symbol == symbol:
+                    reservation.baseline_shares -= quantity
+
     def reconcile_terminal_buy_order(
         self,
         broker_order_id: str,
@@ -2303,18 +2317,19 @@ class V2PaperExecutionRunner:
         terminal_status: str,
         filled_quantity: int = 0,
     ) -> bool:
-        """Release unfilled cash/share obligations for a confirmed terminal buy.
+        """Release obligations for a confirmed terminal buy order outcome.
 
-        Only terminal non-working statuses (such as ``cancelled`` or
-        ``expired``) are accepted; working statuses are rejected so active
-        broker orders cannot prematurely free their cash reservation.
+        Accepts confirmed terminal non-working statuses (``filled``,
+        ``cancelled``, ``canceled``, ``expired``, ``rejected``, ``inactive``,
+        ``done_for_day``) and rejects working statuses so active broker orders
+        cannot prematurely free their cash reservation.
         """
 
         order_id = str(broker_order_id or "").strip()
         if not order_id:
             raise ValueError("INVALID_BROKER_ORDER_ID")
         status_norm = str(terminal_status or "").strip().lower()
-        if status_norm not in _TERMINAL_UNFILLED_BUY_STATUSES:
+        if status_norm not in _TERMINAL_BUY_STATUSES:
             raise ValueError(f"NON_TERMINAL_BUY_STATUS: {terminal_status!r}")
         if (
             isinstance(filled_quantity, bool)
@@ -2329,6 +2344,11 @@ class V2PaperExecutionRunner:
             for reservation in self._buy_reservations:
                 if reservation.broker_order_id != order_id:
                     updated.append(reservation)
+                    continue
+                if status_norm == "filled":
+                    if filled_quantity < reservation.quantity:
+                        raise ValueError("FILLED_QUANTITY_BELOW_RESERVED_QUANTITY")
+                    matched = True
                     continue
                 matched = True
                 if filled_quantity == 0:
