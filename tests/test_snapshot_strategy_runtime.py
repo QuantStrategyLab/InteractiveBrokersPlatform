@@ -286,7 +286,6 @@ def test_global_etf_snapshot_filters_only_platform_cash_reserve():
     config = strategy_runtime_module._snapshot_signal_runtime_config("global_etf_rotation", source)
     assert config == {"top_n": 2, "unexpected_parameter": 1}
     assert source["cash_reserve_ratio"] == 0.05
-    assert strategy_runtime_module._snapshot_signal_runtime_config("russell_top50_leader_rotation", source) == config
     assert strategy_runtime_module._snapshot_signal_runtime_config("another_profile", source) == source
 
 
@@ -468,3 +467,10 @@ def test_russell_regime_read_error_redacted(russell_regime_platform, monkeypatch
         evaluate()
     assert error.value.__suppress_context__ is True
     assert "synthetic-private-detail" not in str(error.value)
+
+
+def test_russell_top50_snapshot_filters_platform_cash_reserve_without_mutating_source() -> None:
+    source = {"cash_reserve_ratio": 0.03, "holdings_count": 5}
+    filtered = strategy_runtime_module._snapshot_signal_runtime_config("russell_top50_leader_rotation", source)
+    assert filtered == {"holdings_count": 5}
+    assert source == {"cash_reserve_ratio": 0.03, "holdings_count": 5}

@@ -56,8 +56,10 @@ from interactive_brokers_platform.strategy_loader import (
 
 
 def _snapshot_signal_runtime_config(profile: str, runtime_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Keep the platform execution reserve out of snapshot signal calls that do not accept it."""
+    """Keep the platform execution reserve out of snapshot signal calls whose build_target_weights omits cash_reserve_ratio."""
     signal_config = dict(runtime_config)
+    # global_etf_rotation and russell_top50_leader_rotation (mega_cap_leader_rotation)
+    # apply cash_reserve_ratio at the platform execution layer rather than inside build_target_weights.
     if profile in {"global_etf_rotation", "russell_top50_leader_rotation"}:
         signal_config.pop("cash_reserve_ratio", None)
     return signal_config
