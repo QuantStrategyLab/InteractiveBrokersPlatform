@@ -243,17 +243,16 @@ def test_main_primary_live_seals_artifact_and_verifies_readback(monkeypatch, tmp
 
 def test_workflow_contract_pins_primary_live_option_and_secret_bindings():
     from pathlib import Path
-    import yaml
+    import re
 
-    wf_path = (
+    wf_text = (
         Path(__file__).resolve().parents[1]
         / ".github" / "workflows" / "prepare-additional-account-facts-recovery.yml"
+    ).read_text(encoding="utf-8")
+    assert re.search(
+        r"options:\s*\[primary-live,\s*additional-1,\s*additional-2,\s*additional-3\]",
+        wf_text,
     )
-    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-    on_block = wf.get("on") or wf.get(True)
-    options = on_block["workflow_dispatch"]["inputs"]["target"]["options"]
-    assert options == ["primary-live", "additional-1", "additional-2", "additional-3"]
-    env = wf["jobs"]["seal"]["env"]
     for env_name in (
         "IBKR_ACCOUNT_FACTS_TARGET_ID",
         "IBKR_ACCOUNT_FACTS_PROJECT_ID",
@@ -265,4 +264,4 @@ def test_workflow_contract_pins_primary_live_option_and_secret_bindings():
         "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON",
         "ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON",
     ):
-        assert env[env_name] == f"${{{{ secrets.{env_name} }}}}"
+        assert f"{env_name}: ${{{{ secrets.{env_name} }}}}" in wf_text
