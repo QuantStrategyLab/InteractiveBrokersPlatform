@@ -55,10 +55,25 @@ from interactive_brokers_platform.strategy_loader import (
 )
 
 
-def _snapshot_signal_runtime_config(profile: str, runtime_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Keep the platform execution reserve out of the global ETF signal call."""
+def _snapshot_signal_runtime_config(
+    profile: str,
+    runtime_config: Mapping[str, Any],
+    *,
+    manifest_default_config: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Strip platform cash_reserve_ratio from snapshot signal kwargs unless the strategy manifest declares it.
+
+    Platform-level `reserved_cash_ratio` is applied at the execution layer via
+    `LoadedStrategyRuntime.cash_reserve_ratio` (`max(execution_cash_reserve_ratio, reserved_cash_ratio)`).
+    Snapshot strategies that do not declare `cash_reserve_ratio` in `manifest.default_config`
+    (such as `global_etf_rotation` and `russell_top50_leader_rotation`) must not receive that
+    execution-only key in `build_target_weights` kwargs.
+    """
     signal_config = dict(runtime_config)
-    if profile == "global_etf_rotation":
+    if manifest_default_config is not None:
+        if "cash_reserve_ratio" not in manifest_default_config:
+            signal_config.pop("cash_reserve_ratio", None)
+    elif profile in {"global_etf_rotation", "russell_top50_leader_rotation"}:
         signal_config.pop("cash_reserve_ratio", None)
     return signal_config
 
@@ -1656,7 +1671,11 @@ class LoadedStrategyRuntime:
                 runtime_adapter=runtime_adapter,
                 as_of=request.as_of,
                 available_inputs=available_inputs,
-                runtime_config=_snapshot_signal_runtime_config(self.profile, request.runtime_config),
+                runtime_config=_snapshot_signal_runtime_config(
+                    self.profile,
+                    request.runtime_config,
+                    manifest_default_config=request.entrypoint.manifest.default_config,
+                ),
                 state={"current_holdings": tuple(current_holdings)},
                 capabilities=capabilities,
             )
