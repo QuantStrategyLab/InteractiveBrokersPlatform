@@ -192,17 +192,17 @@ def main():
             original_rev, updated_rev, rotation = prepare_primary(
                 report, metadata, expected=expected,
                 expected_revision_hash=os.environ["EXPECTED_SERVING_REVISION_SHA256"], uri=uri, now=now)
-            seal_call = lambda keys: seal_primary_values(original_rev, updated_rev, rotation, keys)
+            seal_fn, seal_args = seal_primary_values, (original_rev, updated_rev, rotation)
             expected_rev = updated_rev
         else:
             original, updated, rotation = prepare(report, metadata, expected=expected,
                 raw_targets=os.environ[publisher.IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON_ENV], slot=slot,
                 expected_revision_hash=os.environ["EXPECTED_SERVING_REVISION_SHA256"], uri=uri, now=now)
-            seal_call = lambda keys: seal_values(original, updated, rotation, keys)
+            seal_fn, seal_args = seal_values, (original, updated, rotation)
             expected_rev = updated[slot]["runtime_revision"]
         stage = "sealing"
         keys = json.loads(os.environ["ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON"])
-        values = seal_call(keys)
+        values = seal_fn(*seal_args, keys)
         stage = "serving_readback"
         after = diagnostic._read_cloud_run_metadata(expected)
         if metadata["status"]["traffic"] != after["status"]["traffic"]:
