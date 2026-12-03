@@ -488,6 +488,18 @@ def test_snapshot_signal_runtime_config_filters_by_manifest_declaration() -> Non
     )
     assert preserved == {"cash_reserve_ratio": 0.03, "holdings_count": 5}
 
+    # Verify all supported IBKR feature_snapshot profiles in the registry match expected manifest declarations.
+    from interactive_brokers_platform.strategy_loader import load_strategy_entrypoint_for_profile
+    from interactive_brokers_platform.strategy_registry import PLATFORM_POLICY
+
+    snapshot_profiles = []
+    for profile in sorted(PLATFORM_POLICY.enabled_profiles):
+        ep = load_strategy_entrypoint_for_profile(profile)
+        if "feature_snapshot" in ep.manifest.required_inputs:
+            snapshot_profiles.append(profile)
+            assert "cash_reserve_ratio" not in ep.manifest.default_config
+    assert snapshot_profiles == ["global_etf_rotation", "russell_top50_leader_rotation"]
+
 
 def test_russell_top50_reserved_cash_ratio_enforced_at_execution_layer_without_signal_type_error(
     tmp_path,
