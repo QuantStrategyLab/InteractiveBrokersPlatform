@@ -134,7 +134,10 @@ def test_primary_live_seals_revision_and_rotation_without_plaintext(monkeypatch)
     assert json.loads(encrypted_inputs[2][1]) == rotation
 
 
-@pytest.mark.parametrize("bad_case", ["hash", "split", "same_rev", "no_receipt", "stale", "bad_keys"])
+@pytest.mark.parametrize("bad_case", [
+    "hash", "split", "empty_traffic", "null_percent", "metadata_service",
+    "same_rev", "report_revision_mismatch", "no_receipt", "stale", "bad_keys",
+])
 def test_primary_live_rejects_invalid_or_fail_open_states(monkeypatch, bad_case):
     _environment(monkeypatch, target="primary-live")
     expected = diagnostic.resolve_expected()
@@ -149,18 +152,30 @@ def test_primary_live_rejects_invalid_or_fail_open_states(monkeypatch, bad_case)
 
     if bad_case == "bad_keys":
         monkeypatch.setattr(recovery, "_seal_secret", lambda *_: pytest.fail("invalid key must not seal"))
-        with pytest.raises(recovery.RecoveryError):
+        with pytest.raises(recovery.RecoveryError, match="recovery_keys_invalid"):
             recovery.seal_primary_values("rev-a", "rev-b", {"target_id": "t"}, {"publisher": {"key": "bad", "key_id": "k"}})
-        with pytest.raises(recovery.RecoveryError):
+        with pytest.raises(recovery.RecoveryError, match="revision_update_not_required"):
             recovery.seal_primary_values("same", "same", {"target_id": "t"}, {})
+        with pytest.raises(recovery.RecoveryError, match="invalid_revision_input"):
+            recovery.seal_primary_values("", "rev-b", {"target_id": "t"}, {})
         return
 
     if bad_case == "hash":
         rev_hash = "0" * 64
     elif bad_case == "split":
         metadata["status"]["traffic"] = [{"revisionName": revision, "percent": 50}]
+    elif bad_case == "empty_traffic":
+        metadata["status"]["traffic"] = []
+    elif bad_case == "null_percent":
+        metadata["status"]["traffic"] = [{"revisionName": revision, "percent": None}]
+    elif bad_case == "metadata_service":
+        metadata["metadata"]["name"] = "wrong-service"
     elif bad_case == "same_rev":
         expected["expected_runtime_revision"] = revision
+    elif bad_case == "report_revision_mismatch":
+        stale_rev = PRIVATE + "-prior-revision"
+        report["diagnostics"]["runtime_revision"] = stale_rev
+        report["runtime_release_receipt"]["runtime_revision"] = stale_rev
     elif bad_case == "no_receipt":
         report.pop("runtime_release_receipt")
     elif bad_case == "stale":
@@ -168,3 +183,59 @@ def test_primary_live_rejects_invalid_or_fail_open_states(monkeypatch, bad_case)
 
     with pytest.raises(recovery.RecoveryError):
         recovery.prepare_primary(report, metadata, expected=expected, expected_revision_hash=rev_hash, uri=uri, now=NOW)
+
+
+def test_main_primary_live_seals_artifact_and_verifies_readback(monkeypatch, tmp_path, capsys):
+    _environment(monkeypatch, target="primary-live")
+    expected = diagnostic.resolve_expected()
+    report = _report(expected)
+    revision = PRIVATE + "-primary-main-serving"
+    report["diagnostics"]["runtime_revision"] = revision
+    report["runtime_release_receipt"]["runtime_revision"] = revision
+    metadata = _metadata(expected)
+    metadata["status"]["traffic"] = [{"revisionName": revision, "percent": 100}]
+    uri = expected["expected_report_prefix"] + "/2026-10/20261013T115958Z.json"
+    key = {"key": base64.b64encode(bytes(range(32))).decode(), "key_id": "test-key"}
+
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("EXPECTED_SERVING_REVISION_SHA256", recovery.sha(revision))
+    monkeypatch.setenv("ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON", json.dumps({"publisher": key, "receiver": key}))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setattr(recovery.publisher, "_latest_report_uri", lambda **_: uri)
+    monkeypatch.setattr(recovery.publisher, "_load_gcs_report", lambda *_, **__: report)
+    monkeypatch.setattr(recovery.diagnostic, "_read_cloud_run_metadata", lambda _: copy.deepcopy(metadata))
+    monkeypatch.setattr(recovery, "_seal_secret", lambda *_: b"opaque-main-ciphertext")
+    monkeypatch.setattr(recovery, "datetime", type("DT", (), {"now": staticmethod(lambda tz=None: NOW)}))
+
+    assert recovery.main() == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "additional_recovery_sealed"
+    assert out["slot"] == "primary-live"
+    assert out["expected_runtime_revision_sha256"] == recovery.sha(revision)
+    artifact = json.loads((tmp_path / "additional-recovery-sealed.json").read_text())
+    assert artifact["slot"] == "primary-live"
+    assert artifact["expected_runtime_revision_sha256"] == recovery.sha(revision)
+    assert len(artifact["secrets"]) == 3
+    assert PRIVATE not in json.dumps(artifact)
+
+    # Traffic changing between initial read and readback must be rejected.
+    calls = {"n": 0}
+    def changing_metadata(_):
+        calls["n"] += 1
+        m = copy.deepcopy(metadata)
+        if calls["n"] > 1:
+            m["status"]["traffic"] = [{"revisionName": "other-rev", "percent": 100}]
+        return m
+    monkeypatch.setattr(recovery.diagnostic, "_read_cloud_run_metadata", changing_metadata)
+    assert recovery.main() == 1
+    err = json.loads(capsys.readouterr().out)
+    assert err["reason"] == "serving_changed_during_read"
+    assert err["stage"] == "serving_readback"
+
+    # Malformed recovery keys JSON must be reported under the sealing stage.
+    monkeypatch.setattr(recovery.diagnostic, "_read_cloud_run_metadata", lambda _: copy.deepcopy(metadata))
+    monkeypatch.setenv("ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON", "{not-json")
+    assert recovery.main() == 1
+    err_line = capsys.readouterr().out
+    assert "stage=sealing" in err_line

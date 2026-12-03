@@ -33,6 +33,28 @@ def sha(value):
     return hashlib.sha256(value.encode() if isinstance(value, str) else value).hexdigest()
 
 
+def _resolve_serving_revision(metadata, expected, expected_revision_hash):
+    rows = metadata.get("status", {}).get("traffic", [])
+    if not isinstance(rows, list) or not rows:
+        raise RecoveryError("serving_revision_unresolved")
+    total_percent = 0
+    serving = set()
+    for row in rows:
+        pct = row.get("percent", 0) if isinstance(row, dict) else None
+        if not isinstance(pct, int) or isinstance(pct, bool) or pct < 0:
+            raise RecoveryError("serving_revision_unresolved")
+        total_percent += pct
+        if pct > 0:
+            serving.add(row.get("revisionName"))
+    if (len(serving) != 1 or total_percent != 100
+            or metadata.get("metadata", {}).get("name") != expected["expected_service_name"]):
+        raise RecoveryError("serving_revision_unresolved")
+    revision = next(iter(serving))
+    if not isinstance(revision, str) or sha(revision) != expected_revision_hash:
+        raise RecoveryError("serving_revision_changed", serving_revision_sha256=sha(revision) if isinstance(revision, str) else None)
+    return revision
+
+
 def prepare(report, metadata, *, expected, raw_targets, slot, expected_revision_hash, uri, now):
     """Keep all identity fields and other slots intact; verify the real serving report."""
     if slot not in publisher.IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS:
@@ -40,14 +62,7 @@ def prepare(report, metadata, *, expected, raw_targets, slot, expected_revision_
     configs = publisher._additional_target_configs(raw_targets)
     # Reuse the duplicate-identity and immutable report projection contracts.
     publisher._reject_primary_target_duplicates(configs)
-    rows = metadata.get("status", {}).get("traffic", [])
-    serving = {row.get("revisionName") for row in rows if row.get("percent", 0) > 0}
-    if (len(serving) != 1 or sum(row.get("percent", 0) for row in rows) != 100
-            or metadata.get("metadata", {}).get("name") != expected["expected_service_name"]):
-        raise RecoveryError("serving_revision_unresolved")
-    revision = next(iter(serving))
-    if not isinstance(revision, str) or sha(revision) != expected_revision_hash:
-        raise RecoveryError("serving_revision_changed", serving_revision_sha256=sha(revision) if isinstance(revision, str) else None)
+    revision = _resolve_serving_revision(metadata, expected, expected_revision_hash)
     selected = configs[slot]
     identity = {key: expected[f"expected_{key}"] for key in (
         "project_id", "service_name", "account_scope", "account_selector", "deployment_selector",
@@ -86,14 +101,7 @@ def prepare(report, metadata, *, expected, raw_targets, slot, expected_revision_
 
 def prepare_primary(report, metadata, *, expected, expected_revision_hash, uri, now):
     """Seal a same-account primary-live serving-revision update without GCS write."""
-    rows = metadata.get("status", {}).get("traffic", [])
-    serving = {row.get("revisionName") for row in rows if row.get("percent", 0) > 0}
-    if (len(serving) != 1 or sum(row.get("percent", 0) for row in rows) != 100
-            or metadata.get("metadata", {}).get("name") != expected["expected_service_name"]):
-        raise RecoveryError("serving_revision_unresolved")
-    revision = next(iter(serving))
-    if not isinstance(revision, str) or sha(revision) != expected_revision_hash:
-        raise RecoveryError("serving_revision_changed", serving_revision_sha256=sha(revision) if isinstance(revision, str) else None)
+    revision = _resolve_serving_revision(metadata, expected, expected_revision_hash)
     if revision == expected["expected_runtime_revision"]:
         raise RecoveryError("revision_update_not_required")
     candidate = {**expected, "expected_runtime_revision": revision}
@@ -150,8 +158,9 @@ def seal_values(original, updated, rotation, keys):
 
 def seal_primary_values(original_revision, updated_revision, rotation, keys):
     if (not isinstance(original_revision, str) or not original_revision.strip()
-            or not isinstance(updated_revision, str) or not updated_revision.strip()
-            or original_revision == updated_revision):
+            or not isinstance(updated_revision, str) or not updated_revision.strip()):
+        raise RecoveryError("invalid_revision_input")
+    if original_revision == updated_revision:
         raise RecoveryError("revision_update_not_required")
     return _seal_entries((
         ("publisher", "restore", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", original_revision.encode("utf-8")),
@@ -174,12 +183,12 @@ def main():
         report = publisher._load_gcs_report(uri, project_id=expected["expected_project_id"])
         metadata = diagnostic._read_cloud_run_metadata(expected)
         stage = "serving_report_validation"
-        keys = json.loads(os.environ["ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON"])
         if slot == "primary-live":
             original_rev, updated_rev, rotation = prepare_primary(
                 report, metadata, expected=expected,
                 expected_revision_hash=os.environ["EXPECTED_SERVING_REVISION_SHA256"], uri=uri, now=now)
             stage = "sealing"
+            keys = json.loads(os.environ["ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON"])
             values = seal_primary_values(original_rev, updated_rev, rotation, keys)
             expected_rev = updated_rev
         else:
@@ -187,6 +196,7 @@ def main():
                 raw_targets=os.environ[publisher.IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON_ENV], slot=slot,
                 expected_revision_hash=os.environ["EXPECTED_SERVING_REVISION_SHA256"], uri=uri, now=now)
             stage = "sealing"
+            keys = json.loads(os.environ["ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON"])
             values = seal_values(original, updated, rotation, keys)
             expected_rev = updated[slot]["runtime_revision"]
         stage = "serving_readback"
