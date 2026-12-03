@@ -56,9 +56,9 @@ from interactive_brokers_platform.strategy_loader import (
 
 
 def _snapshot_signal_runtime_config(profile: str, runtime_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Keep the platform execution reserve out of the global ETF signal call."""
+    """Keep the platform execution reserve out of snapshot signal calls that do not accept it."""
     signal_config = dict(runtime_config)
-    if profile == "global_etf_rotation":
+    if profile in {"global_etf_rotation", "russell_top50_leader_rotation"}:
         signal_config.pop("cash_reserve_ratio", None)
     return signal_config
 
