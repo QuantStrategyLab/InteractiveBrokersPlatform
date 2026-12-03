@@ -1,0 +1,133 @@
+"""Unit tests for revision-independent stable IBKR account-facts source binding IDs."""
+
+from __future__ import annotations
+
+import copy
+
+from scripts import publish_account_facts_from_report as publisher
+
+
+def _sample_report(revision: str = "ibkr-svc-00001-aaa") -> dict:
+    return {
+        "schema_version": publisher.RUNTIME_REPORT_SCHEMA,
+        "platform": "interactive_brokers",
+        "deploy_target": "cloud_run",
+        "project_id": "example-gcp-project",
+        "service_name": "ibkr-example-service",
+        "account_scope": "live",
+        "started_at": "2026-10-13T11:55:00Z",
+        "finished_at": "2026-10-13T11:59:58Z",
+        "runtime_target": {
+            "account_selector": ["U00001234"],
+            "deployment_selector": "live",
+        },
+        "diagnostics": {
+            "runtime_revision": revision,
+        },
+        "runtime_release_receipt": {
+            "runtime_revision": revision,
+        },
+        "summary": {
+            "account_facts": {
+                "schema_version": publisher.SNAPSHOT_SCHEMA,
+                "account_ids": ["U00001234"],
+                "currency": "USD",
+                "observed_at": "2026-10-13T11:58:00Z",
+                "net_assets": "100.00",
+                "cash": [{"currency": "USD", "cash_balance": "100.00", "source_tag": "TotalCashBalance"}],
+            }
+        },
+    }
+
+
+def _expected(revision: str = "ibkr-svc-00001-aaa") -> dict:
+    return {
+        "target_id": "ibkr-example-live",
+        "expected_report_prefix": "gs://example-bucket/reports/ibkr",
+        "source_report_uri": "gs://example-bucket/reports/ibkr/2026-10/20261013T115958Z.json",
+        "expected_project_id": "example-gcp-project",
+        "expected_service_name": "ibkr-example-service",
+        "expected_runtime_revision": revision,
+        "expected_account_scope": "live",
+        "expected_account_selector": ["U00001234"],
+        "expected_deployment_selector": "live",
+    }
+
+
+def test_stable_binding_is_invariant_across_cloud_run_revisions():
+    r1 = publisher.project_ibkr_account_facts_history(
+        _sample_report("ibkr-svc-00001-aaa"),
+        **_expected("ibkr-svc-00001-aaa"),
+        stable_binding=True,
+    )
+    r2 = publisher.project_ibkr_account_facts_history(
+        _sample_report("ibkr-svc-00002-bbb"),
+        **_expected("ibkr-svc-00002-bbb"),
+        stable_binding=True,
+    )
+    assert r1["source_binding"]["id"] == r2["source_binding"]["id"]
+    assert r1["source_binding"]["id"] == publisher._stable_bound_source_id(
+        project_id="example-gcp-project",
+        service_name="ibkr-example-service",
+        account_scope="live",
+        account_selector=("U00001234",),
+        deployment_selector="live",
+    )
+
+
+def test_default_legacy_binding_remains_revision_coupled_for_backward_compat():
+    r1 = publisher.project_ibkr_account_facts_history(
+        _sample_report("ibkr-svc-00001-aaa"),
+        **_expected("ibkr-svc-00001-aaa"),
+    )
+    r2 = publisher.project_ibkr_account_facts_history(
+        _sample_report("ibkr-svc-00002-bbb"),
+        **_expected("ibkr-svc-00002-bbb"),
+    )
+    assert r1["source_binding"]["id"] != r2["source_binding"]["id"]
+
+
+def test_stable_binding_preserves_fail_closed_revision_and_receipt_checks():
+    mismatch = publisher.project_ibkr_account_facts_history(
+        _sample_report("ibkr-svc-00001-aaa"),
+        **_expected("ibkr-svc-00002-bbb"),
+        stable_binding=True,
+    )
+    assert mismatch["status"] == "skipped"
+    assert mismatch["reason"] == "runtime_target_mismatch"
+
+    bad_receipt = copy.deepcopy(_sample_report("ibkr-svc-00001-aaa"))
+    bad_receipt["runtime_release_receipt"]["runtime_revision"] = "ibkr-svc-00099-zzz"
+    receipt_mismatch = publisher.project_ibkr_account_facts_history(
+        bad_receipt,
+        **_expected("ibkr-svc-00001-aaa"),
+        stable_binding=True,
+    )
+    assert receipt_mismatch["status"] == "skipped"
+    assert receipt_mismatch["reason"] == "runtime_target_mismatch"
+
+
+def test_stable_binding_changes_when_any_logical_identity_field_changes():
+    base = publisher._stable_bound_source_id(
+        project_id="example-gcp-project",
+        service_name="ibkr-example-service",
+        account_scope="live",
+        account_selector=("U00001234",),
+        deployment_selector="live",
+    )
+    for field, value in (
+        ("project_id", "other-project"),
+        ("service_name", "other-service"),
+        ("account_scope", "paper"),
+        ("account_selector", ("U00009999",)),
+        ("deployment_selector", "shadow"),
+    ):
+        kwargs = dict(
+            project_id="example-gcp-project",
+            service_name="ibkr-example-service",
+            account_scope="live",
+            account_selector=("U00001234",),
+            deployment_selector="live",
+        )
+        kwargs[field] = value
+        assert publisher._stable_bound_source_id(**kwargs) != base

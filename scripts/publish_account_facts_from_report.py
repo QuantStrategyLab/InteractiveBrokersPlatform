@@ -304,6 +304,31 @@ def _bound_source_id(
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _stable_bound_source_id(
+    *,
+    project_id: str,
+    service_name: str,
+    account_scope: str,
+    account_selector: tuple[str, ...],
+    deployment_selector: str,
+) -> str:
+    """Revision-independent stable binding ID (decouples mutable Cloud Run revisions from 409 lock)."""
+    canonical_binding = {
+        "account_scope": account_scope,
+        "account_selector": list(account_selector),
+        "deployment_selector": deployment_selector,
+        "project_id": project_id,
+        "service_name": service_name,
+    }
+    canonical = json.dumps(
+        canonical_binding,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def prepare_sync_payload(
     body: Mapping[str, Any], *, include_positions: bool = False,
 ) -> dict[str, Any]:
@@ -361,6 +386,7 @@ def project_ibkr_account_facts_history(
     expected_account_scope: str,
     expected_account_selector: Sequence[str] | str,
     expected_deployment_selector: str,
+    stable_binding: bool = False,
 ) -> dict[str, Any]:
     """Return one stable history record or a fixed, amount-free skip reason."""
     try:
@@ -375,6 +401,7 @@ def project_ibkr_account_facts_history(
             expected_account_scope=expected_account_scope,
             expected_account_selector=expected_account_selector,
             expected_deployment_selector=expected_deployment_selector,
+            stable_binding=stable_binding,
         )
     except _ProjectionError as exc:
         return _projection_error_result(exc)
@@ -917,6 +944,7 @@ def main() -> int:
             sync_url=os.environ.get("IBKR_ACCOUNT_FACTS_SYNC_URL", ""),
             sync_token=os.environ.get(IBKR_ACCOUNT_FACTS_SYNC_TOKEN_ENV, ""),
             include_positions=os.environ.get("IBKR_ACCOUNT_FACTS_INCLUDE_POSITIONS", "").strip().lower() == "true",
+            stable_binding=os.environ.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true",
             **expected,
         )
         _print_cli_result(result)
@@ -1020,14 +1048,24 @@ def _project_ibkr_account_facts_history(
 
     net_assets = _decimal_text(facts.get("net_assets"), nullable=True)
     cash = _project_cash(facts.get("cash"))
-    binding_id = _bound_source_id(
-        project_id=actual_fields["project_id"],
-        service_name=actual_fields["service_name"],
-        runtime_revision=actual_fields["runtime_revision"],
-        account_scope=actual_fields["account_scope"],
-        account_selector=actual_selector,
-        deployment_selector=actual_fields["deployment_selector"],
-    )
+    stable_binding = expected.get("stable_binding") is True
+    if stable_binding:
+        binding_id = _stable_bound_source_id(
+            project_id=actual_fields["project_id"],
+            service_name=actual_fields["service_name"],
+            account_scope=actual_fields["account_scope"],
+            account_selector=actual_selector,
+            deployment_selector=actual_fields["deployment_selector"],
+        )
+    else:
+        binding_id = _bound_source_id(
+            project_id=actual_fields["project_id"],
+            service_name=actual_fields["service_name"],
+            runtime_revision=actual_fields["runtime_revision"],
+            account_scope=actual_fields["account_scope"],
+            account_selector=actual_selector,
+            deployment_selector=actual_fields["deployment_selector"],
+        )
     body: dict[str, Any] = {
         "schema_version": HISTORY_SCHEMA,
         "snapshot_schema_version": SNAPSHOT_SCHEMA,
