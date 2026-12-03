@@ -170,6 +170,7 @@ def frozen_spec(frozen_spec_path: Path):
 @pytest.fixture
 def draft_spec_path(tmp_path: Path) -> Path:
     payload = json.loads(Path(DEFAULT_V2_POLICY_PATH).read_text(encoding="utf-8"))
+    payload["status"] = "draft_pending_owner_freeze"
     path = tmp_path / "v2-policy-draft.json"
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
@@ -592,10 +593,17 @@ def test_spread_collar_rejects_invalid_threshold_and_mapping() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_packaged_draft_spec_requires_explicit_dry_run_opt_in() -> None:
+def test_packaged_spec_is_frozen_and_draft_requires_explicit_dry_run_opt_in(
+    draft_spec_path: Path,
+) -> None:
+    packaged = resolve_v2_paper_spec()
+    assert packaged.status == "frozen"
+    packaged.require_frozen()
+    packaged.require_clock_stopped()
+
     with pytest.raises(V2SpecNotFrozenError):
-        resolve_v2_paper_spec()
-    draft = resolve_v2_paper_spec(allow_draft=True)
+        resolve_v2_paper_spec(spec_path=draft_spec_path)
+    draft = resolve_v2_paper_spec(spec_path=draft_spec_path, allow_draft=True)
     assert draft.status == "draft_pending_owner_freeze"
 
 
@@ -631,14 +639,14 @@ def test_resolve_rejects_non_spec_and_incomplete_spec(
         resolve_v2_paper_spec(stripped)
 
 
-def test_plan_allows_packaged_draft_only_in_explicit_dry_run(
-    frozen_spec_path: Path,
+def test_plan_allows_draft_spec_only_in_explicit_dry_run(
+    draft_spec_path: Path,
 ) -> None:
     draft_config = _config(allow_draft_spec_for_dry_run=True)
     plan = _plan(
-        frozen_spec_path,
+        draft_spec_path,
         config=draft_config,
-        spec_path=None,
+        spec_path=draft_spec_path,
     )
     assert plan.ok is True
     assert plan.spec_status == "draft_pending_owner_freeze"
@@ -647,9 +655,9 @@ def test_plan_allows_packaged_draft_only_in_explicit_dry_run(
     assert plan.order_intents
 
     blocked = _plan(
-        frozen_spec_path,
+        draft_spec_path,
         config=_config(allow_draft_spec_for_dry_run=False),
-        spec_path=None,
+        spec_path=draft_spec_path,
     )
     assert blocked.ok is False
     assert "V2_SPEC_NOT_FROZEN" in blocked.fail_closed_reasons
