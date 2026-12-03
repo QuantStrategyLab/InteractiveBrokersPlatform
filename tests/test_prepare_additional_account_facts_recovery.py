@@ -132,3 +132,39 @@ def test_primary_live_seals_revision_and_rotation_without_plaintext(monkeypatch)
     assert encrypted_inputs[0][1] == orig.encode("utf-8")
     assert encrypted_inputs[1][1] == updated.encode("utf-8")
     assert json.loads(encrypted_inputs[2][1]) == rotation
+
+
+@pytest.mark.parametrize("bad_case", ["hash", "split", "same_rev", "no_receipt", "stale", "bad_keys"])
+def test_primary_live_rejects_invalid_or_fail_open_states(monkeypatch, bad_case):
+    _environment(monkeypatch, target="primary-live")
+    expected = diagnostic.resolve_expected()
+    report = _report(expected)
+    revision = PRIVATE + "-primary-serving-revision"
+    report["diagnostics"]["runtime_revision"] = revision
+    report["runtime_release_receipt"]["runtime_revision"] = revision
+    metadata = _metadata(expected)
+    metadata["status"]["traffic"] = [{"revisionName": revision, "percent": 100}]
+    uri = expected["expected_report_prefix"] + "/2026-10/20261013T115958Z.json"
+    rev_hash = recovery.sha(revision)
+
+    if bad_case == "bad_keys":
+        monkeypatch.setattr(recovery, "_seal_secret", lambda *_: pytest.fail("invalid key must not seal"))
+        with pytest.raises(recovery.RecoveryError):
+            recovery.seal_primary_values("rev-a", "rev-b", {"target_id": "t"}, {"publisher": {"key": "bad", "key_id": "k"}})
+        with pytest.raises(recovery.RecoveryError):
+            recovery.seal_primary_values("same", "same", {"target_id": "t"}, {})
+        return
+
+    if bad_case == "hash":
+        rev_hash = "0" * 64
+    elif bad_case == "split":
+        metadata["status"]["traffic"] = [{"revisionName": revision, "percent": 50}]
+    elif bad_case == "same_rev":
+        expected["expected_runtime_revision"] = revision
+    elif bad_case == "no_receipt":
+        report.pop("runtime_release_receipt")
+    elif bad_case == "stale":
+        report["summary"]["account_facts"]["observed_at"] = "2020-01-01T00:00:00Z"
+
+    with pytest.raises(recovery.RecoveryError):
+        recovery.prepare_primary(report, metadata, expected=expected, expected_revision_hash=rev_hash, uri=uri, now=NOW)

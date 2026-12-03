@@ -101,10 +101,9 @@ def prepare_primary(report, metadata, *, expected, expected_revision_hash, uri, 
                                           now=now, cloud_run_metadata=metadata)
     if (result["projection_passed"] is not True or result["freshness_status"] != "fresh"
             or result["serving_traffic"]["report_is_only_serving_revision"] is not True
-            or result["revision_equalities"]["receipt_equals_report"] is False):
+            or result["revision_equalities"]["receipt_equals_report"] is not True):
         raise RecoveryError("fresh_serving_report_not_verified", projection_reason=result["reason"],
-            freshness_status=result["freshness_status"], account_facts_stages=result["account_facts_stages"],
-            revision_equalities=result["revision_equalities"], serving_traffic=result["serving_traffic"])
+            freshness_status=result["freshness_status"])
     identity = {key: expected[f"expected_{key}"] for key in (
         "project_id", "service_name", "account_scope", "account_selector", "deployment_selector",
     )}
@@ -127,38 +126,38 @@ def _validate_recovery_keys(keys):
             raise RecoveryError("recovery_keys_invalid")
 
 
-def seal_values(original, updated, rotation, keys):
-    # Keys come only from the existing repository's protected configuration.
-    # Dispatch inputs cannot choose a recipient or a different cloud identity.
+def _seal_entries(entries, keys):
     _validate_recovery_keys(keys)
     result = []
-    for destination, purpose, name, value in (
-        ("publisher", "restore", "IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON", original),
-        ("publisher", "adopt", "IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON", updated),
-        ("receiver", "rotate", "IBKR_ACCOUNT_FACTS_SOURCE_ROTATION_JSON", rotation),
-    ):
-        key = keys[destination]
-        encrypted = _seal_secret(key["key"], canonical(value))
-        result.append({"destination": destination, "purpose": purpose, "name": name, "key_id": key["key_id"],
-                       "encrypted_value": base64.b64encode(encrypted).decode(),
-                       "public_key_sha256": sha(base64.b64decode(key["key"]))})
-    return result
-
-
-def seal_primary_values(original_revision, updated_revision, rotation, keys):
-    _validate_recovery_keys(keys)
-    result = []
-    for destination, purpose, name, raw_bytes in (
-        ("publisher", "restore", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", original_revision.encode("utf-8")),
-        ("publisher", "adopt", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", updated_revision.encode("utf-8")),
-        ("receiver", "rotate", "IBKR_ACCOUNT_FACTS_SOURCE_ROTATION_JSON", canonical(rotation)),
-    ):
+    for destination, purpose, name, raw_bytes in entries:
         key = keys[destination]
         encrypted = _seal_secret(key["key"], raw_bytes)
         result.append({"destination": destination, "purpose": purpose, "name": name, "key_id": key["key_id"],
                        "encrypted_value": base64.b64encode(encrypted).decode(),
                        "public_key_sha256": sha(base64.b64decode(key["key"]))})
     return result
+
+
+def seal_values(original, updated, rotation, keys):
+    # Keys come only from the existing repository's protected configuration.
+    # Dispatch inputs cannot choose a recipient or a different cloud identity.
+    return _seal_entries((
+        ("publisher", "restore", "IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON", canonical(original)),
+        ("publisher", "adopt", "IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON", canonical(updated)),
+        ("receiver", "rotate", "IBKR_ACCOUNT_FACTS_SOURCE_ROTATION_JSON", canonical(rotation)),
+    ), keys)
+
+
+def seal_primary_values(original_revision, updated_revision, rotation, keys):
+    if (not isinstance(original_revision, str) or not original_revision.strip()
+            or not isinstance(updated_revision, str) or not updated_revision.strip()
+            or original_revision == updated_revision):
+        raise RecoveryError("revision_update_not_required")
+    return _seal_entries((
+        ("publisher", "restore", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", original_revision.encode("utf-8")),
+        ("publisher", "adopt", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", updated_revision.encode("utf-8")),
+        ("receiver", "rotate", "IBKR_ACCOUNT_FACTS_SOURCE_ROTATION_JSON", canonical(rotation)),
+    ), keys)
 
 
 def main():
