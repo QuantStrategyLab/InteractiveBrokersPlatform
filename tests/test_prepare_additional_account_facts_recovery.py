@@ -96,3 +96,39 @@ def test_rejects_invalid_protected_recipients_before_sealing(monkeypatch, case, 
     monkeypatch.setattr(recovery, "_seal_secret", lambda *_: pytest.fail("invalid key must not seal"))
     with pytest.raises((ValueError, KeyError)):
         recovery.seal_values(*recovery.prepare(**case), keys)
+
+
+def test_primary_live_seals_revision_and_rotation_without_plaintext(monkeypatch):
+    _environment(monkeypatch, target="primary-live")
+    expected = diagnostic.resolve_expected()
+    report = _report(expected)
+    revision = PRIVATE + "-primary-serving-revision"
+    report["diagnostics"]["runtime_revision"] = revision
+    report["runtime_release_receipt"]["runtime_revision"] = revision
+    metadata = _metadata(expected)
+    metadata["status"]["traffic"] = [{"revisionName": revision, "percent": 100}]
+    orig, updated, rotation = recovery.prepare_primary(
+        report, metadata, expected=expected,
+        expected_revision_hash=recovery.sha(revision),
+        uri=expected["expected_report_prefix"] + "/2026-10/20261013T115958Z.json", now=NOW)
+    assert orig == expected["expected_runtime_revision"]
+    assert updated == revision
+    assert rotation["target_id"] == expected["target_id"]
+    assert rotation["previous_source_binding_id"] != rotation["next_source_binding_id"]
+
+    encrypted_inputs = []
+    def seal(key, value):
+        encrypted_inputs.append((key, value))
+        return b"opaque-primary-ciphertext"
+    monkeypatch.setattr(recovery, "_seal_secret", seal)
+    key = {"key": base64.b64encode(bytes(range(32))).decode(), "key_id": "test-key"}
+    result = recovery.seal_primary_values(orig, updated, rotation, {"publisher": key, "receiver": key})
+    assert [(r["purpose"], r["name"]) for r in result] == [
+        ("restore", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION"),
+        ("adopt", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION"),
+        ("rotate", "IBKR_ACCOUNT_FACTS_SOURCE_ROTATION_JSON"),
+    ]
+    assert PRIVATE not in json.dumps(result)
+    assert encrypted_inputs[0][1] == orig.encode("utf-8")
+    assert encrypted_inputs[1][1] == updated.encode("utf-8")
+    assert json.loads(encrypted_inputs[2][1]) == rotation
