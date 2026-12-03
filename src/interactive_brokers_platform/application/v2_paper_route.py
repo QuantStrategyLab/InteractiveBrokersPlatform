@@ -8,6 +8,7 @@ so ``orders_placed`` is always ``0`` and the standing safety locks stay off.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -23,11 +24,14 @@ from interactive_brokers_platform.application.v2_paper_service import (
 from interactive_brokers_platform.runtime_config_support import resolve_runtime_target_enabled_env
 from quant_platform_kit.risk import FlowAdjustedHwmState
 
+LOGGER = logging.getLogger(__name__)
 SCHEMA = "qsl.ibkr.v2_paper_dry_run_response.v1"
 ROUTE_FLAG_ENV = "IBKR_V2_PAPER_ROUTE_ENABLED"
 DEFAULT_SERVICE_NAME = "ibkr-v2-paper-balanced"
 DEFAULT_MAX_HALF_SPREAD_BPS = 25.0
+MAX_ALLOWED_HALF_SPREAD_BPS = 500.0
 RISK_TIER = "BALANCED_COMPOUNDING"
+_QUOTE_KEYS = frozenset({"bid", "ask"})
 
 _PAPER_ACCOUNT_RE = re.compile(r"^DU[0-9]+$")
 _TWR_FIELDS = ("twr_index", "twr_peak_index", "bankroll_twr_index", "bankroll_twr_peak_index")
@@ -157,9 +161,13 @@ def _parse_quotes(value: object) -> dict[str, V2QuoteSnapshot] | str:
     for symbol, quote in value.items():
         if not _is_symbol(symbol) or not isinstance(quote, dict):
             return "quotes_must_map_symbols_to_bid_ask_objects"
+        if set(quote) - _QUOTE_KEYS:
+            return "quotes_unknown_keys"
         bid, ask = quote.get("bid"), quote.get("ask")
         if not _is_positive(bid) or not _is_positive(ask):
             return "quotes_must_contain_positive_finite_bid_and_ask"
+        if float(bid) > float(ask):
+            return "quotes_bid_cannot_exceed_ask"
         parsed[symbol] = V2QuoteSnapshot(symbol=symbol, bid_usd=float(bid), ask_usd=float(ask))
     return parsed
 
@@ -180,7 +188,7 @@ def _parse_hwm(value: object, *, ending_equity: float, frozen_nav: float):
     if not _is_number(reserve) or float(reserve) != 0.0:
         return "external_reserve_h_must_be_zero"
     twr = {key: value.get(key, 1.0) for key in _TWR_FIELDS}
-    if not all(_is_positive(value) for value in twr.values()):
+    if not all(_is_positive(item) for item in twr.values()):
         return "prior_hwm_state_twr_values_must_be_positive"
     underwater = value.get("underwater_sessions", 0)
     if not _is_non_negative_int(underwater):
@@ -234,8 +242,8 @@ def _validated_inputs(body: object, main_mod: Any):
     if not isinstance(body.get("prior_regime_risk_on"), bool):
         return None, "prior_regime_risk_on_must_be_a_boolean"
     max_bps = body.get("max_half_spread_bps", DEFAULT_MAX_HALF_SPREAD_BPS)
-    if not _is_positive(max_bps):
-        return None, "max_half_spread_bps_must_be_a_positive_number"
+    if not _is_positive(max_bps) or float(max_bps) > MAX_ALLOWED_HALF_SPREAD_BPS:
+        return None, "max_half_spread_bps_must_be_within_bounds"
 
     parsers = {
         "monthly_total_returns": _parse_returns(body.get("monthly_total_returns")),
@@ -249,7 +257,7 @@ def _validated_inputs(body: object, main_mod: Any):
             return None, value
     if "prior_hwm_state" in body:
         raw_hwm = body["prior_hwm_state"]
-        if not isinstance(raw_hwm, Mapping):
+        if not isinstance(raw_hwm, dict):
             return None, "prior_hwm_state_must_be_an_object"
     else:
         raw_hwm = None
@@ -321,7 +329,7 @@ def _intents_preview(plan: Any) -> list[dict[str, Any]]:
         )
     return preview
 
-def _plan_response(plan: Any, *, service_name: str):
+def _plan_response(plan: Any, *, service_name: str, max_half_spread_bps: float):
     scaling = plan.scaling_decision
     payload = {
         "schema": SCHEMA,
@@ -332,6 +340,7 @@ def _plan_response(plan: Any, *, service_name: str):
         "live_enabled": False,
         "orders_placed": 0,
         "service_name": service_name,
+        "max_half_spread_bps": float(max_half_spread_bps),
         "risk_tier": plan.risk_tier,
         "spec_version": plan.spec_version,
         "spec_status": plan.spec_status,
@@ -396,7 +405,11 @@ def handle_v2_paper_dry_run(main_mod: Any):
             rebalance=True,
             owner_confirmed=False,
         )
-        return _plan_response(plan, service_name=inputs["service_name"])
+        return _plan_response(
+            plan,
+            service_name=inputs["service_name"],
+            max_half_spread_bps=inputs["max_half_spread_bps"],
+        )
     except Exception as exc:  # noqa: BLE001 - fail closed without leaking detail
-        print(json.dumps({"event": "v2_paper_dry_run_failed", "error_type": type(exc).__name__}), flush=True)
+        LOGGER.exception("v2_paper_dry_run_failed error_type=%s", type(exc).__name__)
         return _json_response({"status": "error", "reason": "v2_paper_dry_run_failed"}, 503)

@@ -252,7 +252,7 @@ def test_non_paper_account_id_is_rejected(strategy_module_factory, monkeypatch):
         ),
         (
             _body(max_half_spread_bps=0.0),
-            "max_half_spread_bps_must_be_a_positive_number",
+            "max_half_spread_bps_must_be_within_bounds",
         ),
         (
             _body(current_shares={"QQQ": 1.5}),
@@ -325,7 +325,7 @@ def test_valid_request_returns_ok_plan(strategy_module_factory, monkeypatch):
     response = module.app.test_client().post("/v2-paper-dry-run", json=_body())
 
     payload = response.get_json()
-    expected_keys = "schema status ok dry_run_only paper_enabled live_enabled orders_placed service_name risk_tier spec_version spec_status spec_frozen spec_digest lambda_eff dd_eff dd_act risk_action target_weights whole_share_deviation_pp simplified_fallback_used v7_spread_tripped v7_spread_reasons order_intents_preview fail_closed_reasons".split()
+    expected_keys = "schema status ok dry_run_only paper_enabled live_enabled orders_placed service_name max_half_spread_bps risk_tier spec_version spec_status spec_frozen spec_digest lambda_eff dd_eff dd_act risk_action target_weights whole_share_deviation_pp simplified_fallback_used v7_spread_tripped v7_spread_reasons order_intents_preview fail_closed_reasons".split()
     assert set(payload) == set(expected_keys)
     assert response.status_code == 200
     assert payload["schema"] == "qsl.ibkr.v2_paper_dry_run_response.v1"
@@ -466,3 +466,61 @@ def test_explicit_nulls_and_overflow_integers_rejected(
     assert response.status_code == 400
     assert response.get_json() == {"status": "rejected", "reason": expected_reason}
     assert calls == []
+
+
+def test_crossed_quote_and_unknown_quote_key_rejected(strategy_module_factory, monkeypatch):
+    module = strategy_module_factory(**_env())
+    calls = _forbid_connect(monkeypatch, module)
+
+    crossed = _body()
+    crossed["quotes"]["QQQ"] = {"bid": 525.0, "ask": 520.0}
+    res_crossed = module.app.test_client().post("/v2-paper-dry-run", json=crossed)
+    assert res_crossed.status_code == 400
+    assert res_crossed.get_json() == {"status": "rejected", "reason": "quotes_bid_cannot_exceed_ask"}
+
+    extra_key = _body()
+    extra_key["quotes"]["QQQ"] = {"bid": 520.0, "ask": 520.1, "extra": 1}
+    res_extra = module.app.test_client().post("/v2-paper-dry-run", json=extra_key)
+    assert res_extra.status_code == 400
+    assert res_extra.get_json() == {"status": "rejected", "reason": "quotes_unknown_keys"}
+    assert calls == []
+
+
+def test_max_half_spread_override_bound_echo_and_never_executes(strategy_module_factory, monkeypatch):
+    from interactive_brokers_platform.application import v2_paper_service
+
+    module = strategy_module_factory(**_env())
+    calls = _forbid_connect(monkeypatch, module)
+    exec_calls: list[object] = []
+    monkeypatch.setattr(
+        v2_paper_service,
+        "execute_v2_paper_cycle",
+        lambda *args, **kwargs: exec_calls.append((args, kwargs)),
+    )
+
+    too_wide = module.app.test_client().post(
+        "/v2-paper-dry-run", json=_body(max_half_spread_bps=501.0)
+    )
+    assert too_wide.status_code == 400
+    assert too_wide.get_json() == {
+        "status": "rejected",
+        "reason": "max_half_spread_bps_must_be_within_bounds",
+    }
+
+    ok_override = module.app.test_client().post(
+        "/v2-paper-dry-run", json=_body(max_half_spread_bps=40.0)
+    )
+    assert ok_override.status_code == 200
+    assert ok_override.get_json()["max_half_spread_bps"] == 40.0
+
+    hwm_extra = module.app.test_client().post(
+        "/v2-paper-dry-run",
+        json=_body(prior_hwm_state={"equity_usd": 50000.0, "governed_hwm_usd": 50000.0, "bad": 1}),
+    )
+    assert hwm_extra.status_code == 400
+    assert hwm_extra.get_json() == {"status": "rejected", "reason": "prior_hwm_state_unknown_keys"}
+
+    get_res = module.app.test_client().get("/v2-paper-dry-run")
+    assert get_res.status_code == 405
+    assert calls == []
+    assert exec_calls == []
