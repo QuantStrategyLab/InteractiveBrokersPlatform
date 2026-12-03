@@ -239,3 +239,30 @@ def test_main_primary_live_seals_artifact_and_verifies_readback(monkeypatch, tmp
     assert recovery.main() == 1
     err_line = capsys.readouterr().out
     assert "stage=sealing" in err_line
+
+
+def test_workflow_contract_pins_primary_live_option_and_secret_bindings():
+    from pathlib import Path
+    import yaml
+
+    wf_path = (
+        Path(__file__).resolve().parents[1]
+        / ".github" / "workflows" / "prepare-additional-account-facts-recovery.yml"
+    )
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    on_block = wf.get("on") or wf.get(True)
+    options = on_block["workflow_dispatch"]["inputs"]["target"]["options"]
+    assert options == ["primary-live", "additional-1", "additional-2", "additional-3"]
+    env = wf["jobs"]["seal"]["env"]
+    for env_name in (
+        "IBKR_ACCOUNT_FACTS_TARGET_ID",
+        "IBKR_ACCOUNT_FACTS_PROJECT_ID",
+        "IBKR_ACCOUNT_FACTS_SERVICE_NAME",
+        "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE",
+        "IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR",
+        "IBKR_ACCOUNT_FACTS_REPORT_PREFIX",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON",
+        "ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON",
+    ):
+        assert env[env_name] == f"${{{{ secrets.{env_name} }}}}"

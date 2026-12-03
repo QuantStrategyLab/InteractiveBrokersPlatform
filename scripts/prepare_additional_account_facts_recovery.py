@@ -33,6 +33,15 @@ def sha(value):
     return hashlib.sha256(value.encode() if isinstance(value, str) else value).hexdigest()
 
 
+_IDENTITY_KEYS = (
+    "project_id", "service_name", "account_scope", "account_selector", "deployment_selector",
+)
+
+
+def _identity_from_expected(expected):
+    return {key: expected[f"expected_{key}"] for key in _IDENTITY_KEYS}
+
+
 def _resolve_serving_revision(metadata, expected, expected_revision_hash):
     rows = metadata.get("status", {}).get("traffic", [])
     if not isinstance(rows, list) or not rows:
@@ -64,9 +73,7 @@ def prepare(report, metadata, *, expected, raw_targets, slot, expected_revision_
     publisher._reject_primary_target_duplicates(configs)
     revision = _resolve_serving_revision(metadata, expected, expected_revision_hash)
     selected = configs[slot]
-    identity = {key: expected[f"expected_{key}"] for key in (
-        "project_id", "service_name", "account_scope", "account_selector", "deployment_selector",
-    )}
+    identity = _identity_from_expected(expected)
     if (any(selected[key] != identity[key] for key in identity)
             or selected["target_id"] != expected["target_id"]
             or selected["report_prefix"] != expected["expected_report_prefix"]
@@ -112,9 +119,7 @@ def prepare_primary(report, metadata, *, expected, expected_revision_hash, uri, 
             or result["revision_equalities"]["receipt_equals_report"] is not True):
         raise RecoveryError("fresh_serving_report_not_verified", projection_reason=result["reason"],
             freshness_status=result["freshness_status"])
-    identity = {key: expected[f"expected_{key}"] for key in (
-        "project_id", "service_name", "account_scope", "account_selector", "deployment_selector",
-    )}
+    identity = _identity_from_expected(expected)
     rotation = {
         "target_id": expected["target_id"],
         "previous_source_binding_id": publisher._bound_source_id(
@@ -187,18 +192,17 @@ def main():
             original_rev, updated_rev, rotation = prepare_primary(
                 report, metadata, expected=expected,
                 expected_revision_hash=os.environ["EXPECTED_SERVING_REVISION_SHA256"], uri=uri, now=now)
-            stage = "sealing"
-            keys = json.loads(os.environ["ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON"])
-            values = seal_primary_values(original_rev, updated_rev, rotation, keys)
+            seal_call = lambda keys: seal_primary_values(original_rev, updated_rev, rotation, keys)
             expected_rev = updated_rev
         else:
             original, updated, rotation = prepare(report, metadata, expected=expected,
                 raw_targets=os.environ[publisher.IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON_ENV], slot=slot,
                 expected_revision_hash=os.environ["EXPECTED_SERVING_REVISION_SHA256"], uri=uri, now=now)
-            stage = "sealing"
-            keys = json.loads(os.environ["ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON"])
-            values = seal_values(original, updated, rotation, keys)
+            seal_call = lambda keys: seal_values(original, updated, rotation, keys)
             expected_rev = updated[slot]["runtime_revision"]
+        stage = "sealing"
+        keys = json.loads(os.environ["ACCOUNT_FACTS_RECOVERY_PUBLIC_KEYS_JSON"])
+        values = seal_call(keys)
         stage = "serving_readback"
         after = diagnostic._read_cloud_run_metadata(expected)
         if metadata["status"]["traffic"] != after["status"]["traffic"]:
