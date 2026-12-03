@@ -131,3 +131,36 @@ def test_stable_binding_changes_when_any_logical_identity_field_changes():
         )
         kwargs[field] = value
         assert publisher._stable_bound_source_id(**kwargs) != base
+
+
+def test_flex_period_return_honors_stable_binding_flag():
+    from scripts import publish_ibkr_flex_period_return as flex
+
+    env_base = {
+        "IBKR_ACCOUNT_FACTS_PROJECT_ID": "example-gcp-project",
+        "IBKR_ACCOUNT_FACTS_SERVICE_NAME": "ibkr-example-service",
+        "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION": "ibkr-svc-00001-aaa",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE": "live",
+        "IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR": "live",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON": '["U00001234"]',
+    }
+    cfg = {"account_scope": "live", "expected_account_ids": ["U00001234"]}
+    legacy_1 = flex._primary_source_binding_id(env_base, cfg)
+    legacy_2 = flex._primary_source_binding_id(
+        {**env_base, "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION": "ibkr-svc-00002-bbb"}, cfg,
+    )
+    assert legacy_1 != legacy_2
+
+    stable_1 = flex._primary_source_binding_id({**env_base, "IBKR_ACCOUNT_FACTS_STABLE_BINDING": "true"}, cfg)
+    stable_2 = flex._primary_source_binding_id(
+        {**env_base, "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION": "ibkr-svc-00002-bbb", "IBKR_ACCOUNT_FACTS_STABLE_BINDING": "true"},
+        cfg,
+    )
+    assert stable_1 == stable_2
+    assert stable_1 == publisher._stable_bound_source_id(
+        project_id="example-gcp-project",
+        service_name="ibkr-example-service",
+        account_scope="live",
+        account_selector=("U00001234",),
+        deployment_selector="live",
+    )

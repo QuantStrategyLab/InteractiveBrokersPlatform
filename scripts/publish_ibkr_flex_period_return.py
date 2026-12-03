@@ -33,6 +33,7 @@ from interactive_brokers_platform.application.ibkr_flex_executions import build_
 from interactive_brokers_platform.application.ibkr_external_flow import build_ibkr_external_flow
 from scripts.publish_account_facts_from_report import (
     _NoRedirect, _additional_target_configs, _bound_source_id, _selector,
+    _stable_bound_source_id,
 )
 
 
@@ -75,6 +76,18 @@ def _required(env: Mapping[str, str], name: str) -> str:
 _PRIMARY_IDENTITY_FIELDS = ("project_id", "service_name", "runtime_revision", "account_scope", "deployment_selector")
 
 
+def _resolve_binding_id(env: Mapping[str, str], **fields: Any) -> str:
+    if env.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true":
+        return _stable_bound_source_id(
+            project_id=fields["project_id"],
+            service_name=fields["service_name"],
+            account_scope=fields["account_scope"],
+            account_selector=fields["account_selector"],
+            deployment_selector=fields["deployment_selector"],
+        )
+    return _bound_source_id(**fields)
+
+
 def _primary_source_binding_id(env: Mapping[str, str], config: Mapping[str, Any]) -> str:
     """Derive the primary binding from the account-facts identity, as the additional slots already do.
 
@@ -88,7 +101,7 @@ def _primary_source_binding_id(env: Mapping[str, str], config: Mapping[str, Any]
         raise PeriodReturnError("configuration_invalid") from None
     if fields["account_scope"] != config["account_scope"] or selector != tuple(config["expected_account_ids"]):
         raise PeriodReturnError("primary_identity_mismatch")
-    return _bound_source_id(account_selector=selector, **fields)
+    return _resolve_binding_id(env, account_selector=selector, **fields)
 
 
 def _config(env: Mapping[str, str]) -> dict[str, Any]:
@@ -153,7 +166,7 @@ def _additional_returns(env, primary):
             source = configs[slot]
             selected = {"account_key": key, "target_id": source["target_id"],
                 "account_scope": source["account_scope"], "expected_account_ids": source["account_selector"],
-                "source_binding_id": _bound_source_id(**{name: source[name] for name in (
+                "source_binding_id": _resolve_binding_id(env, **{name: source[name] for name in (
                     "project_id", "service_name", "runtime_revision", "account_scope", "account_selector", "deployment_selector")}),
                 "sync_token": primary["sync_token"]}
             validate_period_return_scope(**{name: selected[name] for name in (
