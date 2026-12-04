@@ -55,6 +55,24 @@ reports can also lack it. A consumer must treat an absent receipt as
 `NOT_REPORTED` and not ready; absence does not establish why the evidence is
 missing. This reporting state does not alter the separate execution gate.
 
+### Stable account-facts binding and revision policy
+
+`scripts/publish_account_facts_from_report.py` and `scripts/publish_ibkr_flex_period_return.py`
+support an opt-in revision-independent binding mode via `IBKR_ACCOUNT_FACTS_STABLE_BINDING=true`.
+In `publish_account_facts_from_report.py`, omitting `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION`
+still fails closed unless either `IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION=true` or the
+explicit second opt-in `IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true` is set. When
+`IBKR_ACCOUNT_FACTS_STABLE_BINDING=true` and `IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true`
+are both set with `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION` unset/empty (and
+`IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION` off), reports are accepted for any valid
+Cloud Run revision matching `<expected_service_name>-<suffix>` while preserving exact
+project, service, account scope, deployment selector, account selector, and receipt
+revision equality (any `runtime_release_receipt.runtime_revision` key present must be a
+matching string). When `IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION=true`, an empty
+serving-revision lookup fails closed with `skipped:serving_revision_unavailable`.
+Default legacy mode (`IBKR_ACCOUNT_FACTS_STABLE_BINDING` unset/false) keeps the exact
+required `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION` pin unchanged.
+
 ## Deploy safely
 
 1. Configure secrets and runtime variables outside Git.
