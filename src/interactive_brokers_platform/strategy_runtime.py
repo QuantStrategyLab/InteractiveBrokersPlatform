@@ -61,21 +61,18 @@ def _snapshot_signal_runtime_config(
     *,
     manifest_default_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Strip platform cash_reserve_ratio from snapshot signal kwargs unless the strategy manifest declares it.
+    """Strip platform cash_reserve_ratio from snapshot signal kwargs unless declared in manifest.
 
     Platform-level `reserved_cash_ratio` is applied at the execution layer via
     `LoadedStrategyRuntime.cash_reserve_ratio` (`max(execution_cash_reserve_ratio, reserved_cash_ratio)`).
     Snapshot strategies that do not declare `cash_reserve_ratio` in `manifest.default_config`
     (such as `global_etf_rotation` and `russell_top50_leader_rotation`) must not receive that
-    execution-only key in `build_target_weights` kwargs.
+    execution-only key in `build_target_weights` kwargs. When manifest defaults are unavailable
+    or not a mapping, fail closed by stripping `cash_reserve_ratio`.
     """
+    del profile
     signal_config = dict(runtime_config)
-    if manifest_default_config is None:
-        try:
-            manifest_default_config = load_strategy_entrypoint_for_profile(profile).manifest.default_config
-        except ValueError:
-            return signal_config
-    if "cash_reserve_ratio" not in manifest_default_config:
+    if not isinstance(manifest_default_config, Mapping) or "cash_reserve_ratio" not in manifest_default_config:
         signal_config.pop("cash_reserve_ratio", None)
     return signal_config
 
@@ -1676,7 +1673,11 @@ class LoadedStrategyRuntime:
                 runtime_config=_snapshot_signal_runtime_config(
                     self.profile,
                     request.runtime_config,
-                    manifest_default_config=request.entrypoint.manifest.default_config,
+                    manifest_default_config=getattr(
+                        getattr(request.entrypoint, "manifest", None),
+                        "default_config",
+                        None,
+                    ),
                 ),
                 state={"current_holdings": tuple(current_holdings)},
                 capabilities=capabilities,

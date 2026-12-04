@@ -283,10 +283,17 @@ def test_platform_reserved_cash_policy_can_raise_strategy_cash_reserve(strategy_
 
 def test_global_etf_snapshot_filters_only_platform_cash_reserve():
     source = {"cash_reserve_ratio": 0.05, "top_n": 2, "unexpected_parameter": 1}
-    config = strategy_runtime_module._snapshot_signal_runtime_config("global_etf_rotation", source)
+    config = strategy_runtime_module._snapshot_signal_runtime_config(
+        "global_etf_rotation", source, manifest_default_config={"top_n": 2}
+    )
     assert config == {"top_n": 2, "unexpected_parameter": 1}
     assert source["cash_reserve_ratio"] == 0.05
-    assert strategy_runtime_module._snapshot_signal_runtime_config("another_profile", source) == source
+    assert (
+        strategy_runtime_module._snapshot_signal_runtime_config(
+            "another_profile", source, manifest_default_config={"cash_reserve_ratio": 0.05}
+        )
+        == source
+    )
 
 
 def test_global_etf_snapshot_uses_filtered_execution_reserve_without_changing_weights():
@@ -488,17 +495,27 @@ def test_snapshot_signal_runtime_config_filters_by_manifest_declaration() -> Non
     )
     assert preserved == {"cash_reserve_ratio": 0.03, "holdings_count": 5}
 
-    # Verify all supported IBKR feature_snapshot profiles in the registry match expected manifest declarations.
+    # Fail-closed when manifest defaults are absent or None.
+    assert strategy_runtime_module._snapshot_signal_runtime_config(
+        "unknown_profile", source, manifest_default_config=None
+    ) == {"holdings_count": 5}
+
+    # Verify enabled IBKR feature_snapshot profiles respect their manifest declaration without freezing the roster.
     from interactive_brokers_platform.strategy_loader import load_strategy_entrypoint_for_profile
     from interactive_brokers_platform.strategy_registry import PLATFORM_POLICY
 
-    snapshot_profiles = []
+    checked_profiles = []
     for profile in sorted(PLATFORM_POLICY.enabled_profiles):
         ep = load_strategy_entrypoint_for_profile(profile)
         if "feature_snapshot" in ep.manifest.required_inputs:
-            snapshot_profiles.append(profile)
-            assert "cash_reserve_ratio" not in ep.manifest.default_config
-    assert snapshot_profiles == ["global_etf_rotation", "russell_top50_leader_rotation"]
+            checked_profiles.append(profile)
+            filtered = strategy_runtime_module._snapshot_signal_runtime_config(
+                profile, source, manifest_default_config=ep.manifest.default_config
+            )
+            assert ("cash_reserve_ratio" in filtered) is (
+                "cash_reserve_ratio" in ep.manifest.default_config
+            )
+    assert {"global_etf_rotation", "russell_top50_leader_rotation"}.issubset(checked_profiles)
 
 
 def test_russell_top50_reserved_cash_ratio_enforced_at_execution_layer_without_signal_type_error(
