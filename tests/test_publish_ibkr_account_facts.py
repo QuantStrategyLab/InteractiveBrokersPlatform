@@ -2049,6 +2049,16 @@ def test_stable_binding_main_unpinned_publishes_rolled_revision_end_to_end(monke
         monkeypatch.setattr(publisher, "_load_gcs_report", lambda *_args, **_kwargs: rolled_report)
         monkeypatch.setattr(publisher, "build_opener", lambda *_args: Opener())
 
+        # Legacy mode (stable_binding off) keeps IBKR_ACCOUNT_FACTS_RUNTIME_REVISION required even with resolve_serving=true.
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "false")
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", "true")
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", raising=False)
+        assert publisher.main() == 1
+        assert capsys.readouterr().out.strip() == "skipped:target_config_unavailable"
+        assert posted == []
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "true")
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", raising=False)
+
         # Without explicit IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true, unset revision still fails closed.
         assert publisher.main() == 1
         assert capsys.readouterr().out.strip() == "skipped:target_config_unavailable"

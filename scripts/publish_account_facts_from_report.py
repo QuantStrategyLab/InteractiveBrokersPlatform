@@ -953,7 +953,7 @@ def main() -> int:
             "expected_service_name": _required_private_setting("IBKR_ACCOUNT_FACTS_SERVICE_NAME"),
             "expected_runtime_revision": (
                 _text(os.environ.get("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION"))
-                if allow_unpinned or resolve_serving
+                if allow_unpinned or (stable_binding and resolve_serving)
                 else _required_private_setting("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION")
             ),
             "expected_account_scope": _required_private_setting("IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE"),
