@@ -59,7 +59,11 @@ missing. This reporting state does not alter the separate execution gate.
 
 `scripts/publish_account_facts_from_report.py` and `scripts/publish_ibkr_flex_period_return.py`
 support an opt-in revision-independent binding mode via `IBKR_ACCOUNT_FACTS_STABLE_BINDING=true`.
-When enabled and `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION` is unset/empty (with
+In `publish_account_facts_from_report.py`, omitting `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION`
+still fails closed unless either `IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION=true` or the
+explicit second opt-in `IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true` is set. When
+`IBKR_ACCOUNT_FACTS_STABLE_BINDING=true` and `IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true`
+are both set with `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION` unset/empty (and
 `IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION` off), reports are accepted for any valid
 Cloud Run revision matching `<expected_service_name>-<suffix>` while preserving exact
 project, service, account scope, deployment selector, account selector, and receipt

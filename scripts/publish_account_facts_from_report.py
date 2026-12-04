@@ -140,6 +140,10 @@ def _stable_binding_enabled() -> bool:
     return os.environ.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true"
 
 
+def _allow_unpinned_revision() -> bool:
+    return os.environ.get("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", "").strip().lower() == "true"
+
+
 def _is_service_runtime_revision(revision: str, service_name: str) -> bool:
     """Match Cloud Run serving-revision contract: ``<service>-<suffix>``, <= 63 chars, ending in [a-z0-9].
 
@@ -940,6 +944,8 @@ def main() -> int:
         prefix = _required_private_setting("IBKR_ACCOUNT_FACTS_REPORT_PREFIX")
         expected_prefix = prefix
         stable_binding = _stable_binding_enabled()
+        resolve_serving = os.environ.get("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION") == "true"
+        allow_unpinned = stable_binding and _allow_unpinned_revision()
         expected = {
             "target_id": _required_private_setting("IBKR_ACCOUNT_FACTS_TARGET_ID"),
             "expected_report_prefix": expected_prefix,
@@ -947,7 +953,7 @@ def main() -> int:
             "expected_service_name": _required_private_setting("IBKR_ACCOUNT_FACTS_SERVICE_NAME"),
             "expected_runtime_revision": (
                 _text(os.environ.get("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION"))
-                if stable_binding
+                if allow_unpinned or resolve_serving
                 else _required_private_setting("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION")
             ),
             "expected_account_scope": _required_private_setting("IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE"),
@@ -956,7 +962,6 @@ def main() -> int:
         }
         now = datetime.now(timezone.utc)
         report_name = os.environ.get("IBKR_ACCOUNT_FACTS_REPORT_NAME", "")
-        resolve_serving = os.environ.get("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION") == "true"
         if resolve_serving:
             if report_name:
                 raise _ProjectionError("serving_revision_named_report_forbidden")

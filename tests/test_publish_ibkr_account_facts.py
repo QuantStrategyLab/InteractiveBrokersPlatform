@@ -2035,6 +2035,7 @@ def test_stable_binding_main_unpinned_publishes_rolled_revision_end_to_end(monke
             monkeypatch.setenv(k, v)
         monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", raising=False)
         monkeypatch.delenv("IBKR_ACCOUNT_FACTS_REPORT_NAME", raising=False)
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", raising=False)
         if unset_val is None:
             monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", raising=False)
         else:
@@ -2048,6 +2049,13 @@ def test_stable_binding_main_unpinned_publishes_rolled_revision_end_to_end(monke
         monkeypatch.setattr(publisher, "_load_gcs_report", lambda *_args, **_kwargs: rolled_report)
         monkeypatch.setattr(publisher, "build_opener", lambda *_args: Opener())
 
+        # Without explicit IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true, unset revision still fails closed.
+        assert publisher.main() == 1
+        assert capsys.readouterr().out.strip() == "skipped:target_config_unavailable"
+        assert posted == []
+
+        # With explicit opt-in, main() accepts the rolled same-service revision and publishes.
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", "true")
         assert publisher.main() == 0
         assert capsys.readouterr().out.strip() == "published:unknown"
         assert len(posted) == 1
