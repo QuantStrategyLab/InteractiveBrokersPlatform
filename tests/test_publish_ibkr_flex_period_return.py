@@ -176,6 +176,35 @@ def test_primary_binding_follows_the_runtime_revision_without_a_pin(monkeypatch)
     assert cli._config(os.environ)["source_binding_id"] != before
 
 
+@pytest.mark.parametrize("missing", [None, ""])
+def test_legacy_primary_binding_still_requires_the_runtime_revision(monkeypatch, missing):
+    configure(monkeypatch)
+    if missing is None:
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION")
+    else:
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", missing)
+    with pytest.raises(cli.PeriodReturnError) as raised:
+        cli._config(os.environ)
+    assert str(raised.value) == "configuration_invalid"
+
+
+@pytest.mark.parametrize("stable_value", ["true", " TRUE "])
+def test_stable_binding_needs_no_runtime_revision_and_keeps_the_same_id(monkeypatch, stable_value):
+    values = configure(monkeypatch)
+    monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", stable_value)
+    with_revision = cli._config(os.environ)["source_binding_id"]
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION")
+    without_revision = cli._config(os.environ)["source_binding_id"]
+    expected = cli._stable_bound_source_id(
+        project_id=values["IBKR_ACCOUNT_FACTS_PROJECT_ID"],
+        service_name=values["IBKR_ACCOUNT_FACTS_SERVICE_NAME"],
+        account_scope=values["IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE"],
+        account_selector=tuple(json.loads(values["IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON"])),
+        deployment_selector=values["IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR"],
+    )
+    assert with_revision == without_revision == expected
+
+
 @pytest.mark.parametrize("name,value", [
     ("IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE", "synthetic-paper"),
     ("IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON", '["DU0000004"]'),
@@ -889,3 +918,12 @@ def test_main_reports_each_rejected_endpoint_without_exposing_content(monkeypatc
     assert (result["period_return_http_status"], result["executions_http_status"], result["external_flow_http_status"]) == (403, 429, 302)
     assert calls == [cli.SYNC_URL, cli.EXECUTIONS_SYNC_URL, cli.EXTERNAL_FLOW_SYNC_URL]
     assert "synthetic-secret" not in output and "synthetic-sync-token" not in output
+
+
+def test_preflight_allows_missing_revision_under_stable_binding(monkeypatch):
+    configure(monkeypatch)
+    monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "true")
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", raising=False)
+    report = cli._configuration_preflight(os.environ)
+    assert report["fields"]["IBKR_ACCOUNT_FACTS_RUNTIME_REVISION"] == "optional_stable_binding"
+    assert report["status"] == "configuration_shape_valid"

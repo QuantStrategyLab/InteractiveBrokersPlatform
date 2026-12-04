@@ -76,8 +76,12 @@ def _required(env: Mapping[str, str], name: str) -> str:
 _PRIMARY_IDENTITY_FIELDS = ("project_id", "service_name", "runtime_revision", "account_scope", "deployment_selector")
 
 
+def _stable_binding_enabled(env: Mapping[str, str]) -> bool:
+    return env.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true"
+
+
 def _resolve_binding_id(env: Mapping[str, str], **fields: Any) -> str:
-    if env.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true":
+    if _stable_binding_enabled(env):
         return _stable_bound_source_id(
             project_id=fields["project_id"],
             service_name=fields["service_name"],
@@ -93,9 +97,15 @@ def _primary_source_binding_id(env: Mapping[str, str], config: Mapping[str, Any]
 
     A pinned binding id is a hash of the live Cloud Run revision, so every revision
     rotation silently strands period-return, executions and external flow together.
+    Stable binding does not hash the runtime revision, so it must not require it.
     """
+    stable_binding = _stable_binding_enabled(env)
     try:
-        fields = {name: _required(env, f"IBKR_ACCOUNT_FACTS_{name.upper()}") for name in _PRIMARY_IDENTITY_FIELDS}
+        fields = {
+            name: _required(env, f"IBKR_ACCOUNT_FACTS_{name.upper()}")
+            for name in _PRIMARY_IDENTITY_FIELDS
+            if name != "runtime_revision" or not stable_binding
+        }
         selector = _selector(json.loads(_required(env, "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON")))
     except Exception:
         raise PeriodReturnError("configuration_invalid") from None
@@ -226,8 +236,12 @@ def _preflight_result(env: Mapping[str, str], *, status: str, fields: Mapping[st
 
 def _configuration_preflight(env: Mapping[str, str]) -> dict[str, Any]:
     """Inspect local shape only; the existing _config remains authoritative."""
+    stable_binding = _stable_binding_enabled(env)
     fields = {}
     for name in _PREFLIGHT_FIELDS:
+        if stable_binding and name == "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION" and not str(env.get(name) or "").strip():
+            fields[name] = "optional_stable_binding"
+            continue
         if env.get(name) in (None, ""):
             fields[name] = "missing"
             continue

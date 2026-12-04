@@ -67,6 +67,31 @@ def _project(report: dict[str, object]) -> dict[str, object]:
     )
 
 
+def _stable_report() -> dict[str, object]:
+    report = _report()
+    report["service_name"] = "ibkr-svc"
+    report["diagnostics"] = {"runtime_revision": "ibkr-svc-00001-abc"}
+    return report
+
+
+def _stable_project(report: dict[str, object], **overrides) -> dict[str, object]:
+    expected = {
+        "target_id": "ibkr-primary",
+        "expected_report_prefix": "gs://example-reports/ibkr",
+        "source_report_uri": "gs://example-reports/ibkr/report-1.json",
+        "expected_project_id": "example-project",
+        "expected_service_name": "ibkr-svc",
+        "expected_runtime_revision": "",
+        "expected_account_scope": "live-primary",
+        "expected_account_selector": ["U00000001"],
+        "expected_deployment_selector": "live-primary",
+        "stable_binding": True,
+        "allow_unpinned_revision": True,
+    }
+    expected.update(overrides)
+    return project_ibkr_account_facts_history(report, **expected)
+
+
 def _observability_publish_args():
     return {
         "source_report_uri": "gs://qsl-runtime-reports/ibkr/report-1.json",
@@ -362,6 +387,88 @@ def test_binding_is_stable_for_amount_changes_and_changes_with_revision():
     receiptless = _report()
     receiptless.pop("runtime_release_receipt")
     assert _project(receiptless)["schema_version"] == "ibkr_account_snapshot_history.v1"
+
+
+def test_stable_binding_accepts_a_rolled_cloud_run_revision():
+    legacy = _stable_project(_stable_report(), expected_runtime_revision="ibkr-svc-00000-old", stable_binding=False)
+    assert legacy == {
+        "status": "skipped",
+        "reason": "runtime_target_mismatch",
+        "mismatched_fields": ["runtime_revision"],
+    }
+
+    pinned_mismatch = _stable_project(_stable_report(), expected_runtime_revision="ibkr-svc-00000-old", stable_binding=True)
+    assert pinned_mismatch == {
+        "status": "skipped",
+        "reason": "runtime_target_mismatch",
+        "mismatched_fields": ["runtime_revision"],
+    }
+
+    missing_opt_in = _stable_project(
+        _stable_report(), expected_runtime_revision="", stable_binding=True, allow_unpinned_revision=False,
+    )
+    assert missing_opt_in == {"status": "skipped", "reason": "expected_target_invalid"}
+
+    history = _stable_project(_stable_report(), expected_runtime_revision="")
+    assert history["schema_version"] == "ibkr_account_snapshot_history.v1"
+    assert history["account_ids"] == ["U00000001"]
+    assert history["source_binding"] == {
+        "kind": "deployment_runtime_account",
+        "status": "bound",
+        "id": publisher._stable_bound_source_id(
+            project_id="example-project",
+            service_name="ibkr-svc",
+            account_scope="live-primary",
+            account_selector=("U00000001",),
+            deployment_selector="live-primary",
+        ),
+    }
+
+
+@pytest.mark.parametrize("field,value,mismatched", [
+    ("project_id", "example-project-other", "project_id"),
+    ("service_name", "ibkr-svc-other", "service_name"),
+    ("account_scope", "paper", "account_scope"),
+    ("deployment_selector", "paper", "deployment_selector"),
+    ("account_selector", ["U00000002"], "account_selector"),
+])
+def test_stable_binding_keeps_other_identity_checks_strict(field, value, mismatched):
+    report = _stable_report()
+    if field == "account_selector":
+        report["runtime_target"]["account_selector"] = value  # type: ignore[index]
+    elif field == "deployment_selector":
+        report["runtime_target"]["deployment_selector"] = value  # type: ignore[index]
+    else:
+        report[field] = value
+    assert _stable_project(report) == {
+        "status": "skipped",
+        "reason": "runtime_target_mismatch",
+        "mismatched_fields": [mismatched],
+    }
+
+
+@pytest.mark.parametrize("revision", [None, "", "runtime-revision-001", "other-svc-00001-abc"])
+def test_stable_binding_still_requires_a_valid_service_revision(revision):
+    report = _stable_report()
+    report["diagnostics"] = {"runtime_revision": revision}
+    assert _stable_project(report) == {
+        "status": "skipped",
+        "reason": "runtime_target_mismatch",
+        "mismatched_fields": ["runtime_revision"],
+    }
+
+
+def test_stable_binding_still_requires_the_receipt_to_match_the_actual_revision():
+    report = _stable_report()
+    report["runtime_release_receipt"] = {"runtime_revision": "ibkr-svc-00000-old"}
+    assert _stable_project(report) == {
+        "status": "skipped",
+        "reason": "runtime_target_mismatch",
+        "mismatched_fields": ["runtime_release_receipt.runtime_revision"],
+    }
+
+    report["runtime_release_receipt"] = {"runtime_revision": "ibkr-svc-00001-abc"}
+    assert _stable_project(report)["schema_version"] == "ibkr_account_snapshot_history.v1"
 
 
 def test_projection_fails_closed_on_scope_identity_and_selector_mismatch():
@@ -1773,3 +1880,296 @@ def test_complete_empty_inventory_survives_projection_and_explicit_opt_in():
     for flag in (None, False, "true"):
         facts["broker_reported_positions_complete"] = flag
         assert "broker_reported_positions" not in _project(report)
+
+
+def test_stable_binding_rejects_invalid_cloud_run_revision_and_bad_receipt():
+    for bad_rev in ("ibkr-primary-service-abc-", "ibkr-primary-service-" + "a" * 50):
+        report = _report()
+        report["diagnostics"]["runtime_revision"] = bad_rev
+        report["runtime_release_receipt"]["runtime_revision"] = bad_rev
+        result = project_ibkr_account_facts_history(
+            report,
+            target_id="ibkr-primary",
+            expected_report_prefix="gs://example-reports/ibkr",
+            source_report_uri="gs://example-reports/ibkr/report-1.json",
+            expected_project_id="example-project",
+            expected_service_name="ibkr-primary-service",
+            expected_runtime_revision="",
+            expected_account_scope="live-primary",
+            expected_account_selector=["U00000001"],
+            expected_deployment_selector="live-primary",
+            stable_binding=True,
+            allow_unpinned_revision=True,
+        )
+        assert result["status"] == "skipped"
+        assert result["reason"] == "runtime_target_mismatch"
+        assert "runtime_revision" in result["mismatched_fields"]
+
+    # Without allow_unpinned_revision=True, even direct projection calls fail closed on empty revision.
+    direct_unpinned_denied = project_ibkr_account_facts_history(
+        _report(),
+        target_id="ibkr-primary",
+        expected_report_prefix="gs://example-reports/ibkr",
+        source_report_uri="gs://example-reports/ibkr/report-1.json",
+        expected_project_id="example-project",
+        expected_service_name="ibkr-primary-service",
+        expected_runtime_revision="",
+        expected_account_scope="live-primary",
+        expected_account_selector=["U00000001"],
+        expected_deployment_selector="live-primary",
+        stable_binding=True,
+    )
+    assert direct_unpinned_denied == {"status": "skipped", "reason": "expected_target_invalid"}
+
+    for bad_receipt_rev in ("", 123, " ibkr-primary-service-00002-new"):
+        report = _report()
+        report["diagnostics"]["runtime_revision"] = "ibkr-primary-service-00002-new"
+        report["runtime_release_receipt"]["runtime_revision"] = bad_receipt_rev
+        result = project_ibkr_account_facts_history(
+            report,
+            target_id="ibkr-primary",
+            expected_report_prefix="gs://example-reports/ibkr",
+            source_report_uri="gs://example-reports/ibkr/report-1.json",
+            expected_project_id="example-project",
+            expected_service_name="ibkr-primary-service",
+            expected_runtime_revision="",
+            expected_account_scope="live-primary",
+            expected_account_selector=["U00000001"],
+            expected_deployment_selector="live-primary",
+            stable_binding=True,
+            allow_unpinned_revision=True,
+        )
+        assert result["status"] == "skipped"
+        assert result["reason"] == "runtime_target_mismatch"
+        assert result["mismatched_fields"] == ["runtime_release_receipt.runtime_revision"]
+
+
+def test_stable_binding_resolve_serving_fails_closed_on_empty_lookup(monkeypatch, capsys):
+    env = {
+        "IBKR_ACCOUNT_FACTS_TARGET": publisher.IBKR_ACCOUNT_FACTS_PRIMARY_TARGET,
+        "IBKR_ACCOUNT_FACTS_TARGET_ID": "ibkr-primary",
+        "IBKR_ACCOUNT_FACTS_REPORT_PREFIX": "gs://example-reports/ibkr",
+        "IBKR_ACCOUNT_FACTS_PROJECT_ID": "example-project",
+        "IBKR_ACCOUNT_FACTS_SERVICE_NAME": "ibkr-primary-service",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE": "live-primary",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON": '["U00000001"]',
+        "IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR": "live-primary",
+        "IBKR_ACCOUNT_FACTS_STABLE_BINDING": "true",
+        "IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION": "true",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", raising=False)
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_REPORT_NAME", raising=False)
+    monkeypatch.setattr(publisher, "_serving_runtime_revision", lambda _expected: "")
+    assert publisher.main() == 1
+    assert capsys.readouterr().out.splitlines()[0] == "skipped:serving_revision_unavailable"
+
+
+def test_stable_binding_selector_skips_market_closed_report_with_empty_expected_revision(monkeypatch):
+    latest_uri = "gs://example-bucket/ibkr/reports/2026-09/20260930T010000Z.json"
+    older_uri = "gs://example-bucket/ibkr/reports/2026-09/20260929T010000Z.json"
+    closed_report = _report()
+    closed_report["status"] = "skipped"
+    closed_report["diagnostics"]["skip_reason"] = "market_closed"
+    closed_report["diagnostics"]["runtime_revision"] = "ibkr-primary-service-00002-new"
+    closed_report["runtime_release_receipt"]["runtime_revision"] = "ibkr-primary-service-00002-new"
+    closed_report.pop("summary", None)
+    snapshot_report = _report()
+    snapshot_report["diagnostics"]["runtime_revision"] = "ibkr-primary-service-00002-new"
+    snapshot_report["runtime_release_receipt"]["runtime_revision"] = "ibkr-primary-service-00002-new"
+
+    monkeypatch.setattr(publisher, "_latest_report_uri", lambda **_kwargs: latest_uri)
+    monkeypatch.setattr(publisher, "_report_candidate_uris", lambda **_kwargs: [latest_uri, older_uri])
+    monkeypatch.setattr(
+        publisher,
+        "_load_gcs_report",
+        lambda uri, **_kwargs: closed_report if uri == latest_uri else snapshot_report,
+    )
+    expected = {
+        "expected_report_prefix": "gs://example-bucket/ibkr/reports",
+        "expected_project_id": "example-project",
+        "expected_service_name": "ibkr-primary-service",
+        "expected_runtime_revision": "",
+        "expected_account_scope": "live-primary",
+        "expected_account_selector": ("U00000001",),
+        "expected_deployment_selector": "live-primary",
+        "target_id": "ibkr-primary",
+    }
+    activity: dict = {}
+    selected_uri, selected = publisher.select_account_facts_report(
+        expected=expected,
+        now=datetime(2026, 9, 30, 1, 5, tzinfo=timezone.utc),
+        activity=activity,
+        stable_binding=True,
+        allow_unpinned_revision=True,
+    )
+    assert selected_uri == older_uri
+    assert selected is snapshot_report
+    assert activity["skipped_market_closed_reports"] == 1
+
+
+def test_stable_binding_main_unpinned_publishes_rolled_revision_end_to_end(monkeypatch, capsys):
+    assert publisher._text(None) == ""
+    now = datetime(2026, 9, 30, 1, 5, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    rolled_report = _report()
+    rolled_report["diagnostics"]["runtime_revision"] = "ibkr-primary-service-00009-r99"
+    rolled_report["runtime_release_receipt"]["runtime_revision"] = "ibkr-primary-service-00009-r99"
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit=-1):
+            return b'{"ok":true,"stored":true,"unchanged":false}'
+
+    posted = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            posted.append((request.method, timeout, json.loads(request.data.decode("utf-8"))))
+            return Response()
+
+    for unset_val in (None, ""):
+        posted.clear()
+        env = {
+            "IBKR_ACCOUNT_FACTS_TARGET": publisher.IBKR_ACCOUNT_FACTS_PRIMARY_TARGET,
+            "IBKR_ACCOUNT_FACTS_TARGET_ID": "ibkr-primary",
+            "IBKR_ACCOUNT_FACTS_REPORT_PREFIX": "gs://example-reports/ibkr",
+            "IBKR_ACCOUNT_FACTS_PROJECT_ID": "example-project",
+            "IBKR_ACCOUNT_FACTS_SERVICE_NAME": "ibkr-primary-service",
+            "IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE": "live-primary",
+            "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON": '["U00000001"]',
+            "IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR": "live-primary",
+            "IBKR_ACCOUNT_FACTS_STABLE_BINDING": "true",
+            "IBKR_ACCOUNT_FACTS_SYNC_URL": publisher.IBKR_ACCOUNT_FACTS_SYNC_URL,
+            "IBKR_ACCOUNT_FACTS_SYNC_TOKEN": "synthetic-sync-token",
+        }
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", raising=False)
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_REPORT_NAME", raising=False)
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", raising=False)
+        if unset_val is None:
+            monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", raising=False)
+        else:
+            monkeypatch.setenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", unset_val)
+        monkeypatch.setattr(publisher, "datetime", FrozenDateTime)
+        monkeypatch.setattr(
+            publisher,
+            "_latest_report_uri",
+            lambda **_kwargs: "gs://example-reports/ibkr/2026-09/20260930T010000Z.json",
+        )
+        monkeypatch.setattr(publisher, "_load_gcs_report", lambda *_args, **_kwargs: rolled_report)
+        monkeypatch.setattr(publisher, "build_opener", lambda *_args: Opener())
+
+        # Legacy mode (stable_binding off) keeps IBKR_ACCOUNT_FACTS_RUNTIME_REVISION required even with resolve_serving=true.
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "false")
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", "true")
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", raising=False)
+        assert publisher.main() == 1
+        assert capsys.readouterr().out.strip() == "skipped:target_config_unavailable"
+        assert posted == []
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "true")
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", raising=False)
+
+        # Without explicit IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true, unset revision still fails closed.
+        assert publisher.main() == 1
+        assert capsys.readouterr().out.strip() == "skipped:target_config_unavailable"
+        assert posted == []
+
+        # With explicit opt-in, main() accepts the rolled same-service revision and publishes.
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", "true")
+        assert publisher.main() == 0
+        assert capsys.readouterr().out.strip() == "published:unknown"
+        assert len(posted) == 1
+        assert posted[0][2]["source_binding"]["id"] == publisher._stable_bound_source_id(
+            project_id="example-project",
+            service_name="ibkr-primary-service",
+            account_scope="live-primary",
+            account_selector=("U00000001",),
+            deployment_selector="live-primary",
+        )
+
+
+def test_stable_binding_resolve_serving_positive_end_to_end_pins_and_publishes(monkeypatch, capsys):
+    now = datetime(2026, 9, 30, 1, 5, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    serving_rev = "ibkr-primary-service-00012-srv"
+    report = _report()
+    report["diagnostics"]["runtime_revision"] = serving_rev
+    report["runtime_release_receipt"]["runtime_revision"] = serving_rev
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit=-1):
+            return b'{"ok":true,"stored":true,"unchanged":false}'
+
+    posted = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            posted.append(json.loads(request.data.decode("utf-8")))
+            return Response()
+
+    for k, v in {
+        "IBKR_ACCOUNT_FACTS_TARGET": publisher.IBKR_ACCOUNT_FACTS_PRIMARY_TARGET,
+        "IBKR_ACCOUNT_FACTS_TARGET_ID": "ibkr-primary",
+        "IBKR_ACCOUNT_FACTS_REPORT_PREFIX": "gs://example-reports/ibkr",
+        "IBKR_ACCOUNT_FACTS_PROJECT_ID": "example-project",
+        "IBKR_ACCOUNT_FACTS_SERVICE_NAME": "ibkr-primary-service",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE": "live-primary",
+        "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON": '["U00000001"]',
+        "IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR": "live-primary",
+        "IBKR_ACCOUNT_FACTS_STABLE_BINDING": "true",
+        "IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION": "true",
+        "IBKR_ACCOUNT_FACTS_SYNC_URL": publisher.IBKR_ACCOUNT_FACTS_SYNC_URL,
+        "IBKR_ACCOUNT_FACTS_SYNC_TOKEN": "synthetic-sync-token",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", raising=False)
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", raising=False)
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_REPORT_NAME", raising=False)
+    monkeypatch.setattr(publisher, "datetime", FrozenDateTime)
+    monkeypatch.setattr(publisher, "_serving_runtime_revision", lambda _expected: serving_rev)
+    monkeypatch.setattr(
+        publisher,
+        "_latest_report_uri",
+        lambda **_kwargs: "gs://example-reports/ibkr/2026-09/20260930T010000Z.json",
+    )
+    monkeypatch.setattr(publisher, "_load_gcs_report", lambda *_args, **_kwargs: report)
+    monkeypatch.setattr(publisher, "build_opener", lambda *_args: Opener())
+
+    assert publisher.main() == 0
+    assert capsys.readouterr().out.strip() == "published:unknown"
+    assert len(posted) == 1
+
+    # ALLOW_UNPINNED_REVISION=true without STABLE_BINDING=true still fails closed.
+    monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "false")
+    monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", raising=False)
+    monkeypatch.setenv("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", "true")
+    assert publisher.main() == 1
+    assert capsys.readouterr().out.strip() == "skipped:target_config_unavailable"

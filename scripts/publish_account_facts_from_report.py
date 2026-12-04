@@ -136,6 +136,32 @@ def _exact_text(value: object) -> str:
     return value if isinstance(value, str) and value and value == value.strip() else ""
 
 
+def _stable_binding_enabled() -> bool:
+    return os.environ.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true"
+
+
+def _allow_unpinned_revision() -> bool:
+    return os.environ.get("IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION", "").strip().lower() == "true"
+
+
+def _is_service_runtime_revision(revision: str, service_name: str) -> bool:
+    """Match Cloud Run serving-revision contract: ``<service>-<suffix>``, <= 63 chars, ending in [a-z0-9].
+
+    Defense-in-depth alongside exact ``service_name`` equality on the report
+    envelope (which rejects sibling services whose names extend ``service_name``).
+    """
+    if not service_name or not revision or len(revision) > 63:
+        return False
+    return (
+        re.fullmatch(
+            re.escape(service_name) + r"-(?:[a-z0-9]|[a-z0-9][a-z0-9-]*[a-z0-9])",
+            revision,
+            re.ASCII,
+        )
+        is not None
+    )
+
+
 def _required_private_setting(name: str) -> str:
     value = _exact_text(os.environ.get(name))
     if not value:
@@ -387,6 +413,7 @@ def project_ibkr_account_facts_history(
     expected_account_selector: Sequence[str] | str,
     expected_deployment_selector: str,
     stable_binding: bool = False,
+    allow_unpinned_revision: bool = False,
 ) -> dict[str, Any]:
     """Return one stable history record or a fixed, amount-free skip reason."""
     try:
@@ -402,6 +429,7 @@ def project_ibkr_account_facts_history(
             expected_account_selector=expected_account_selector,
             expected_deployment_selector=expected_deployment_selector,
             stable_binding=stable_binding,
+            allow_unpinned_revision=allow_unpinned_revision,
         )
     except _ProjectionError as exc:
         return _projection_error_result(exc)
@@ -839,7 +867,9 @@ def _load_gcs_report(uri: str, *, project_id: str) -> dict[str, Any]:
     return value
 
 
-def _normal_market_closed_without_snapshot(report, *, uri, expected, now) -> bool:
+def _normal_market_closed_without_snapshot(
+    report, *, uri, expected, now, stable_binding: bool = False, allow_unpinned_revision: bool = False
+) -> bool:
     """Only this proved normal skip may stop overshadowing a real snapshot."""
     if not isinstance(report, Mapping) or report.get("status") != "skipped":
         return False
@@ -859,13 +889,21 @@ def _normal_market_closed_without_snapshot(report, *, uri, expected, now) -> boo
         # The original pure projector verifies the complete envelope, protected
         # account scope, revision and receipt *before* testing for account_facts.
         # With the key proved absent, this exact failure proves those guards held.
-        _project_ibkr_account_facts_history(report, source_report_uri=uri, **expected)
+        _project_ibkr_account_facts_history(
+            report,
+            source_report_uri=uri,
+            stable_binding=stable_binding,
+            allow_unpinned_revision=allow_unpinned_revision,
+            **expected,
+        )
     except _ProjectionError as error:
         return error.reason == "account_facts_invalid"
     return False
 
 
-def select_account_facts_report(*, expected, now, activity, report_name=""):
+def select_account_facts_report(
+    *, expected, now, activity, report_name="", stable_binding: bool = False, allow_unpinned_revision: bool = False
+):
     """Read at most 64 reports; new errors and exact names never fall back."""
     prefix, project = expected["expected_report_prefix"], expected["expected_project_id"]
     if report_name:
@@ -873,7 +911,10 @@ def select_account_facts_report(*, expected, now, activity, report_name=""):
         return uri, _load_gcs_report(uri, project_id=project)
     uri = _latest_report_uri(prefix=prefix, project_id=project, now=now)
     report = _load_gcs_report(uri, project_id=project)
-    if not _normal_market_closed_without_snapshot(report, uri=uri, expected=expected, now=now):
+    if not _normal_market_closed_without_snapshot(
+        report, uri=uri, expected=expected, now=now,
+        stable_binding=stable_binding, allow_unpinned_revision=allow_unpinned_revision,
+    ):
         return uri, report
     activity.update(latest_run_status="skipped", latest_run_stop_reason="market_closed", skipped_market_closed_reports=1)
     candidates = _report_candidate_uris(prefix=prefix, project_id=project, now=now)
@@ -882,7 +923,10 @@ def select_account_facts_report(*, expected, now, activity, report_name=""):
         raise _ProjectionError("report_selection_changed")
     for uri in candidates[1:_REPORT_READ_LIMIT]:
         report = _load_gcs_report(uri, project_id=project)
-        if not _normal_market_closed_without_snapshot(report, uri=uri, expected=expected, now=now):
+        if not _normal_market_closed_without_snapshot(
+            report, uri=uri, expected=expected, now=now,
+            stable_binding=stable_binding, allow_unpinned_revision=allow_unpinned_revision,
+        ):
             return uri, report
         activity["skipped_market_closed_reports"] += 1
     raise _ProjectionError("report_unavailable")
@@ -917,26 +961,44 @@ def main() -> int:
             return 0
         prefix = _required_private_setting("IBKR_ACCOUNT_FACTS_REPORT_PREFIX")
         expected_prefix = prefix
+        stable_binding = _stable_binding_enabled()
+        resolve_serving = os.environ.get("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION") == "true"
+        allow_unpinned = stable_binding and _allow_unpinned_revision()
         expected = {
             "target_id": _required_private_setting("IBKR_ACCOUNT_FACTS_TARGET_ID"),
             "expected_report_prefix": expected_prefix,
             "expected_project_id": _required_private_setting("IBKR_ACCOUNT_FACTS_PROJECT_ID"),
             "expected_service_name": _required_private_setting("IBKR_ACCOUNT_FACTS_SERVICE_NAME"),
-            "expected_runtime_revision": _required_private_setting("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION"),
+            "expected_runtime_revision": (
+                _text(os.environ.get("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION"))
+                if allow_unpinned or (stable_binding and resolve_serving)
+                else _required_private_setting("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION")
+            ),
             "expected_account_scope": _required_private_setting("IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE"),
             "expected_account_selector": _expected_account_selector(),
             "expected_deployment_selector": _required_private_setting("IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR"),
         }
         now = datetime.now(timezone.utc)
         report_name = os.environ.get("IBKR_ACCOUNT_FACTS_REPORT_NAME", "")
-        resolve_serving = os.environ.get("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION") == "true"
         if resolve_serving:
             if report_name:
                 raise _ProjectionError("serving_revision_named_report_forbidden")
-            expected["expected_runtime_revision"] = _serving_runtime_revision(expected)
-        uri, report = select_account_facts_report(expected=expected, now=now, activity=activity, report_name=report_name)
-        if resolve_serving and _serving_runtime_revision(expected) != expected["expected_runtime_revision"]:
-            raise _ProjectionError("serving_revision_changed")
+            resolved_serving = _exact_text(_serving_runtime_revision(expected))
+            if not resolved_serving:
+                raise _ProjectionError("serving_revision_unavailable")
+            expected["expected_runtime_revision"] = resolved_serving
+        uri, report = select_account_facts_report(
+            expected=expected,
+            now=now,
+            activity=activity,
+            report_name=report_name,
+            stable_binding=stable_binding,
+            allow_unpinned_revision=allow_unpinned,
+        )
+        if resolve_serving:
+            rechecked_serving = _exact_text(_serving_runtime_revision(expected))
+            if not rechecked_serving or rechecked_serving != expected["expected_runtime_revision"]:
+                raise _ProjectionError("serving_revision_changed")
         result = publish_ibkr_account_facts_history(
             report,
             now=now,
@@ -944,7 +1006,8 @@ def main() -> int:
             sync_url=os.environ.get("IBKR_ACCOUNT_FACTS_SYNC_URL", ""),
             sync_token=os.environ.get(IBKR_ACCOUNT_FACTS_SYNC_TOKEN_ENV, ""),
             include_positions=os.environ.get("IBKR_ACCOUNT_FACTS_INCLUDE_POSITIONS", "").strip().lower() == "true",
-            stable_binding=os.environ.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true",
+            stable_binding=stable_binding,
+            allow_unpinned_revision=allow_unpinned,
             **expected,
         )
         _print_cli_result(result)
@@ -962,6 +1025,8 @@ def main() -> int:
 
 def _validate_report_account_identity(report: Mapping[str, Any], **expected: Any):
     """Validate report deployment and single-account identity without projecting balances."""
+    stable_binding = expected.get("stable_binding") is True
+    allow_unpinned = stable_binding and expected.get("allow_unpinned_revision") is True
     expected_fields = {
         "project_id": _text(expected["expected_project_id"]),
         "service_name": _text(expected["expected_service_name"]),
@@ -969,7 +1034,11 @@ def _validate_report_account_identity(report: Mapping[str, Any], **expected: Any
         "account_scope": _text(expected["expected_account_scope"]),
         "deployment_selector": _text(expected["expected_deployment_selector"]),
     }
-    if any(not value for value in expected_fields.values()):
+    required_expected = {
+        field: value for field, value in expected_fields.items()
+        if field != "runtime_revision" or not allow_unpinned
+    }
+    if any(not value for value in required_expected.values()):
         raise _ProjectionError("expected_target_invalid")
     expected_selector = _selector(expected["expected_account_selector"])
     if len(expected_selector) != 1 or expected_selector[0].lower() == "default":
@@ -995,18 +1064,33 @@ def _validate_report_account_identity(report: Mapping[str, Any], **expected: Any
         "deployment_selector": _exact_text(target.get("deployment_selector")),
     }
     actual_selector = _selector(target.get("account_selector"))
+    unpinned_stable = allow_unpinned and not expected_fields["runtime_revision"]
     mismatched_fields = [
-        field for field in actual_fields if actual_fields[field] != expected_fields[field]
+        field for field in actual_fields
+        if (field != "runtime_revision" or not unpinned_stable)
+        and actual_fields[field] != expected_fields[field]
     ]
+    if unpinned_stable and not _is_service_runtime_revision(
+        actual_fields["runtime_revision"], expected_fields["service_name"]
+    ):
+        mismatched_fields.append("runtime_revision")
     if actual_selector != expected_selector:
         mismatched_fields.append("account_selector")
     if mismatched_fields:
         raise _ProjectionError("runtime_target_mismatch", mismatched_fields=mismatched_fields)
-    receipt_revision = _text(receipt.get("runtime_revision")) if isinstance(receipt, Mapping) else ""
-    if receipt_revision and receipt_revision != actual_fields["runtime_revision"]:
-        raise _ProjectionError(
-            "runtime_target_mismatch", mismatched_fields=["runtime_release_receipt.runtime_revision"]
-        )
+    if unpinned_stable:
+        if isinstance(receipt, Mapping) and "runtime_revision" in receipt:
+            raw_receipt_rev = receipt.get("runtime_revision")
+            if not isinstance(raw_receipt_rev, str) or raw_receipt_rev != actual_fields["runtime_revision"]:
+                raise _ProjectionError(
+                    "runtime_target_mismatch", mismatched_fields=["runtime_release_receipt.runtime_revision"]
+                )
+    else:
+        receipt_revision = _text(receipt.get("runtime_revision")) if isinstance(receipt, Mapping) else ""
+        if receipt_revision and receipt_revision != actual_fields["runtime_revision"]:
+            raise _ProjectionError(
+                "runtime_target_mismatch", mismatched_fields=["runtime_release_receipt.runtime_revision"]
+            )
 
     summary = report.get("summary")
     facts = summary.get("account_facts") if isinstance(summary, Mapping) else None
