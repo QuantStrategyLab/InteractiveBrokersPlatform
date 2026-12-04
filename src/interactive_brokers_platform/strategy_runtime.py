@@ -70,10 +70,12 @@ def _snapshot_signal_runtime_config(
     execution-only key in `build_target_weights` kwargs.
     """
     signal_config = dict(runtime_config)
-    if manifest_default_config is not None:
-        if "cash_reserve_ratio" not in manifest_default_config:
-            signal_config.pop("cash_reserve_ratio", None)
-    elif profile in {"global_etf_rotation", "russell_top50_leader_rotation"}:
+    if manifest_default_config is None:
+        try:
+            manifest_default_config = load_strategy_entrypoint_for_profile(profile).manifest.default_config
+        except ValueError:
+            return signal_config
+    if "cash_reserve_ratio" not in manifest_default_config:
         signal_config.pop("cash_reserve_ratio", None)
     return signal_config
 
