@@ -44,6 +44,8 @@ from quant_platform_kit.risk import (
     V2PortfolioTarget,
     V2SpecNotFrozenError,
     advance_flow_adjusted_hwm,
+    broker_heartbeat as broker_heartbeat,
+    central_halt as central_halt,
     compute_v2_bucket_a_target_weights,
     compute_v2_portfolio_target_weights,
     estimate_ibkr_commission_usd,
@@ -64,6 +66,7 @@ from interactive_brokers_platform.application.v2_pre_submit_guard import (
     PaperPositionSnapshot,
     V2PreSubmitBlocked,
     V2PreSubmitDecision,
+    V2PreSubmitGuardConfig as V2PreSubmitGuardConfig,
     V2PreSubmitGuardedExecutionPort,
     build_v2_guarded_execution_port,
 )
@@ -101,6 +104,7 @@ from interactive_brokers_platform.application._v2_paper_config import (
     validate_v2_paper_service_config as validate_v2_paper_service_config,
 )
 
+# Keep this aligned with IBKR ``_execution_account_state`` accepted statuses.
 _ACCEPTED_ORDER_STATUSES = frozenset(
     {
         "filled",
