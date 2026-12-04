@@ -505,6 +505,7 @@ def test_snapshot_signal_runtime_config_filters_by_manifest_declaration() -> Non
     from interactive_brokers_platform.strategy_registry import PLATFORM_POLICY
 
     checked_profiles = []
+    stripped_profiles = set()
     for profile in sorted(PLATFORM_POLICY.enabled_profiles):
         ep = load_strategy_entrypoint_for_profile(profile)
         if "feature_snapshot" in ep.manifest.required_inputs:
@@ -512,10 +513,18 @@ def test_snapshot_signal_runtime_config_filters_by_manifest_declaration() -> Non
             filtered = strategy_runtime_module._snapshot_signal_runtime_config(
                 profile, source, manifest_default_config=ep.manifest.default_config
             )
+            if "cash_reserve_ratio" not in filtered:
+                stripped_profiles.add(profile)
             assert ("cash_reserve_ratio" in filtered) is (
                 "cash_reserve_ratio" in ep.manifest.default_config
             )
-    assert {"global_etf_rotation", "russell_top50_leader_rotation"}.issubset(checked_profiles)
+    # Explicitly pin both production snapshot profiles that strip platform cash_reserve_ratio
+    # so an upstream manifest change cannot silently alter signal kwargs under a tautological test.
+    for pinned_profile in ("global_etf_rotation", "russell_top50_leader_rotation"):
+        assert pinned_profile in checked_profiles
+        assert pinned_profile in stripped_profiles
+        ep = load_strategy_entrypoint_for_profile(pinned_profile)
+        assert "cash_reserve_ratio" not in ep.manifest.default_config
 
 
 def test_russell_top50_reserved_cash_ratio_enforced_at_execution_layer_without_signal_type_error(
