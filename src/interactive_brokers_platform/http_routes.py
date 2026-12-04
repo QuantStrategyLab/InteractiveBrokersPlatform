@@ -672,6 +672,13 @@ def handle_quote_sample():
         return ('Method Not Allowed', 405)
     return main._handle_quote_sample()
 
+@app.route('/v2-paper-dry-run', methods=['POST'])
+def handle_v2_paper_dry_run():
+    from interactive_brokers_platform.application.v2_paper_route import (
+        handle_v2_paper_dry_run as _handle_v2_paper_dry_run,
+    )
+    return _handle_v2_paper_dry_run(_runtime_entrypoint_module())
+
 @app.route('/settle', methods=['POST'])
 def handle_order_settlement():
     from interactive_brokers_platform.application.settlement_route import handle_settle
