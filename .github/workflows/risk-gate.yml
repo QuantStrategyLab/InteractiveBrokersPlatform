@@ -51,7 +51,7 @@ jobs:
       statuses: write
     steps:
       - name: Record label head
-        uses: CodeGovernanceLab/PrGovernance/pr-governance@5c4348e9d9ffbacf5526164a5be7f5c9f74fbfaf
+        uses: CodeGovernanceLab/PrGovernance/pr-governance@b47de4c0d1e6afe98d76d39209625dc29cf5b060
         env:
           GOVERNANCE_OWNER_ID: ${{ vars.RISK_GATE_OWNER_ID }}
           GOVERNANCE_OWNER_LOGIN: ${{ vars.RISK_GATE_OWNER }}
@@ -85,7 +85,7 @@ jobs:
       cancel-in-progress: true
     steps:
       - name: Evaluate
-        uses: CodeGovernanceLab/PrGovernance/pr-governance@5c4348e9d9ffbacf5526164a5be7f5c9f74fbfaf
+        uses: CodeGovernanceLab/PrGovernance/pr-governance@b47de4c0d1e6afe98d76d39209625dc29cf5b060
         env:
           GOVERNANCE_OWNER_ID: ${{ vars.RISK_GATE_OWNER_ID }}
           GOVERNANCE_OWNER_LOGIN: ${{ vars.RISK_GATE_OWNER }}
