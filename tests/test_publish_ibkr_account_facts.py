@@ -1982,3 +1982,79 @@ def test_stable_binding_selector_skips_market_closed_report_with_empty_expected_
     assert selected_uri == older_uri
     assert selected is snapshot_report
     assert activity["skipped_market_closed_reports"] == 1
+
+
+def test_stable_binding_main_unpinned_publishes_rolled_revision_end_to_end(monkeypatch, capsys):
+    assert publisher._text(None) == ""
+    now = datetime(2026, 9, 30, 1, 5, tzinfo=timezone.utc)
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    rolled_report = _report()
+    rolled_report["diagnostics"]["runtime_revision"] = "ibkr-primary-service-00009-r99"
+    rolled_report["runtime_release_receipt"]["runtime_revision"] = "ibkr-primary-service-00009-r99"
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _limit=-1):
+            return b'{"ok":true,"stored":true,"unchanged":false}'
+
+    posted = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            posted.append((request.method, timeout, json.loads(request.data.decode("utf-8"))))
+            return Response()
+
+    for unset_val in (None, ""):
+        posted.clear()
+        env = {
+            "IBKR_ACCOUNT_FACTS_TARGET": publisher.IBKR_ACCOUNT_FACTS_PRIMARY_TARGET,
+            "IBKR_ACCOUNT_FACTS_TARGET_ID": "ibkr-primary",
+            "IBKR_ACCOUNT_FACTS_REPORT_PREFIX": "gs://example-reports/ibkr",
+            "IBKR_ACCOUNT_FACTS_PROJECT_ID": "example-project",
+            "IBKR_ACCOUNT_FACTS_SERVICE_NAME": "ibkr-primary-service",
+            "IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE": "live-primary",
+            "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON": '["U00000001"]',
+            "IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR": "live-primary",
+            "IBKR_ACCOUNT_FACTS_STABLE_BINDING": "true",
+            "IBKR_ACCOUNT_FACTS_SYNC_URL": publisher.IBKR_ACCOUNT_FACTS_SYNC_URL,
+            "IBKR_ACCOUNT_FACTS_SYNC_TOKEN": "synthetic-sync-token",
+        }
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION", raising=False)
+        monkeypatch.delenv("IBKR_ACCOUNT_FACTS_REPORT_NAME", raising=False)
+        if unset_val is None:
+            monkeypatch.delenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", raising=False)
+        else:
+            monkeypatch.setenv("IBKR_ACCOUNT_FACTS_RUNTIME_REVISION", unset_val)
+        monkeypatch.setattr(publisher, "datetime", FrozenDateTime)
+        monkeypatch.setattr(
+            publisher,
+            "_latest_report_uri",
+            lambda **_kwargs: "gs://example-reports/ibkr/2026-09/20260930T010000Z.json",
+        )
+        monkeypatch.setattr(publisher, "_load_gcs_report", lambda *_args, **_kwargs: rolled_report)
+        monkeypatch.setattr(publisher, "build_opener", lambda *_args: Opener())
+
+        assert publisher.main() == 0
+        assert capsys.readouterr().out.strip() == "published:unknown"
+        assert len(posted) == 1
+        assert posted[0][2]["source_binding"]["id"] == publisher._stable_bound_source_id(
+            project_id="example-project",
+            service_name="ibkr-primary-service",
+            account_scope="live-primary",
+            account_selector=("U00000001",),
+            deployment_selector="live-primary",
+        )

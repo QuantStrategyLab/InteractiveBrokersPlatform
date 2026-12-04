@@ -140,8 +140,12 @@ def _stable_binding_enabled() -> bool:
     return os.environ.get("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "").strip().lower() == "true"
 
 
-def _service_runtime_revision(revision: str, service_name: str) -> bool:
-    """Match Cloud Run serving-revision contract: ``<service>-<suffix>``, <= 63 chars, ending in [a-z0-9]."""
+def _is_service_runtime_revision(revision: str, service_name: str) -> bool:
+    """Match Cloud Run serving-revision contract: ``<service>-<suffix>``, <= 63 chars, ending in [a-z0-9].
+
+    Defense-in-depth alongside exact ``service_name`` equality on the report
+    envelope (which rejects sibling services whose names extend ``service_name``).
+    """
     if not service_name or not revision or len(revision) > 63:
         return False
     return (
@@ -1036,7 +1040,7 @@ def _validate_report_account_identity(report: Mapping[str, Any], **expected: Any
         if (field != "runtime_revision" or not unpinned_stable)
         and actual_fields[field] != expected_fields[field]
     ]
-    if unpinned_stable and not _service_runtime_revision(
+    if unpinned_stable and not _is_service_runtime_revision(
         actual_fields["runtime_revision"], expected_fields["service_name"]
     ):
         mismatched_fields.append("runtime_revision")
