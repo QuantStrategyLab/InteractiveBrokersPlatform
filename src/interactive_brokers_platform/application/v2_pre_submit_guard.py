@@ -41,7 +41,7 @@ from quant_platform_kit.risk.central_halt import HaltDecision, evaluate_central_
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-_PAPER_ACCOUNT_RE = re.compile(r"^DU[0-9]+$")
+_PAPER_ACCOUNT_RE = re.compile(r"^DU(?:R)?[0-9]+$")
 _PILOT_ACCOUNT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")
 # Split so this source file contains no bare cloud URI literal.
 _GCS_URI_PREFIX = "gs:" + "//"
