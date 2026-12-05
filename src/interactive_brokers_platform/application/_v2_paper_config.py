@@ -25,7 +25,7 @@ from interactive_brokers_platform.application.v2_pre_submit_guard import (
 )
 
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-_PAPER_ACCOUNT_RE = re.compile(r"^DU[0-9]+$")
+_PAPER_ACCOUNT_RE = re.compile(r"^DU(?:R)?[0-9]+$")
 # Split so this source file contains no bare cloud URI literal.
 _GCS_URI_PREFIX = "gs:" + "//"
 _DRAFT_STATUS = "draft_pending_owner_freeze"

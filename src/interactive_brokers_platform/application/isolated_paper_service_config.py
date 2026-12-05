@@ -35,7 +35,7 @@ from quant_platform_kit.risk import (
 )
 
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
-_PAPER_ACCOUNT_RE = re.compile(r"^DU[0-9]+$")
+_PAPER_ACCOUNT_RE = re.compile(r"^DU(?:R)?[0-9]+$")
 
 
 @dataclass(frozen=True)

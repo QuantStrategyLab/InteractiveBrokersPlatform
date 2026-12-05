@@ -33,7 +33,7 @@ MAX_ALLOWED_HALF_SPREAD_BPS = 500.0
 RISK_TIER = "BALANCED_COMPOUNDING"
 _QUOTE_KEYS = frozenset({"bid", "ask"})
 
-_PAPER_ACCOUNT_RE = re.compile(r"^DU[0-9]+$")
+_PAPER_ACCOUNT_RE = re.compile(r"^DU(?:R)?[0-9]+$")
 _TWR_FIELDS = ("twr_index", "twr_peak_index", "bankroll_twr_index", "bankroll_twr_peak_index")
 _HWM_FIELDS = frozenset(
     {"equity_usd", "governed_hwm_usd", "external_reserve_h_usd", "underwater_sessions", *_TWR_FIELDS}

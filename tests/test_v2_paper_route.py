@@ -524,3 +524,42 @@ def test_max_half_spread_override_bound_echo_and_never_executes(strategy_module_
     assert get_res.status_code == 405
     assert calls == []
     assert exec_calls == []
+
+
+def test_resettable_dur_paper_account_id_accepted_while_non_paper_rejected(
+    monkeypatch, strategy_module_factory
+):
+    from interactive_brokers_platform.application import (
+        _v2_paper_config,
+        isolated_paper_service_config,
+        v2_pre_submit_guard,
+    )
+
+    dur_group = json.dumps(
+        {
+            "groups": {
+                "default": {
+                    "ib_gateway_instance_name": "127.0.0.1",
+                    "ib_gateway_mode": "paper",
+                    "ib_client_id": 1,
+                    "account_ids": ["DUR000001"],
+                }
+            }
+        }
+    )
+    module = strategy_module_factory(**_env(IB_ACCOUNT_GROUP_CONFIG_JSON=dur_group))
+    calls = _forbid_connect(monkeypatch, module)
+
+    ok_res = module.app.test_client().post("/v2-paper-dry-run", json=_body())
+    assert ok_res.status_code == 200
+    assert ok_res.get_json()["orders_placed"] == 0
+
+    for bad_id in ("U00000003", "DUX000001", "DUR", "DU", "DU123A"):
+        bad_res = module.app.test_client().post(
+            "/v2-paper-dry-run", json=_body(account_id=bad_id)
+        )
+        assert bad_res.status_code == 400
+        assert not _v2_paper_config._PAPER_ACCOUNT_RE.fullmatch(bad_id)
+        assert not v2_pre_submit_guard._PAPER_ACCOUNT_RE.fullmatch(bad_id)
+        assert not isolated_paper_service_config._PAPER_ACCOUNT_RE.fullmatch(bad_id)
+    assert calls == []
