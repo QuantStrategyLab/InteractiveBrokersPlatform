@@ -203,6 +203,7 @@ class V2PaperServiceConfig:
     heartbeat_max_latency_ms: float = broker_heartbeat.DEFAULT_MAX_LATENCY_MS
     allow_degraded_heartbeat: bool = False
     paper_positions_max_age: timedelta = broker_heartbeat.DEFAULT_MAX_AGE
+    allow_growth_risk_tier: bool = False
 
     def to_pre_submit_guard_config(
         self,
@@ -241,6 +242,12 @@ class V2PaperServiceConfig:
 
 
 def _core_config_errors(config: V2PaperServiceConfig) -> list[str]:
+    allow_growth = config.allow_growth_risk_tier
+    allowed_tiers = (
+        ("BALANCED_COMPOUNDING", "GROWTH_COMPOUNDING")
+        if allow_growth is True
+        else ("BALANCED_COMPOUNDING",)
+    )
     checks: tuple[tuple[bool, str], ...] = (
         (
             isinstance(config.account_id, str)
@@ -249,7 +256,13 @@ def _core_config_errors(config: V2PaperServiceConfig) -> list[str]:
         ),
         (_is_positive_finite_number(config.frozen_paper_nav_usd), "INVALID_FROZEN_PAPER_NAV_USD"),
         (config.execution_mode == "paper", "EXECUTION_MODE_MUST_BE_PAPER"),
-        (config.risk_tier == "BALANCED_COMPOUNDING", "RISK_TIER_MUST_BE_BALANCED_COMPOUNDING"),
+        (isinstance(allow_growth, bool), "INVALID_ALLOW_GROWTH_RISK_TIER_FLAG"),
+        (
+            isinstance(config.risk_tier, str) and config.risk_tier in allowed_tiers,
+            "UNSUPPORTED_RISK_TIER"
+            if allow_growth is True
+            else "RISK_TIER_MUST_BE_BALANCED_COMPOUNDING",
+        ),
         (config.commission_schedule == "PRO_TIERED", "UNSUPPORTED_COMMISSION_SCHEDULE"),
         (config.whole_share_only is True, "WHOLE_SHARE_API_REQUIRED"),
         (_is_positive_finite_number(config.max_half_spread_bps), "INVALID_MAX_HALF_SPREAD_BPS"),
