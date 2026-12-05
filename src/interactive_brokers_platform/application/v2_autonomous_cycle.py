@@ -51,7 +51,7 @@ def _order_type(v: str) -> str: return {"mkt": "market", "lmt": "limit"}.get(v.l
 def _field(src: object, name: str, default: object = _MISSING) -> object:
     val = src.get(name, _MISSING) if isinstance(src, Mapping) else getattr(src, name, _MISSING)
     if val is not _MISSING: return val
-    if default is _MISSING: raise ValueError("missing dependency field")
+    if default is _MISSING: raise ValueError(f"missing dependency field: {name}")
     return default
 
 
@@ -86,10 +86,14 @@ def _stamp(now: Callable[[], datetime]) -> str:
     return m.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _planning_spec(risk_tier: str):
-    if risk_tier == "BALANCED_COMPOUNDING": return None
+def _planning_spec(risk_tier: str, *, require_frozen: bool = True):
     spec = load_v2_policy()
-    return replace(spec, tier_scaling_configs={**spec.tier_scaling_configs, "BALANCED_COMPOUNDING": spec.capital_scaling_config("GROWTH_COMPOUNDING")})
+    if require_frozen:
+        spec.require_frozen()
+    tier_cfg = spec.capital_scaling_config(risk_tier)
+    if risk_tier == "BALANCED_COMPOUNDING":
+        return spec
+    return replace(spec, tier_scaling_configs={**spec.tier_scaling_configs, "BALANCED_COMPOUNDING": tier_cfg})
 
 
 def _is_definitive_unsubmitted(r: object) -> bool:
@@ -133,8 +137,21 @@ class _TrackingExecutionPort:
         return report
 
 
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._inner, item)
+
+
 def _is_http(exc: BaseException, code: int) -> bool:
-    return type(exc).__name__ == {404: "NotFound", 412: "PreconditionFailed"}.get(code)
+    name = {404: "NotFound", 412: "PreconditionFailed"}.get(code)
+    if name is None:
+        return False
+    if not any(cls.__name__ == name for cls in type(exc).__mro__):
+        return False
+    err_code, response = getattr(exc, "code", None), getattr(exc, "response", None)
+    if callable(err_code):
+        err_code = err_code()
+    resp_code = getattr(response, "status_code", None)
+    return (err_code is None or err_code == code) and (resp_code is None or resp_code == code)
 
 
 def _scaling_to_bytes(s: CapitalScalingState, signal_date: str, updated_at: str) -> bytes:
@@ -154,7 +171,11 @@ def _scaling_from_bytes(body: object) -> tuple[CapitalScalingState, str]:
 
 
 def _gcs_scaling_blob(store: Any) -> Any | None:
-    return store._bucket.blob(f"{store._object_name}.scaling.json") if hasattr(store, "_bucket") and hasattr(store, "_object_name") else None
+    if hasattr(store, "_bucket") or isinstance(store, GcsV2HwmStateStore):
+        if not (hasattr(store, "_bucket") and hasattr(store, "_object_name")):
+            raise V2StateStoreError("v2_state_store_unavailable")
+        return store._bucket.blob(f"{store._object_name}.scaling.json")
+    return None
 
 
 def _probe_scaling_state(state_store: Any, scaling_store: Any) -> tuple[CapitalScalingState | None, int, object]:
@@ -176,9 +197,12 @@ def _probe_scaling_state(state_store: Any, scaling_store: Any) -> tuple[CapitalS
     blob = _gcs_scaling_blob(state_store)
     if blob is not None:
         try:
-            blob.reload(); gen = int(getattr(blob, "generation", 0))
-            state, sig_date = _scaling_from_bytes(blob.download_as_bytes(if_generation_match=gen))
-            return state, gen, sig_date
+            blob.reload()
+            raw_gen = getattr(blob, "generation", None)
+            if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
+                raise V2StateStoreError("v2_state_store_unavailable")
+            state, sig_date = _scaling_from_bytes(blob.download_as_bytes(if_generation_match=raw_gen))
+            return state, raw_gen, sig_date
         except V2StateStoreError: raise
         except Exception as exc:
             if _is_http(exc, 404): return None, 0, None
@@ -191,13 +215,20 @@ def _load_scaling_state(
     state_store: Any, persisted: V2PersistedState, explicit: CapitalScalingState | None, scaling_store: Any
 ) -> tuple[CapitalScalingState | None, int]:
     loaded, gen, sig_date = _probe_scaling_state(state_store, scaling_store)
-    if loaded is not None and sig_date is not _SKIP_DATE and sig_date != persisted.last_signal_date:
-        raise V2StateStoreError("v2_state_corrupt")
-    if explicit is not None: return explicit, gen
-    if loaded is None:
-        if persisted.last_signal_date is not None: raise V2StateStoreError("v2_state_not_found")
-        return None, 0
-    return loaded, gen
+    if loaded is not None:
+        if sig_date is _SKIP_DATE:
+            if persisted.last_signal_date is not None:
+                raise V2StateStoreError("v2_state_corrupt")
+        elif sig_date != persisted.last_signal_date:
+            raise V2StateStoreError("v2_state_corrupt")
+        if explicit is not None and explicit != loaded:
+            raise V2StateStoreError("v2_state_config_invalid")
+        return loaded, gen
+    if explicit is not None:
+        return explicit, gen
+    if persisted.last_signal_date is not None:
+        raise V2StateStoreError("v2_state_not_found")
+    return None, 0
 
 
 def _save_scaling_state(
@@ -368,7 +399,7 @@ def run_autonomous_v2_cycle(  # noqa: C901 - lifecycle order is the contract
     except Exception: return _outcome(config, "blocked", False, reason="provider_inputs_unavailable")
 
     try:
-        spec = _planning_spec(config.risk_tier)
+        spec = _planning_spec(config.risk_tier, require_frozen=not config.dry_run_only)
         cycle_inputs = dict(
             config=config.to_service_config(), prior_hwm_state=_hwm_state(persisted), prior_scaling_state=loaded_scaling,
             prior_net_deposits_usd=persisted.cumulative_net_deposits_usd, ending_equity_usd=frozen["ending"],
@@ -413,10 +444,11 @@ def run_autonomous_v2_cycle(  # noqa: C901 - lifecycle order is the contract
     except Exception:
         return _outcome(config, "execution_incomplete", False, orders=tracker.submitted_count, plan=plan, claim=acquired.claim, claim_outcome="acquired", reason="execution_failed")
 
-    if not result.ok:
+    if not result.ok or tracker.has_uncertain_outcome:
         total_orders = max(result.orders_placed, tracker.submitted_count)
         uncertain = total_orders > 0 or tracker.has_uncertain_outcome or any(not _is_definitive_unsubmitted(r) for r in result.rejected_reports)
-        return _outcome(config, "execution_incomplete" if uncertain else "blocked", False, orders=total_orders, plan=result.plan, execution=result, claim=acquired.claim, claim_outcome="acquired", reason=_execution_reason(result))
+        reason = "uncertain_execution_outcome" if (result.ok and tracker.has_uncertain_outcome) else _execution_reason(result)
+        return _outcome(config, "execution_incomplete" if uncertain else "blocked", False, orders=total_orders, plan=result.plan, execution=result, claim=acquired.claim, claim_outcome="acquired", reason=reason)
     if result.plan.hwm_update is None or result.plan.scaling_decision is None:
         return _outcome(config, "execution_incomplete", False, orders=result.orders_placed, plan=result.plan, execution=result, claim=acquired.claim, claim_outcome="acquired", reason="missing_hwm_update")
 

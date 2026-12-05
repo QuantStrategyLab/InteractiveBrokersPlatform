@@ -236,3 +236,151 @@ def test_scaling_hold_store_consistency_explicit_prior_and_all_rework_guards():
     dep_claims = Claims()
     assert run(cfg=config(dry_run_only=False), claims=dep_claims, delegate=None, use_default_delegate=False).status == "blocked" and dep_claims.claim is None
     assert CapitalScalingState is not None
+
+
+def test_growth_compounding_live_paper_and_gcs_blob_scaling_and_review_hardening():
+    import json
+    from dataclasses import replace as dc_replace
+    from interactive_brokers_platform.application import v2_autonomous_cycle as mod
+    from interactive_brokers_platform.application.v2_paper_state_store import GcsV2HwmStateStore, V2PersistedState
+    from quant_platform_kit.common.ports import ExecutionReport
+    from quant_platform_kit.risk import load_v2_policy
+
+    # 1. GROWTH_COMPOUNDING live-paper path exercises frozen spec + Growth dd_budget end-to-end.
+    v2_spec = load_v2_policy()
+    growth_dd = v2_spec.capital_scaling_config("GROWTH_COMPOUNDING").dd_budget
+    assert growth_dd != v2_spec.capital_scaling_config("BALANCED_COMPOUNDING").dd_budget
+    growth_claims, growth_del = Claims(), Delegate()
+    growth_res = run(
+        cfg=config(risk_tier="GROWTH_COMPOUNDING", dry_run_only=False, signal_date="2026-12-15"),
+        claims=growth_claims,
+        delegate=growth_del,
+    )
+    assert growth_res.status == "completed" and growth_res.risk_tier == "GROWTH_COMPOUNDING"
+    assert growth_res.plan.risk_tier == "GROWTH_COMPOUNDING"
+    assert growth_res.plan.hwm_update.cushion == growth_dd
+    assert growth_res.orders_placed == len(growth_del.orders) > 0
+    assert growth_claims.claim.status == "completed"
+
+    # 2. Fake GCS _bucket/_object_name scaling blob exercises 404->write->reload->download->412 conflict without _MEM_SCALING.
+    blobs: dict[str, bytes] = {}
+    gens: dict[str, int] = {}
+
+    class _NotFound(Exception):
+        code = 404
+
+    class _NotFoundSub(_NotFound):
+        pass
+
+    _NotFound.__name__ = "NotFound"
+
+    class _PreconditionFailed(Exception):
+        code = 412
+
+    _PreconditionFailed.__name__ = "PreconditionFailed"
+
+    class _FakeBlob:
+        def __init__(self, obj_name: str):
+            self.obj_name = obj_name
+            self.generation = gens.get(obj_name, 0)
+
+        def reload(self):
+            if self.obj_name not in blobs:
+                raise _NotFound()
+            self.generation = gens[self.obj_name]
+
+        def download_as_bytes(self, *, if_generation_match=None):
+            assert if_generation_match == gens[self.obj_name]
+            return blobs[self.obj_name]
+
+        def upload_from_string(self, body: bytes, *, if_generation_match=None):
+            cur = gens.get(self.obj_name, 0)
+            if if_generation_match != cur:
+                raise _PreconditionFailed()
+            blobs[self.obj_name] = bytes(body)
+            gens[self.obj_name] = cur + 1
+            self.generation = cur + 1
+
+    class _FakeBucket:
+        def blob(self, name: str):
+            return _FakeBlob(name)
+
+    class _FakeGcsClient:
+        def bucket(self, _name: str):
+            return _FakeBucket()
+
+    gcs_store = GcsV2HwmStateStore("gs://example-bucket/v2/hwm.json", client_factory=_FakeGcsClient)
+    blobs["v2/hwm.json"] = V2PersistedState(50000.0, 50000.0, 50000.0, prior_regime_risk_on=True).to_json_bytes()
+    gens["v2/hwm.json"] = 1
+    gcs_claims, gcs_del = Claims(), Delegate()
+    r1 = run(
+        cfg=config(dry_run_only=False, allow_bootstrap=False, signal_date="2026-12-16"),
+        store=gcs_store,
+        claims=gcs_claims,
+        delegate=gcs_del,
+    )
+    assert r1.status == "completed" and "v2/hwm.json.scaling.json" in blobs
+    scaling_payload = json.loads(blobs["v2/hwm.json.scaling.json"].decode("utf-8"))
+    assert scaling_payload["signal_date"] == "2026-12-16" and gens["v2/hwm.json.scaling.json"] == 1
+
+    # Conflicting prior_scaling_state fails closed instead of silently rolling back hold/peak_index.
+    bad_prior = dc_replace(r1.plan.scaling_decision.state, peak_index=0.1234, hold=True)
+    r_conflict = run(
+        cfg=config(dry_run_only=False, allow_bootstrap=False, signal_date="2026-12-17"),
+        store=gcs_store,
+        claims=Claims(),
+        prior_scaling_state=bad_prior,
+    )
+    assert r_conflict.status == "blocked" and r_conflict.reason_code == "v2_state_config_invalid"
+
+    # Second run loads persisted GCS scaling state + detects 412 conflict cleanly.
+    orig_upload = _FakeBlob.upload_from_string
+    def _boom_412(self, body, *, if_generation_match=None):
+        if self.obj_name.endswith(".scaling.json"):
+            raise _PreconditionFailed()
+        return orig_upload(self, body, if_generation_match=if_generation_match)
+    _FakeBlob.upload_from_string = _boom_412
+    try:
+        r_412 = run(
+            cfg=config(dry_run_only=False, allow_bootstrap=False, signal_date="2026-12-17"),
+            store=gcs_store,
+            claims=Claims(),
+        )
+        assert r_412.status == "execution_incomplete" and r_412.reason_code == "v2_state_concurrency_conflict"
+    finally:
+        _FakeBlob.upload_from_string = orig_upload
+
+    # Broken GCS store lacking _object_name fails closed instead of falling back to _MEM_SCALING.
+    broken_store = Store()
+    broken_store._bucket = _FakeBucket()
+    assert run(cfg=config(dry_run_only=False), store=broken_store, claims=Claims()).reason_code == "v2_state_store_unavailable"
+
+    # Subclass NotFound & _field error name & _SKIP_DATE check & tracker forwarding.
+    assert mod._is_http(_NotFoundSub(), 404) is True
+    try:
+        mod._field({}, "broker_open_orders")
+    except ValueError as exc:
+        assert "broker_open_orders" in str(exc)
+
+    class _ExtraPort(Delegate):
+        def cancel_order(self, oid):
+            return f"cancelled:{oid}"
+
+    tracker = mod._TrackingExecutionPort(_ExtraPort())
+    assert tracker.cancel_order("x1") == "cancelled:x1"
+    bad_rep = ExecutionReport("QQQ", "buy", 1, "weird", broker_order_id=None)
+    tracker.has_uncertain_outcome = True
+    class _WeirdPort(_ExtraPort):
+        def submit_order(self, order):
+            if order is bad_rep:
+                return order
+            return super().submit_order(order)
+    # _load_scaling_state refuses missing signal_date when persisted.last_signal_date exists.
+    class _NoDateScalingStore:
+        def load(self):
+            return r1.plan.scaling_decision.state, 1
+    try:
+        mod._load_scaling_state(Store(), V2PersistedState(10.0, 10.0, 10.0, last_signal_date="2026-12-16"), None, _NoDateScalingStore())
+        raise AssertionError("expected v2_state_corrupt")
+    except Exception as exc:
+        assert exc.reason_code == "v2_state_corrupt"
