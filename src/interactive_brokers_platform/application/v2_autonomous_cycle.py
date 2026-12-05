@@ -11,7 +11,6 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json, math, re
 from typing import Any
-from weakref import WeakKeyDictionary
 
 from quant_platform_kit.common.ports import ExecutionPort
 from quant_platform_kit.risk import FlowAdjustedHwmState, load_v2_policy
@@ -33,9 +32,16 @@ from interactive_brokers_platform.application.v2_paper_state_store import (
 
 _TIERS = frozenset({"BALANCED_COMPOUNDING", "GROWTH_COMPOUNDING"})
 _SCALING_SCHEMA, _DATE_RE = "qsl.v2_scaling_state.v1", re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_MISSING, _SKIP_DATE = object(), object()
-_MEM_SCALING: WeakKeyDictionary[Any, tuple[CapitalScalingState, int, str]] = WeakKeyDictionary()
-_INJECTED_DATES: WeakKeyDictionary[Any, tuple[CapitalScalingState, int, str]] = WeakKeyDictionary()
+_MISSING = object()
+
+
+@dataclass(frozen=True)
+class V2PersistedScalingState:
+    """Durable capital-scaling checkpoint persisted alongside signal_date."""
+
+    state: CapitalScalingState
+    signal_date: str
+    updated_at: str = ""
 
 
 def _valid_date(v: object) -> bool:
@@ -90,10 +96,8 @@ def _planning_spec(risk_tier: str, *, require_frozen: bool = True):
     spec = load_v2_policy()
     if require_frozen:
         spec.require_frozen()
-    tier_cfg = spec.capital_scaling_config(risk_tier)
-    if risk_tier == "BALANCED_COMPOUNDING":
-        return spec
-    return replace(spec, tier_scaling_configs={**spec.tier_scaling_configs, "BALANCED_COMPOUNDING": tier_cfg})
+    spec.capital_scaling_config(risk_tier)
+    return spec
 
 
 def _is_definitive_unsubmitted(r: object) -> bool:
@@ -178,22 +182,23 @@ def _gcs_scaling_blob(store: Any) -> Any | None:
     return None
 
 
-def _probe_scaling_state(state_store: Any, scaling_store: Any) -> tuple[CapitalScalingState | None, int, object]:
+def _probe_scaling_state(state_store: Any, scaling_store: Any) -> tuple[CapitalScalingState | None, int, str | None, bool]:
     if scaling_store is not None:
-        try: loaded, gen = scaling_store.load()
+        try:
+            loaded, gen = scaling_store.load()
         except V2StateStoreError as exc:
-            if exc.reason_code == "v2_state_not_found": return None, 0, None
+            if exc.reason_code == "v2_state_not_found":
+                return None, 0, None, True
             raise
-        if loaded is None: return None, int(gen), None
-        sig_date = getattr(loaded, "signal_date", _SKIP_DATE)
-        if sig_date is _SKIP_DATE:
-            rec = next(
-                (r for r in (_INJECTED_DATES.get(state_store), _INJECTED_DATES.get(scaling_store))
-                 if r is not None and r[0] == loaded and r[1] == int(gen)),
-                None,
-            )
-            if rec is not None: sig_date = rec[2]
-        return loaded, int(gen), sig_date
+        if isinstance(gen, bool) or not isinstance(gen, int) or gen < 0:
+            raise V2StateStoreError("v2_state_store_unavailable")
+        if loaded is None:
+            return None, gen, None, True
+        scaling_state = getattr(loaded, "state", None)
+        sig_date = getattr(loaded, "signal_date", None)
+        if not isinstance(scaling_state, CapitalScalingState) or not _valid_date(sig_date):
+            raise V2StateStoreError("v2_state_corrupt")
+        return scaling_state, gen, sig_date, True
     blob = _gcs_scaling_blob(state_store)
     if blob is not None:
         try:
@@ -202,24 +207,29 @@ def _probe_scaling_state(state_store: Any, scaling_store: Any) -> tuple[CapitalS
             if isinstance(raw_gen, bool) or not isinstance(raw_gen, int) or raw_gen < 0:
                 raise V2StateStoreError("v2_state_store_unavailable")
             state, sig_date = _scaling_from_bytes(blob.download_as_bytes(if_generation_match=raw_gen))
-            return state, raw_gen, sig_date
-        except V2StateStoreError: raise
+            return state, raw_gen, sig_date, True
+        except V2StateStoreError:
+            raise
         except Exception as exc:
-            if _is_http(exc, 404): return None, 0, None
+            if _is_http(exc, 404):
+                return None, 0, None, True
             raise V2StateStoreError("v2_state_store_unavailable") from None
-    mem = _MEM_SCALING.get(state_store)
-    return mem if mem is not None else (None, 0, None)
+    return None, 0, None, False
 
 
 def _load_scaling_state(
-    state_store: Any, persisted: V2PersistedState, explicit: CapitalScalingState | None, scaling_store: Any
+    state_store: Any,
+    persisted: V2PersistedState,
+    explicit: CapitalScalingState | None,
+    scaling_store: Any,
+    *,
+    require_durable: bool = False,
 ) -> tuple[CapitalScalingState | None, int]:
-    loaded, gen, sig_date = _probe_scaling_state(state_store, scaling_store)
+    loaded, gen, sig_date, is_durable = _probe_scaling_state(state_store, scaling_store)
+    if (require_durable or persisted.last_signal_date is not None) and not is_durable:
+        raise V2StateStoreError("v2_state_store_unavailable")
     if loaded is not None:
-        if sig_date is _SKIP_DATE:
-            if persisted.last_signal_date is not None:
-                raise V2StateStoreError("v2_state_corrupt")
-        elif sig_date != persisted.last_signal_date:
+        if sig_date != persisted.last_signal_date:
             raise V2StateStoreError("v2_state_corrupt")
         if explicit is not None and explicit != loaded:
             raise V2StateStoreError("v2_state_config_invalid")
@@ -235,20 +245,18 @@ def _save_scaling_state(
     state_store: Any, scaling_state: CapitalScalingState, *, gen: int, signal_date: str, updated_at: str, scaling_store: Any
 ) -> None:
     if scaling_store is not None:
-        new_gen = scaling_store.save_optimistic(scaling_state, if_generation_match=gen)
-        entry = (scaling_state, int(new_gen) if isinstance(new_gen, int) else gen + 1, signal_date)
-        for target in (scaling_store, state_store):
-            try: _INJECTED_DATES[target] = entry
-            except TypeError: pass
+        scaling_store.save_optimistic(
+            V2PersistedScalingState(state=scaling_state, signal_date=signal_date, updated_at=updated_at),
+            if_generation_match=gen,
+        )
         return
     blob = _gcs_scaling_blob(state_store)
-    if blob is not None:
-        try: blob.upload_from_string(_scaling_to_bytes(scaling_state, signal_date, updated_at), if_generation_match=gen)
-        except Exception as exc:
-            raise V2StateStoreError("v2_state_concurrency_conflict" if _is_http(exc, 412) else "v2_state_store_unavailable") from None
-        return
-    try: _MEM_SCALING[state_store] = (scaling_state, gen + 1, signal_date)
-    except TypeError: pass
+    if blob is None:
+        raise V2StateStoreError("v2_state_store_unavailable")
+    try:
+        blob.upload_from_string(_scaling_to_bytes(scaling_state, signal_date, updated_at), if_generation_match=gen)
+    except Exception as exc:
+        raise V2StateStoreError("v2_state_concurrency_conflict" if _is_http(exc, 412) else "v2_state_store_unavailable") from None
 
 
 @dataclass(frozen=True)
@@ -283,7 +291,8 @@ class AutonomousV2CycleConfig:
     def to_service_config(self) -> V2PaperServiceConfig:
         return V2PaperServiceConfig(
             service_name=self.service_name, account_id=self.account_id, frozen_paper_nav_usd=self.frozen_paper_nav_usd,
-            risk_tier="BALANCED_COMPOUNDING", max_half_spread_bps=self.max_half_spread_bps, dry_run_only=self.dry_run_only,
+            risk_tier=self.risk_tier, allow_growth_risk_tier=self.risk_tier == "GROWTH_COMPOUNDING",
+            max_half_spread_bps=self.max_half_spread_bps, dry_run_only=self.dry_run_only,
             paper_enabled=not self.dry_run_only, **self.safety_invariants,
         )
 
@@ -391,7 +400,9 @@ def run_autonomous_v2_cycle(  # noqa: C901 - lifecycle order is the contract
 
     try:
         persisted, generation = state_store.load_or_bootstrap(frozen_nav_usd=config.frozen_paper_nav_usd, allow_bootstrap=config.allow_bootstrap)
-        loaded_scaling, scaling_gen = _load_scaling_state(state_store, persisted, prior_scaling_state, scaling_state_store)
+        loaded_scaling, scaling_gen = _load_scaling_state(
+            state_store, persisted, prior_scaling_state, scaling_state_store, require_durable=not config.dry_run_only
+        )
     except Exception as exc:
         return _outcome(config, "blocked", False, reason=exc.reason_code if isinstance(exc, V2StateStoreError) else "v2_state_store_unavailable")
 
@@ -408,9 +419,10 @@ def run_autonomous_v2_cycle(  # noqa: C901 - lifecycle order is the contract
             current_shares=frozen["shares"], quotes=frozen["quotes"], owner_confirmed=owner_confirmed,
         )
         plan = plan_v2_paper_cycle(**cycle_inputs, spec=spec, order_type=_order_type(config.order_type), require_frozen_spec=not config.dry_run_only)  # type: ignore[arg-type]
-        if plan.risk_tier != config.risk_tier: plan = replace(plan, risk_tier=config.risk_tier)
     except Exception:
         return _outcome(config, "blocked", False, reason="planning_failed")
+    if plan.risk_tier != config.risk_tier:
+        return _outcome(config, "blocked", False, reason="risk_tier_mismatch")
 
     if config.dry_run_only:
         return _outcome(config, "dry_run_ok" if plan.ok else "blocked", plan.ok, plan=plan, reason=None if plan.ok else (plan.fail_closed_reasons[0] if plan.fail_closed_reasons else "plan_not_ok"))
@@ -440,9 +452,13 @@ def run_autonomous_v2_cycle(  # noqa: C901 - lifecycle order is the contract
             load_halt_marker=halt_marker_loader, load_heartbeat_observations=heartbeat_loader,
             load_paper_positions=lambda: frozen["snapshot"], calendar_name="NYSE", timezone_name="America/New_York", now=now,
         )
-        if result.plan.risk_tier != config.risk_tier: result = replace(result, plan=replace(result.plan, risk_tier=config.risk_tier))
     except Exception:
         return _outcome(config, "execution_incomplete", False, orders=tracker.submitted_count, plan=plan, claim=acquired.claim, claim_outcome="acquired", reason="execution_failed")
+    if result.plan is None or result.plan.risk_tier != config.risk_tier:
+        return _outcome(
+            config, "execution_incomplete", False, orders=max(result.orders_placed, tracker.submitted_count),
+            plan=result.plan, execution=result, claim=acquired.claim, claim_outcome="acquired", reason="risk_tier_mismatch",
+        )
 
     if not result.ok or tracker.has_uncertain_outcome:
         total_orders = max(result.orders_placed, tracker.submitted_count)
