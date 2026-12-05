@@ -1,7 +1,7 @@
 name: PR risk gate
 
-# Copy to .github/workflows/risk-gate.yml and replace Pigbibi/PrGovernance with
-# the owner's governance repository (for example Pigbibi/PrGovernance).
+# Copy to .github/workflows/risk-gate.yml and replace CodeGovernanceLab/PrGovernance with
+# the owner's governance repository (for example CodeGovernanceLab/PrGovernance).
 # The job names in this file are the required status check contexts; keep them.
 
 on:
@@ -46,6 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       issues: read
       pull-requests: read
       statuses: write
