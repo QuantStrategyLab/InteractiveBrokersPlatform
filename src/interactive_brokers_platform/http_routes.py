@@ -679,6 +679,13 @@ def handle_v2_paper_dry_run():
     )
     return _handle_v2_paper_dry_run(_runtime_entrypoint_module())
 
+@app.route('/v2-paper-execute', methods=['POST'])
+def handle_v2_paper_execute():
+    from interactive_brokers_platform.application.v2_paper_execute_route import (
+        handle_v2_paper_execute as _handle_v2_paper_execute,
+    )
+    return _handle_v2_paper_execute(_runtime_entrypoint_module())
+
 @app.route('/settle', methods=['POST'])
 def handle_order_settlement():
     from interactive_brokers_platform.application.settlement_route import handle_settle
