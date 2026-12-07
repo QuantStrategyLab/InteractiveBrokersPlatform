@@ -19,7 +19,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Scan added commits with redacted findings
-        uses: CodeGovernanceLab/PrGovernance/pr-governance@8d49ddf57b3cb9d9d7cadb0b6d939ccbcfa9deeb
+        uses: CodeGovernanceLab/PrGovernance/pr-governance@9d1d431b3f8cc3ce6fc648e9613c1da85bc79891
         with:
           mode: scan
 
