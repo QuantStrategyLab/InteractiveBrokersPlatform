@@ -917,6 +917,24 @@ def test_attention_notify_populates_alias_reasons_time_and_dry_run_policy(monkey
     assert "调用方未提供具体原因码" not in body
     assert "PRODUCTION_DRIFT_CRITICAL" in body
 
+    # ACCOUNT_GROUP fallback applies when IBKR_ACCOUNT_ID / ACCOUNT_ALIAS / RUNTIME_CONTROL_ACCOUNT_KEY are unset
+    gate.reset_attention_sent_keys_for_tests()
+    monkeypatch.delenv("RUNTIME_CONTROL_ACCOUNT_KEY", raising=False)
+    monkeypatch.setenv("ACCOUNT_GROUP", "ibkr-group-09")
+    group_texts: list[str] = []
+    group_counts = gate.maybe_publish_attention_for_admission(
+        drift_admission,
+        portfolio=drift_portfolio,
+        snapshot=gate.build_snapshot_from_portfolio(drift_portfolio),
+        occurred_at="2026-12-08T20:45:00+00:00",
+        include_guard_reasons=True,
+        telegram_sender=lambda *, text, **_kw: group_texts.append(text) or True,
+        log_message=lambda *_a, **_k: None,
+    )
+    assert group_counts.get("sent") == 1
+    assert "••09" in group_texts[0]
+    monkeypatch.setenv("RUNTIME_CONTROL_ACCOUNT_KEY", "live-syn0001")
+
     # Dry-run suppresses routine ACTION pages while preserving critical drift and HALT emergencies
     gate.reset_attention_sent_keys_for_tests()
     action_portfolio = {
