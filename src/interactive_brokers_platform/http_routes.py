@@ -431,6 +431,12 @@ def attach_signal_data_provenance(report) -> None:
     except Exception:
         return
 
+def _apply_runtime_control_gate(dry_run_only_override: bool | None, *, account: str | None = None, fetcher=None):
+    from interactive_brokers_platform.application.runtime_control_client import apply_runtime_control_gate
+    acct = account if account is not None else str(getattr(main, 'ACCOUNT_GROUP', None) or getattr(main, 'SERVICE_NAME', None) or '')
+    return apply_runtime_control_gate(dry_run_only_override, platform='ibkr', account=acct, fetcher=fetcher)
+
+
 def _handle_request(*, dry_run_only_override: bool | None=None, response_body: str='OK', dry_run_label: str='strategy dry-run', persist_report: bool=True, report_collector: list[dict] | None=None):
     if main.request.method == 'GET':
         if dry_run_only_override is None:
@@ -438,8 +444,11 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         return (f'{response_body} - use POST to run {dry_run_label}', 200)
     if dry_run_only_override is None and (not getattr(main.RUNTIME_SETTINGS, 'runtime_target_enabled', True)):
         return ('Runtime Target Disabled', 200)
+    dry_run_only_override, control_decision = _apply_runtime_control_gate(dry_run_only_override)
     log_context = main.build_request_log_context()
     report = main.build_execution_report(log_context, dry_run_only_override=dry_run_only_override)
+    if control_decision is not None and control_decision.configured:
+        report.setdefault('diagnostics', {})['runtime_control'] = control_decision.to_diagnostics()
     main.signal_provenance.reset()
     if report_collector is not None:
         report_collector.append(report)

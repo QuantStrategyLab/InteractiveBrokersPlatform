@@ -2070,3 +2070,50 @@ def test_run_strategy_core_passes_fixed_plugin_attention_without_changing_runtim
     observed.clear()
     assert strategy_module.run_strategy_core() is result_marker
     assert observed["config_args"]["notification_attention_reason_codes"] == ()
+
+
+def test_handle_request_enforces_console_pause_and_attaches_diagnostics(strategy_module, monkeypatch):
+    from interactive_brokers_platform import http_routes
+    from interactive_brokers_platform.application import runtime_control_client
+
+    paused = runtime_control_client.RuntimeControlDecision(
+        configured=True,
+        ok=True,
+        found=True,
+        observation_role="paused",
+        execution_mode="paused",
+        strategy_profile="core_portfolio",
+        trading_enabled=False,
+        risk_tier=None,
+        revision=9,
+        reason="control_plane_paused",
+    )
+    captured = {}
+
+    def fake_fetch(*, platform, account, **_kwargs):
+        captured["platform"] = platform
+        captured["account"] = account
+        return paused
+
+    def fake_build_report(log_context, dry_run_only_override=None):
+        captured["dry_run_only_override"] = dry_run_only_override
+        return {"diagnostics": {}, "summary": {}}
+
+    monkeypatch.setattr(runtime_control_client, "fetch_runtime_control_config", fake_fetch)
+    monkeypatch.setattr(strategy_module, "ACCOUNT_GROUP", "example-ibkr-group")
+    monkeypatch.setattr(strategy_module, "build_execution_report", fake_build_report)
+    monkeypatch.setattr(strategy_module, "is_market_open_now", lambda **_kwargs: False)
+    monkeypatch.setattr(strategy_module, "finalize_runtime_report", lambda *args, **kwargs: None)
+    monkeypatch.setattr(strategy_module, "load_strategy_plugin_signals", lambda: ({}, None))
+    monkeypatch.setattr(strategy_module, "attach_strategy_plugin_report", lambda *args, **kwargs: None)
+
+    reports = []
+    with strategy_module.app.test_request_context("/run", method="POST"):
+        body, status = http_routes._handle_request(dry_run_only_override=False, report_collector=reports)
+
+    assert status == 200
+    assert captured["platform"] == "ibkr"
+    assert captured["account"] == "example-ibkr-group"
+    assert captured["dry_run_only_override"] is True
+    assert reports[0]["diagnostics"]["runtime_control"]["reason"] == "control_plane_paused"
+    assert reports[0]["diagnostics"]["runtime_control"]["trading_enabled"] is False
