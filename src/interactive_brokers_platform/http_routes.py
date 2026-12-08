@@ -439,11 +439,11 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
     if dry_run_only_override is None and (not getattr(main.RUNTIME_SETTINGS, 'runtime_target_enabled', True)):
         return ('Runtime Target Disabled', 200)
     control_decision = None
-    if dry_run_only_override is None:
+    if dry_run_only_override is not True:
         from interactive_brokers_platform.application.runtime_control_client import fetch_runtime_control_config
         control_decision = fetch_runtime_control_config(
             platform='ibkr',
-            account=getattr(main, 'ACCOUNT_GROUP', None) or getattr(main, 'SERVICE_NAME', '') or '',
+            account=str(getattr(main, 'ACCOUNT_GROUP', None) or getattr(main, 'SERVICE_NAME', None) or ''),
         )
         if control_decision.configured and not control_decision.trading_enabled:
             dry_run_only_override = True

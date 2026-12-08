@@ -15,7 +15,7 @@ CONTROL_ENDPOINT_ENV = "RUNTIME_CONTROL_CONFIG_ENDPOINT"
 CONTROL_TOKEN_ENV = "RUNTIME_CONTROL_CONFIG_READ_TOKEN"
 CONTROL_ACCOUNT_ENV = "RUNTIME_CONTROL_ACCOUNT_KEY"
 EXPECTED_SCHEMA = "qsl.runtime_control_config.v1"
-DEFAULT_TIMEOUT_SECONDS = 10.0
+DEFAULT_TIMEOUT_SECONDS = 5.0
 USER_AGENT = "QSL-Runtime-Control/1.0"
 
 
@@ -134,7 +134,7 @@ def fetch_runtime_control_config(
     )
     http_opener = opener if opener is not None else urllib.request.build_opener(_NoRedirect())
     try:
-        with http_opener.open(req, timeout=max(1.0, min(float(timeout_seconds), 30.0))) as resp:
+        with http_opener.open(req, timeout=max(1.0, min(float(timeout_seconds), 15.0))) as resp:
             status = getattr(resp, "status", 200)
             raw = resp.read(65536)
     except urllib.error.HTTPError as exc:
@@ -170,8 +170,8 @@ def fetch_runtime_control_config(
         and ctrl.get("trading_enabled") is True
         and role == "active"
         and profile is not None
-        and profile != "snapshot_only"
-        and mode in {"live", "paper"}
+        and profile.lower() != "snapshot_only"
+        and mode == "live"
     )
     if not found:
         reason = "account_not_found_in_control_plane"

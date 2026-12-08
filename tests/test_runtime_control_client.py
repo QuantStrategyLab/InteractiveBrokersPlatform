@@ -150,6 +150,79 @@ class RuntimeControlClientTests(unittest.TestCase):
         self.assertFalse(bad_json.trading_enabled)
         self.assertEqual(bad_json.reason, "invalid_control_json")
 
+        bad_scheme = fetch_runtime_control_config(
+            platform="ibkr",
+            account="example-acct",
+            env={CONTROL_ENDPOINT_ENV: "http://evil.example/control", CONTROL_TOKEN_ENV: TOKEN},
+        )
+        self.assertFalse(bad_scheme.trading_enabled)
+        self.assertEqual(bad_scheme.reason, "invalid_control_endpoint")
+
+        not_found = fetch_runtime_control_config(
+            platform="ibkr",
+            account="example-acct",
+            env={CONTROL_ENDPOINT_ENV: ENDPOINT, CONTROL_TOKEN_ENV: TOKEN},
+            opener=_FakeOpener(
+                payload={
+                    "ok": True,
+                    "schema_version": EXPECTED_SCHEMA,
+                    "control": {"found": False, "observation_role": "paused", "execution_mode": "paused", "trading_enabled": False},
+                }
+            ),
+        )
+        self.assertFalse(not_found.trading_enabled)
+        self.assertEqual(not_found.reason, "account_not_found_in_control_plane")
+
+        paper_mode = fetch_runtime_control_config(
+            platform="ibkr",
+            account="example-acct",
+            env={CONTROL_ENDPOINT_ENV: ENDPOINT, CONTROL_TOKEN_ENV: TOKEN},
+            opener=_FakeOpener(
+                payload={
+                    "ok": True,
+                    "schema_version": EXPECTED_SCHEMA,
+                    "control": {
+                        "found": True,
+                        "observation_role": "active",
+                        "execution_mode": "paper",
+                        "strategy_profile": "core_portfolio",
+                        "trading_enabled": True,
+                    },
+                }
+            ),
+        )
+        self.assertFalse(paper_mode.trading_enabled)
+
+        upper_snapshot = fetch_runtime_control_config(
+            platform="ibkr",
+            account="example-acct",
+            env={CONTROL_ENDPOINT_ENV: ENDPOINT, CONTROL_TOKEN_ENV: TOKEN},
+            opener=_FakeOpener(
+                payload={
+                    "ok": True,
+                    "schema_version": EXPECTED_SCHEMA,
+                    "control": {
+                        "found": True,
+                        "observation_role": "active",
+                        "execution_mode": "live",
+                        "strategy_profile": "SNAPSHOT_ONLY",
+                        "trading_enabled": True,
+                    },
+                }
+            ),
+        )
+        self.assertFalse(upper_snapshot.trading_enabled)
+
+    def test_no_redirect_handler_refuses_redirects(self):
+        import urllib.request
+        from interactive_brokers_platform.application.runtime_control_client import _NoRedirect
+
+        handler = _NoRedirect()
+        req = urllib.request.Request(ENDPOINT)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
+        self.assertEqual(ctx.exception.code, 302)
+
 
 if __name__ == "__main__":
     unittest.main()
