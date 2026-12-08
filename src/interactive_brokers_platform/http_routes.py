@@ -438,8 +438,19 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         return (f'{response_body} - use POST to run {dry_run_label}', 200)
     if dry_run_only_override is None and (not getattr(main.RUNTIME_SETTINGS, 'runtime_target_enabled', True)):
         return ('Runtime Target Disabled', 200)
+    control_decision = None
+    if dry_run_only_override is None:
+        from interactive_brokers_platform.application.runtime_control_client import fetch_runtime_control_config
+        control_decision = fetch_runtime_control_config(
+            platform='ibkr',
+            account=getattr(main, 'ACCOUNT_GROUP', None) or getattr(main, 'SERVICE_NAME', '') or '',
+        )
+        if control_decision.configured and not control_decision.trading_enabled:
+            dry_run_only_override = True
     log_context = main.build_request_log_context()
     report = main.build_execution_report(log_context, dry_run_only_override=dry_run_only_override)
+    if control_decision is not None and control_decision.configured:
+        report.setdefault('diagnostics', {})['runtime_control'] = control_decision.to_diagnostics()
     main.signal_provenance.reset()
     if report_collector is not None:
         report_collector.append(report)
