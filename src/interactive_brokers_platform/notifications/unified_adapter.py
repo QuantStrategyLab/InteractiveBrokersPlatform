@@ -37,6 +37,36 @@ def with_run(report, function, *args, **kwargs):
         _RUN.reset(token)
 
 
+def attention_run_context(*, execution=None, report=None):
+    """Extract validated run timestamp and HTTPS run link from active run context."""
+    from quant_platform_kit.risk.attention_display import attention_details
+
+    sources = []
+    active_report = report if isinstance(report, Mapping) else _RUN.get()
+    if isinstance(active_report, Mapping):
+        sources.append(active_report)
+    if isinstance(execution, Mapping):
+        sources.append(execution)
+    occurred_at = None
+    for source in sources:
+        value = source.get("started_at") or source.get("occurred_at")
+        if value is not None:
+            occurred_at = value
+            break
+    run_url = None
+    for source in sources:
+        for field in ("console_run_url", "actions_run_url", "cloud_run_url", "strategy_cycle_url", "run_url"):
+            value = source.get(field)
+            if isinstance(value, str):
+                detail = attention_details(locale="en", daily_loss_context=None, occurred_at=None, run_url=value)[-1]
+                if detail.startswith("Run details: https://"):
+                    run_url = value
+                    break
+        if run_url:
+            break
+    return {"occurred_at": occurred_at, "run_url": run_url}
+
+
 class GCSMarkerStore:
     """Generation-checked private notification state, separate from trading state."""
     def __init__(self, prefix, *, client=None):
@@ -600,18 +630,7 @@ def _cycle_attention_notification(kind, execution, report, diagnostics=""):
     alias = "unknown" if missing else identity["opaque_account_uid"]
     arguments = dict(locale=locale, platform="ibkr", account_alias=alias,
                      strategy_profile=profile, decision=decision, guard_reason_codes=(reason,))
-    from quant_platform_kit.risk.attention_display import attention_details
-    run_url = None
-    for source in (report, execution):
-        for field in ("console_run_url", "actions_run_url", "cloud_run_url", "strategy_cycle_url"):
-            value = source.get(field)
-            if isinstance(value, str):
-                detail = attention_details(locale="en", daily_loss_context=None, occurred_at=None, run_url=value)[-1]
-                if detail.startswith("Run details: https://"):
-                    run_url = value
-                    break
-        if run_url:
-            break
+    run_url = attention_run_context(execution=execution, report=report)["run_url"]
     renderer = getattr(shared, "render_attention_notification", shared.render_attention_compact)
     text = renderer(**arguments, occurred_at=report.get("started_at"), run_url=run_url)
     # Extend the pinned renderer's vocabulary locally; do not change its guards.

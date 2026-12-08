@@ -744,7 +744,7 @@ def _resolve_attention_account_alias(
             if value is not None and str(value).strip():
                 text = str(value).strip()
                 return text[-8:] if len(text) > 8 else text
-    for env_key in ("IBKR_ACCOUNT_ID", "ACCOUNT_ALIAS"):
+    for env_key in ("IBKR_ACCOUNT_ID", "ACCOUNT_ALIAS", "RUNTIME_CONTROL_ACCOUNT_KEY", "ACCOUNT_GROUP"):
         env_alias = str(os.environ.get(env_key) or "").strip()
         if env_alias:
             return env_alias[-8:] if len(env_alias) > 8 else env_alias
@@ -757,13 +757,19 @@ def maybe_publish_attention_for_admission(
     portfolio: Mapping[str, Any],
     execution: Mapping[str, Any] | None = None,
     snapshot: InjectedReconciliationSnapshot | None = None,
+    occurred_at: Any | None = None,
+    run_url: str | None = None,
+    dry_run_only: bool = False,
+    include_guard_reasons: bool | None = None,
     telegram_sender: Any | None = None,
     log_message: Any = print,
 ) -> Mapping[str, int]:
     """Publish ACTION/HALT attention when NEW_RISK / ops axes require a page.
 
-    Dedupes on transition keys within the process. Never grants live, raises RRL,
-    or invents daily-loss facts.
+    Dedupes on transition keys within the process. When ``dry_run_only`` is True,
+    routine non-HALT ACTION pages are suppressed while HALT emergencies and
+    ``PRODUCTION_DRIFT_CRITICAL`` incidents still page. Never grants live, raises
+    RRL, or invents daily-loss facts.
     """
 
     try:
@@ -796,7 +802,18 @@ def maybe_publish_attention_for_admission(
             mandate_dd_budget=resolve_mandate_dd_budget(profile),
         )
     )
+    if dry_run_only and decision.level.value != "halt" and "PRODUCTION_DRIFT_CRITICAL" not in reasons:
+        return {"sent": 0, "skipped": 1, "failed": 0}
     account_alias = _resolve_attention_account_alias(portfolio, execution)
+    from interactive_brokers_platform.notifications.unified_adapter import (
+        attention_run_context,
+        enabled as unified_enabled,
+        publish_risk_attention,
+    )
+    use_guard_reasons = bool(unified_enabled()) if include_guard_reasons is None else bool(include_guard_reasons)
+    run_ctx = attention_run_context(execution=execution) if use_guard_reasons else {}
+    effective_occurred_at = occurred_at if occurred_at is not None else run_ctx.get("occurred_at")
+    effective_run_url = run_url if run_url is not None else run_ctx.get("run_url")
 
     def _publish_transition(**extra: Any) -> Mapping[str, int]:
         return publish_attention_telegram_transition(
@@ -804,13 +821,15 @@ def maybe_publish_attention_for_admission(
             platform=_ATTENTION_PLATFORM,
             account_alias=account_alias,
             strategy_profile=profile,
+            guard_reason_codes=reasons if use_guard_reasons else (),
+            occurred_at=effective_occurred_at,
+            run_url=effective_run_url,
             previous_level=None,
             telegram_sender=telegram_sender,
             log_message=log_message,
             **extra,
         )
 
-    from interactive_brokers_platform.notifications.unified_adapter import enabled as unified_enabled, publish_risk_attention
     if unified_enabled():
         return publish_risk_attention(
             decision,
