@@ -872,3 +872,147 @@ def test_fuse3_state_path_readback_allow_and_fail_closed(tmp_path, monkeypatch):
             }
         ):
             assert gate.evaluate_cycle_new_risk_admission().disposition == NewRiskDisposition.ALLOW_NEW_RISK
+
+
+def test_attention_notify_populates_alias_reasons_time_and_dry_run_policy(monkeypatch):
+    from datetime import datetime
+    from interactive_brokers_platform.application import _execution_allocation as alloc
+    from interactive_brokers_platform.application import account_new_risk_gate_support as gate
+    from interactive_brokers_platform.notifications import unified_adapter
+
+    gate.reset_attention_sent_keys_for_tests()
+    monkeypatch.setenv("QSL_NOTIFY_LANG", "zh")
+    monkeypatch.setenv("IBKR_UNIFIED_NOTIFICATION_ENABLED", "false")
+    monkeypatch.delenv("IBKR_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("ACCOUNT_ALIAS", raising=False)
+    monkeypatch.setenv("RUNTIME_CONTROL_ACCOUNT_KEY", "live-syn0001")
+
+    drift_portfolio = {
+        "strategy_profile": "tqqq_growth_income",
+        "total_equity": 1000.0,
+        "peak_equity_usd": 1000.0,
+        "account_new_risk_snapshot": {"production_drift_status": "critical"},
+    }
+    drift_admission = gate.evaluate_portfolio_new_risk_admission(drift_portfolio)
+    sent_texts: list[str] = []
+    counts = unified_adapter.with_run(
+        {"console_run_url": "https://console.example.com/runs/syn-01"},
+        gate.maybe_publish_attention_for_admission,
+        drift_admission,
+        portfolio=drift_portfolio,
+        snapshot=gate.build_snapshot_from_portfolio(drift_portfolio),
+        occurred_at="2026-12-08T20:45:00+00:00",
+        include_guard_reasons=True,
+        telegram_sender=lambda *, text, **_kw: sent_texts.append(text) or True,
+        log_message=lambda *_a, **_k: None,
+    )
+    assert counts.get("sent") == 1
+    assert len(sent_texts) == 1
+    body = sent_texts[0]
+    assert "••01" in body
+    assert "2026-12-09 04:45:00 SGT" in body
+    assert "https://console.example.com/runs/syn-01" in body
+    assert "账户未知" not in body
+    assert "运行时间：未知" not in body
+    assert "调用方未提供具体原因码" not in body
+    assert "PRODUCTION_DRIFT_CRITICAL" in body
+
+    # Dry-run suppresses routine ACTION pages while preserving critical drift and HALT emergencies
+    gate.reset_attention_sent_keys_for_tests()
+    action_portfolio = {
+        "strategy_profile": "tqqq_growth_income",
+        "total_equity": 1000.0,
+        "peak_equity_usd": 1000.0,
+        "account_new_risk_snapshot": {"production_drift_status": "review"},
+    }
+    action_admission = gate.evaluate_portfolio_new_risk_admission(action_portfolio)
+    dry_run_texts: list[str] = []
+    action_counts = gate.maybe_publish_attention_for_admission(
+        action_admission,
+        portfolio=action_portfolio,
+        snapshot=gate.build_snapshot_from_portfolio(action_portfolio),
+        occurred_at="2026-12-08T20:45:00+00:00",
+        dry_run_only=True,
+        include_guard_reasons=True,
+        telegram_sender=lambda *, text, **_kw: dry_run_texts.append(text) or True,
+        log_message=lambda *_a, **_k: None,
+    )
+    assert action_counts == {"sent": 0, "skipped": 1, "failed": 0}
+    assert dry_run_texts == []
+
+    critical_dry_run_counts = gate.maybe_publish_attention_for_admission(
+        drift_admission,
+        portfolio=drift_portfolio,
+        snapshot=gate.build_snapshot_from_portfolio(drift_portfolio),
+        occurred_at="2026-12-08T20:45:00+00:00",
+        dry_run_only=True,
+        include_guard_reasons=True,
+        telegram_sender=lambda *, text, **_kw: dry_run_texts.append(text) or True,
+        log_message=lambda *_a, **_k: None,
+    )
+    assert critical_dry_run_counts.get("sent") == 1
+    assert "PRODUCTION_DRIFT_CRITICAL" in dry_run_texts[-1]
+
+    halt_portfolio = {
+        "strategy_profile": "tqqq_growth_income",
+        "total_equity": 1000.0,
+        "peak_equity_usd": 1000.0,
+        "unknown_pending_orders": True,
+    }
+    halt_admission = gate.evaluate_portfolio_new_risk_admission(halt_portfolio)
+    halt_dry_run_counts = gate.maybe_publish_attention_for_admission(
+        halt_admission,
+        portfolio=halt_portfolio,
+        snapshot=gate.build_snapshot_from_portfolio(halt_portfolio),
+        occurred_at="2026-12-08T20:45:00+00:00",
+        dry_run_only=True,
+        include_guard_reasons=True,
+        telegram_sender=lambda *, text, **_kw: dry_run_texts.append(text) or True,
+        log_message=lambda *_a, **_k: None,
+    )
+    assert halt_dry_run_counts.get("sent") == 1
+    assert "CIRCUIT_BREAKER_OPEN" in dry_run_texts[-1]
+
+    # Legacy flags-off callers with execution.started_at keep baseline omission when include_guard_reasons is None
+    gate.reset_attention_sent_keys_for_tests()
+    legacy_texts: list[str] = []
+    legacy_counts = gate.maybe_publish_attention_for_admission(
+        drift_admission,
+        portfolio=drift_portfolio,
+        execution={"started_at": "2026-12-08T20:45:00+00:00", "console_run_url": "https://console.example.com/runs/syn-01"},
+        snapshot=gate.build_snapshot_from_portfolio(drift_portfolio),
+        telegram_sender=lambda *, text, **_kw: legacy_texts.append(text) or True,
+        log_message=lambda *_a, **_k: None,
+    )
+    assert legacy_counts.get("sent") == 1
+    assert "PRODUCTION_DRIFT_CRITICAL" not in legacy_texts[0]
+    assert "运行时间：未知" in legacy_texts[0]
+    assert "https://console.example.com/runs/syn-01" not in legacy_texts[0]
+
+    # _apply_account_new_risk_gate delegates dry_run_only, execution_summary, UTC occurred_at, and include_guard_reasons=True
+    called: list[dict[str, object]] = []
+    monkeypatch.setenv("ACCOUNT_NEW_RISK_GATE", "1")
+    monkeypatch.setattr(
+        "interactive_brokers_platform.application.execution_service.maybe_publish_attention_for_admission",
+        lambda *a, **kw: called.append(kw) or {"sent": 0, "skipped": 1, "failed": 0},
+    )
+    with mock.patch.object(gate, "resolve_production_drift_status_from_store", return_value="review"):
+        for flag in (True, False):
+            summary = {"console_run_url": "https://console.example.com/runs/syn-01"}
+            alloc._apply_account_new_risk_gate(
+                {"QQQ": 0.5},
+                account_values={"account_equity_usd": 1000.0, "peak_equity_usd": 1000.0},
+                signal_metadata={"strategy_profile": "tqqq_growth_income"},
+                account_execution_session=None,
+                execution_summary=summary,
+                dry_run_only=flag,
+            )
+    assert len(called) == 2
+    assert called[0]["dry_run_only"] is True
+    assert called[1]["dry_run_only"] is False
+    for call_kw in called:
+        assert call_kw["include_guard_reasons"] is True
+        assert call_kw["execution"]["console_run_url"] == "https://console.example.com/runs/syn-01"
+        parsed = datetime.fromisoformat(str(call_kw["occurred_at"]))
+        assert parsed.tzinfo is not None
+        assert parsed.utcoffset().total_seconds() == 0

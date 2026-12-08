@@ -231,10 +231,16 @@ def _apply_account_new_risk_gate(
     portfolio = build_portfolio_from_account_values(account_values, signal_metadata=signal_metadata)
     cycle_snapshot = build_snapshot_from_portfolio(portfolio)
     set_cycle_snapshot(cycle_snapshot, portfolio=portfolio)
+    from datetime import datetime, timezone
+
     attention_counts = _facade_attr('maybe_publish_attention_for_admission', maybe_publish_attention_for_admission)(
         admission,
         portfolio=portfolio,
+        execution=execution_summary,
         snapshot=cycle_snapshot,
+        occurred_at=datetime.now(timezone.utc).isoformat(),
+        dry_run_only=dry_run_only,
+        include_guard_reasons=True,
     )
     print(
         "[Attention notify] "
