@@ -223,6 +223,49 @@ class RuntimeControlClientTests(unittest.TestCase):
             handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
         self.assertEqual(ctx.exception.code, 302)
 
+    def test_malformed_ipv6_endpoint_fails_closed(self):
+        res = fetch_runtime_control_config(
+            platform="ibkr",
+            account="example-acct",
+            env={CONTROL_ENDPOINT_ENV: "https://[::1", CONTROL_TOKEN_ENV: TOKEN},
+        )
+        self.assertFalse(res.trading_enabled)
+        self.assertEqual(res.reason, "invalid_control_endpoint")
+
+    def test_route_gate_enforces_pause_and_explicit_dry_run_precedence(self):
+        from interactive_brokers_platform.application.runtime_control_client import (
+            RuntimeControlDecision,
+            apply_runtime_control_gate,
+        )
+
+        paused = RuntimeControlDecision(True, True, True, "paused", "paused", "core_portfolio", False, None, 3, "control_plane_paused")
+        active = RuntimeControlDecision(True, True, True, "active", "live", "core_portfolio", True, "GROWTH_COMPOUNDING", 4, "control_plane_active")
+        unconfigured = RuntimeControlDecision(False, True, False, "unconfigured", "unconfigured", None, True, None, None, "control_plane_not_configured")
+
+        # Paused clamps both None and explicit False to dry-run True
+        override, decision = apply_runtime_control_gate(None, platform="ibkr", account="example-acct", fetcher=lambda **_kw: paused)
+        self.assertIs(override, True)
+        self.assertEqual(decision.to_diagnostics()["reason"], "control_plane_paused")
+
+        override, _ = apply_runtime_control_gate(False, platform="ibkr", account="example-acct", fetcher=lambda **_kw: paused)
+        self.assertIs(override, True)
+
+        # Explicit dry-run True skips network fetch entirely
+        called = []
+        override, decision = apply_runtime_control_gate(True, platform="ibkr", account="example-acct", fetcher=lambda **kw: called.append(kw))
+        self.assertIs(override, True)
+        self.assertIsNone(decision)
+        self.assertEqual(called, [])
+
+        # Active and unconfigured preserve None / False
+        override, decision = apply_runtime_control_gate(None, platform="ibkr", account="example-acct", fetcher=lambda **_kw: active)
+        self.assertIsNone(override)
+        self.assertTrue(decision.trading_enabled)
+
+        override, decision = apply_runtime_control_gate(False, platform="ibkr", account="example-acct", fetcher=lambda **_kw: unconfigured)
+        self.assertIs(override, False)
+        self.assertFalse(decision.configured)
+
 
 if __name__ == "__main__":
     unittest.main()

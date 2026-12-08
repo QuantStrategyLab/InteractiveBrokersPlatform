@@ -70,7 +70,10 @@ def _fail_closed(reason: str, *, found: bool = False, role: str = "paused",
 
 
 def _valid_endpoint(url: str) -> bool:
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
     if parsed.scheme == "https" and bool(parsed.netloc):
         return True
     if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}:
@@ -138,7 +141,12 @@ def fetch_runtime_control_config(
             status = getattr(resp, "status", 200)
             raw = resp.read(65536)
     except urllib.error.HTTPError as exc:
-        return _fail_closed(f"control_http_{exc.code}")
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return _fail_closed(f"control_http_{code}")
     except Exception:
         return _fail_closed("control_plane_unreachable")
 
@@ -192,3 +200,20 @@ def fetch_runtime_control_config(
         revision=revision,
         reason=reason,
     )
+
+
+def apply_runtime_control_gate(
+    dry_run_only_override: bool | None,
+    *,
+    platform: str,
+    account: str,
+    fetcher: Any = None,
+) -> tuple[bool | None, RuntimeControlDecision | None]:
+    """Clamp live/default cycles to dry-run when Console control plane disables trading."""
+    if dry_run_only_override is True:
+        return True, None
+    resolve = fetch_runtime_control_config if fetcher is None else fetcher
+    decision = resolve(platform=platform, account=account)
+    if decision.configured and not decision.trading_enabled:
+        return True, decision
+    return dry_run_only_override, decision
