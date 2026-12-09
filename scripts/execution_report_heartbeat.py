@@ -741,22 +741,23 @@ def _payload_matches(
     expected_platform = (os.environ.get("RUNTIME_HEARTBEAT_REPORT_PLATFORM") or "").strip().lower()
     expected_scope = (os.environ.get("RUNTIME_HEARTBEAT_ACCOUNT_SCOPE") or "").strip().lower()
     service_name = _payload_service_name(payload)
+    if expected_platform:
+        platform = str(payload.get("platform") or "").strip().lower()
+        if platform != expected_platform:
+            return False, "", f"platform={platform or '-'}"
+    if expected_scope:
+        account_scope = _payload_account_scope(payload).lower()
+        if account_scope != expected_scope:
+            return False, "", f"account_scope={account_scope or '-'}"
+    if required_services and service_name not in required_services:
+        return False, service_name, f"service_name={service_name or '-'}"
     if not payload_matches(
         payload,
         platform=expected_platform,
         services=required_services,
         account_scope=expected_scope,
     ):
-        if expected_platform:
-            platform = str(payload.get("platform") or "").strip().lower()
-            if platform != expected_platform:
-                return False, "", f"platform={platform or '-'}"
-        if expected_scope:
-            account_scope = _payload_account_scope(payload).lower()
-            if account_scope != expected_scope:
-                return False, "", f"account_scope={account_scope or '-'}"
-        if required_services and service_name not in required_services:
-            return False, service_name, f"service_name={service_name or '-'}"
+        return False, service_name, "payload_mismatch"
     if required_targets:
         matched_target, reason = match_payload_target(payload, required_targets)
         if matched_target:
@@ -953,7 +954,9 @@ def _telegram_token() -> str:
     return _load_telegram_token_from_secret()
 
 
-_TELEGRAM_ERROR_BODY_MAX_BYTES = 64 * 1024
+
+
+_TELEGRAM_ERROR_BODY_MAX_BYTES = 64 * 1024  # Mirrors QPK Telegram retry body cap for test parity.
 
 
 def _send_telegram(message: str, *, retry_429_once: bool = False) -> bool:
