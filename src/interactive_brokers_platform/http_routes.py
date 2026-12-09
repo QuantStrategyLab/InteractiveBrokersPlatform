@@ -526,17 +526,14 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         notification_delivery_summary = main._build_notification_delivery_summary(notification_delivery_events)
         if notification_delivery_summary:
             report_summary['notification_delivery_summary'] = notification_delivery_summary
+        from interactive_brokers_platform.notifications.unified_adapter import is_clean_control_paused_block
+
         execution_status = str(report_summary.get('execution_status') or '').strip().lower()
         execution_failed = main._is_execution_failure(execution_status, report_summary.get('no_op_reason'))
         if (
             execution_failed
             and execution_status == 'blocked'
-            and control_decision is not None
-            and control_decision.ok
-            and control_decision.found
-            and control_decision.reason == 'control_plane_paused'
-            and not report.get('errors')
-            and not report_summary.get('orders_submitted_count')
+            and is_clean_control_paused_block(report, report_summary)
         ):
             execution_failed = False
         if execution_failed:

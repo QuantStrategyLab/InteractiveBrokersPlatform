@@ -37,6 +37,40 @@ def with_run(report, function, *args, **kwargs):
         _RUN.reset(token)
 
 
+def is_clean_control_paused_block(report, execution=None, *, attention=False):
+    """Return True only for clean Console-paused dry-run blocks without errors/auth/attention."""
+    from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
+
+    if attention or not is_control_plane_paused_report(report):
+        return False
+    if not isinstance(report, Mapping) or report.get("errors"):
+        return False
+    error_summary = report.get("error_summary")
+    if isinstance(error_summary, Mapping) and error_summary.get("errors"):
+        return False
+    summary = execution if isinstance(execution, Mapping) else report.get("summary")
+    if summary is None:
+        summary = {}
+    if not isinstance(summary, Mapping):
+        return False
+    return not any(
+        summary.get(key)
+        for key in (
+            "error",
+            "errors",
+            "auth_expired",
+            "orders_submitted_count",
+            "orders_submitted",
+            "orders_pending_count",
+            "broker_submission_done",
+            "notification_attention_reason_codes",
+            "outcome_unknown",
+            "submission_halted",
+            "reconciliation_required",
+        )
+    )
+
+
 def attention_run_context(*, execution=None, report=None):
     """Extract validated run timestamp and HTTPS run link from active run context."""
     from quant_platform_kit.risk.attention_notify import extract_attention_run_context
@@ -664,15 +698,7 @@ def publish_cycle(publisher, *, notification, execution, attention=False, heartb
 
     dry_run = report.get("dry_run") is True
     kind = _kind(execution, dry_run=dry_run)
-    if (
-        kind == "blocked_run"
-        and is_control_plane_paused_report(report)
-        and not attention
-        and not report.get("errors")
-        and not execution.get("error")
-        and not execution.get("errors")
-        and not execution.get("auth_expired")
-    ):
+    if kind == "blocked_run" and is_clean_control_paused_block(report, execution, attention=attention):
         kind = "routine_cycle"
     facts = digest_evidence(execution, dry_run=dry_run)
     if kind in {"order_submitted", "fill"} and facts.get("routine") is not True:
@@ -1077,11 +1103,7 @@ def persist_archived_reports(reports, env, *, now=None):
             kind = "real_error"
         elif not valid_facts:
             kind = "receipt_unacceptable"
-        elif (
-            kind == "blocked_run"
-            and is_control_plane_paused_report(report)
-            and not report.get("errors")
-        ):
+        elif kind == "blocked_run" and is_clean_control_paused_block(report):
             kind = "routine_cycle"
         reason = kind
         reason_code = str(summary.get("no_op_reason") or "").split(":", 1)[0]

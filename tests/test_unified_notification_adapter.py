@@ -857,3 +857,139 @@ def test_control_plane_paused_alert_stays_alert_not_paused(routing):
     row = next(iter(routing[1].rows.values()))[1]["runs"][0]
     assert row["status"] == "alert"
     assert row.get("reason_code") != "paused"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["auth_expired", "summary_errors", "attention_codes", "orders_submitted", "live_run"],
+)
+def test_control_plane_paused_archive_bridge_fails_closed_on_faults(routing, mutation):
+    import os
+    payload = healthy_receipt_report()
+    payload.update(run_id=f"paused-fault-{mutation}", dry_run=(mutation != "live_run"), diagnostics=_paused_diagnostics())
+    payload["summary"]["notification_digest"]["dry_run"] = payload["dry_run"]
+    payload["summary"]["notification_digest"]["routine"] = False
+    payload["summary"]["execution_status"] = "blocked"
+    payload["summary"]["no_op_reason"] = "rejected:risk_gate"
+    if mutation == "auth_expired":
+        payload["summary"]["auth_expired"] = True
+    elif mutation == "summary_errors":
+        payload["summary"]["errors"] = ["synthetic_failure"]
+    elif mutation == "attention_codes":
+        payload["summary"]["notification_attention_reason_codes"] = ["synthetic_attention"]
+    elif mutation == "orders_submitted":
+        payload["summary"]["orders_submitted_count"] = 1
+    env = {**os.environ, "RUNTIME_TARGET_ENABLED": "true"}
+    res = adapter.persist_archived_reports([payload], env, now=NOW + timedelta(minutes=1))
+    assert res["uploaded"] is True
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["status"] == "alert"
+    assert row.get("reason_code") != "paused"
+
+
+@pytest.mark.parametrize(
+    ("is_paused", "summary_extra", "expected_status", "expect_blocked_error"),
+    [
+        (True, {}, "ok", False),
+        (False, {}, "error", True),
+        (True, {"auth_expired": True}, "error", True),
+        (True, {"orders_submitted_count": 1}, "error", True),
+        (True, {"errors": ["synthetic_error"]}, "error", True),
+        (True, {"notification_attention_reason_codes": ["synthetic_attention"]}, "error", True),
+    ],
+)
+def test_handle_request_paused_blocked_suppression_and_fail_closed(
+    monkeypatch, is_paused, summary_extra, expected_status, expect_blocked_error
+):
+    from interactive_brokers_platform import http_routes
+    from interactive_brokers_platform.application.runtime_control_client import RuntimeControlDecision
+
+    class _Lock:
+        def acquire(self, blocking=False):
+            return True
+        def release(self):
+            return None
+
+    appended_errors = []
+    finalized = []
+    decision = RuntimeControlDecision(
+        configured=True, ok=True, found=True,
+        observation_role="paused" if is_paused else "active",
+        execution_mode="paused" if is_paused else "live",
+        strategy_profile=TARGET["strategy_profile"],
+        trading_enabled=not is_paused,
+        risk_tier=None, revision=1,
+        reason="control_plane_paused" if is_paused else "control_plane_active",
+    )
+    summary = {
+        "execution_status": "blocked",
+        "no_op_reason": "rejected:risk_gate",
+        "orders_submitted_count": 0,
+        "orders_pending_count": 0,
+        **summary_extra,
+    }
+    cycle_result = SimpleNamespace(
+        result="blocked",
+        execution_summary=dict(summary),
+        reconciliation_record={},
+        signal_metadata={},
+        target_weights={},
+        reconciliation_record_path=None,
+    )
+    fake_main = SimpleNamespace(
+        request=SimpleNamespace(method="POST"),
+        RUNTIME_SETTINGS=SimpleNamespace(runtime_target_enabled=True),
+        ACCOUNT_GROUP="synthetic-acct",
+        SERVICE_NAME="synthetic-service",
+        STRATEGY_PROFILE=TARGET["strategy_profile"],
+        MARKET="US",
+        MARKET_CALENDAR="NYSE",
+        MARKET_TIMEZONE="America/New_York",
+        STRATEGY_RUN_LOCK=_Lock(),
+        os=SimpleNamespace(getenv=lambda k, d=None: "true" if k == "IBKR_FORCE_RUN" else d),
+        build_request_log_context=lambda: object(),
+        build_execution_report=lambda _ctx, dry_run_only_override=None: {
+            "run_id": "route-paused-test",
+            "dry_run": bool(dry_run_only_override),
+            "errors": [],
+            "diagnostics": {},
+            "summary": {},
+        },
+        signal_provenance=SimpleNamespace(reset=lambda: None, snapshot=lambda: None),
+        load_strategy_plugin_signals=lambda: ((), None),
+        attach_strategy_plugin_report=lambda *_a, **_kw: None,
+        log_runtime_event=lambda *_a, **_kw: None,
+        is_market_open_now=lambda **_kw: True,
+        dca_execution_unsupported_reason=lambda *_a, **_kw: None,
+        IBKR_FRACTIONAL_EQUITY_API_UNSUPPORTED_SKIP_REASON="fractional",
+        publish_strategy_plugin_alerts=lambda *_a, **_kw: None,
+        with_notification_run=lambda _rep, fn, **_kw: fn(),
+        run_strategy_core=lambda **_kw: cycle_result,
+        coerce_strategy_cycle_result=lambda res: res,
+        build_signal_snapshot=lambda **_kw: {},
+        _has_signal_snapshot_details=lambda *_a, **_kw: False,
+        _build_cycle_report_summary=lambda *_a, **_kw: dict(summary),
+        _build_notification_delivery_log_for_report=lambda **_kw: None,
+        _build_notification_delivery_summary=lambda *_a, **_kw: None,
+        _is_execution_failure=lambda status, _reason: status == "blocked",
+        append_runtime_report_error=lambda rep, **kw: appended_errors.append(kw) or rep["errors"].append(kw),
+        attach_cycle_execution_receipt=lambda *_a, **_kw: None,
+        finalize_runtime_report=lambda rep, **kw: finalized.append(kw["status"]) or rep.update(kw),
+        attach_signal_data_provenance=lambda *_a, **_kw: None,
+        persist_execution_report=lambda *_a, **_kw: "gs://synthetic/report.json",
+        attach_terminal_fallback_execution_receipt=lambda *_a, **_kw: None,
+        RuntimeDeadlineExceeded=RuntimeError,
+        IBKRGatewayUnavailableError=RuntimeError,
+        IBKRTradingPermissionError=RuntimeError,
+        IBKRPortfolioSnapshotUnavailableError=RuntimeError,
+    )
+    monkeypatch.setattr(http_routes, "main", fake_main)
+    monkeypatch.setattr(
+        http_routes,
+        "_apply_runtime_control_gate",
+        lambda *_a, **_kw: (True if is_paused else None, decision),
+    )
+    _body, code = http_routes._handle_request(persist_report=False)
+    assert code == 200
+    assert finalized == [expected_status]
+    assert bool(appended_errors) is expect_blocked_error
