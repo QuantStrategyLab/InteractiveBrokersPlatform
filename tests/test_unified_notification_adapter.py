@@ -861,7 +861,20 @@ def test_control_plane_paused_alert_stays_alert_not_paused(routing):
 
 @pytest.mark.parametrize(
     "mutation",
-    ["auth_expired", "summary_errors", "attention_codes", "orders_submitted", "live_run"],
+    [
+        "auth_expired",
+        "summary_errors",
+        "attention_codes",
+        "orders_submitted_count",
+        "orders_submitted",
+        "orders_pending_count",
+        "broker_submission_done",
+        "outcome_unknown",
+        "submission_halted",
+        "reconciliation_required",
+        "unrelated_reason",
+        "live_run",
+    ],
 )
 def test_control_plane_paused_archive_bridge_fails_closed_on_faults(routing, mutation):
     import os
@@ -870,15 +883,29 @@ def test_control_plane_paused_archive_bridge_fails_closed_on_faults(routing, mut
     payload["summary"]["notification_digest"]["dry_run"] = payload["dry_run"]
     payload["summary"]["notification_digest"]["routine"] = False
     payload["summary"]["execution_status"] = "blocked"
-    payload["summary"]["no_op_reason"] = "rejected:risk_gate"
+    payload["summary"]["no_op_reason"] = (
+        "unrelated_block_reason" if mutation == "unrelated_reason" else "rejected:risk_gate"
+    )
     if mutation == "auth_expired":
         payload["summary"]["auth_expired"] = True
     elif mutation == "summary_errors":
         payload["summary"]["errors"] = ["synthetic_failure"]
     elif mutation == "attention_codes":
         payload["summary"]["notification_attention_reason_codes"] = ["synthetic_attention"]
-    elif mutation == "orders_submitted":
+    elif mutation == "orders_submitted_count":
         payload["summary"]["orders_submitted_count"] = 1
+    elif mutation == "orders_submitted":
+        payload["summary"]["orders_submitted"] = [{"status": "submitted"}]
+    elif mutation == "orders_pending_count":
+        payload["summary"]["orders_pending_count"] = 1
+    elif mutation == "broker_submission_done":
+        payload["summary"]["broker_submission_done"] = True
+    elif mutation == "outcome_unknown":
+        payload["summary"]["outcome_unknown"] = True
+    elif mutation == "submission_halted":
+        payload["summary"]["submission_halted"] = True
+    elif mutation == "reconciliation_required":
+        payload["summary"]["reconciliation_required"] = True
     env = {**os.environ, "RUNTIME_TARGET_ENABLED": "true"}
     res = adapter.persist_archived_reports([payload], env, now=NOW + timedelta(minutes=1))
     assert res["uploaded"] is True
@@ -891,9 +918,17 @@ def test_control_plane_paused_archive_bridge_fails_closed_on_faults(routing, mut
     ("is_paused", "summary_extra", "expected_status", "expect_blocked_error"),
     [
         (True, {}, "ok", False),
+        (True, {"no_op_reason": "rejected:runtime_risk_limits"}, "ok", False),
         (False, {}, "error", True),
+        (True, {"no_op_reason": "unrelated_block_reason"}, "error", True),
         (True, {"auth_expired": True}, "error", True),
         (True, {"orders_submitted_count": 1}, "error", True),
+        (True, {"orders_submitted": [{"status": "submitted"}]}, "error", True),
+        (True, {"orders_pending_count": 1}, "error", True),
+        (True, {"broker_submission_done": True}, "error", True),
+        (True, {"outcome_unknown": True}, "error", True),
+        (True, {"submission_halted": True}, "error", True),
+        (True, {"reconciliation_required": True}, "error", True),
         (True, {"errors": ["synthetic_error"]}, "error", True),
         (True, {"notification_attention_reason_codes": ["synthetic_attention"]}, "error", True),
     ],

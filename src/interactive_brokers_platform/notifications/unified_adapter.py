@@ -37,13 +37,20 @@ def with_run(report, function, *args, **kwargs):
         _RUN.reset(token)
 
 
+_CLEAN_PAUSED_BLOCK_REASONS = frozenset({
+    "control_plane_paused",
+    "rejected:risk_gate",
+    "rejected:runtime_risk_limits",
+})
+
+
 def is_clean_control_paused_block(report, execution=None, *, attention=False):
-    """Return True only for clean Console-paused dry-run blocks without errors/auth/attention."""
+    """Return True only for clean Console-paused dry-run blocks with allowlisted reasons."""
     from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
 
-    if attention or not is_control_plane_paused_report(report):
+    if attention or not isinstance(report, Mapping) or report.get("errors"):
         return False
-    if not isinstance(report, Mapping) or report.get("errors"):
+    if not is_control_plane_paused_report(report):
         return False
     error_summary = report.get("error_summary")
     if isinstance(error_summary, Mapping) and error_summary.get("errors"):
@@ -52,6 +59,9 @@ def is_clean_control_paused_block(report, execution=None, *, attention=False):
     if summary is None:
         summary = {}
     if not isinstance(summary, Mapping):
+        return False
+    reason = str(summary.get("no_op_reason") or "").strip().lower()
+    if reason not in _CLEAN_PAUSED_BLOCK_REASONS:
         return False
     return not any(
         summary.get(key)
