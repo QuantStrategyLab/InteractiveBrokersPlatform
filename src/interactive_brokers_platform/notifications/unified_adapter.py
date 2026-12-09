@@ -13,6 +13,11 @@ from quant_platform_kit.notifications.unified_contract import (
     CandidatePersistenceError, IncidentTracker, NotificationEvent,
     effective_notification_mode, route_notification_event, unified_notification_enabled,
 )
+from quant_platform_kit.notifications.ordered_store import (
+    OrderedMarkerStore as _QPKOrderedMarkerStore,
+    StaleObservation,
+    independent_sender_receipt as _qpk_independent_sender_receipt,
+)
 from quant_platform_kit.common.operational_notification_localization import resolve_operational_notification_locale
 
 FLAG = "IBKR_UNIFIED_NOTIFICATION_ENABLED"
@@ -37,7 +42,7 @@ def with_run(report, function, *args, **kwargs):
         _RUN.reset(token)
 
 
-_CLEAN_PAUSED_BLOCK_REASONS = frozenset({"control_plane_paused"})
+_CLEAN_PAUSED_BLOCK_REASONS = frozenset({"control_plane_paused", "control_plane_snapshot_only"})
 
 
 def is_explicit_control_plane_pause(decision) -> bool:
@@ -464,33 +469,25 @@ def _with_routine_observations(fact, report):
     return {**fact, "routine_observation_counts": counts} if counts is not None else fact
 
 
-class OrderedMarkerStore:
+class OrderedMarkerStore(_QPKOrderedMarkerStore):
     """Reject late observations rather than falsely establishing recovery."""
+
     def __init__(self, store, observed_at):
-        self.store, self.observed_at = store, observed_at.isoformat()
-    def read(self, key):
-        version, value = self.store.read(key)
-        if value and value.get("observed_at") and datetime.fromisoformat(value["observed_at"]) > datetime.fromisoformat(self.observed_at):
-            raise RuntimeError("notification_incident_observation_stale")
-        return version, value
-    def compare_and_set(self, key, version, value):
-        return self.store.compare_and_set(key, version, {**value, "observed_at": self.observed_at})
+        super().__init__(store, observed_at, stale_message="notification_incident_observation_stale")
 
 
 def _independent_sender_receipt(receipt, decision, event):
     """Keep opaque provider IDs; local reservation/event IDs are not receipts."""
-    if not isinstance(receipt, str) or not receipt.strip():
-        return None
-    normalized = receipt.strip().casefold()
-    namespaces = normalized.replace("/", ":").split(":")
-    if any(part.strip().replace("_", "-") == "transport-ack" for part in namespaces):
+    candidate = _qpk_independent_sender_receipt(receipt)
+    if candidate is None:
         return None
     local_ids = (decision.incident_key, decision.transition_key,
                  event.to_candidate()["dedupe_key"], event.order_execution_digest)
-    # Substring comparison also rejects namespaced IDs and marker object URIs.
-    if any(value and value.casefold() in normalized for value in local_ids):
+    # Keep the stricter IBKR guard: namespaced IDs and marker object URIs must
+    # not become transport receipts just because they are not exact matches.
+    if any(value and value.casefold() in candidate.casefold() for value in local_ids):
         return None
-    return receipt
+    return candidate
 
 
 def immediate_incident(event, send, *, recovered=False, severity=1, store=None):
