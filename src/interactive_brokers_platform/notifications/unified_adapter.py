@@ -37,34 +37,46 @@ def with_run(report, function, *args, **kwargs):
         _RUN.reset(token)
 
 
+def is_clean_control_paused_block(report, execution=None, *, attention=False):
+    """Return True only for clean Console-paused dry-run blocks without errors/auth/attention."""
+    from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
+
+    if attention or not is_control_plane_paused_report(report):
+        return False
+    if not isinstance(report, Mapping) or report.get("errors"):
+        return False
+    error_summary = report.get("error_summary")
+    if isinstance(error_summary, Mapping) and error_summary.get("errors"):
+        return False
+    summary = execution if isinstance(execution, Mapping) else report.get("summary")
+    if summary is None:
+        summary = {}
+    if not isinstance(summary, Mapping):
+        return False
+    return not any(
+        summary.get(key)
+        for key in (
+            "error",
+            "errors",
+            "auth_expired",
+            "orders_submitted_count",
+            "orders_submitted",
+            "orders_pending_count",
+            "broker_submission_done",
+            "notification_attention_reason_codes",
+            "outcome_unknown",
+            "submission_halted",
+            "reconciliation_required",
+        )
+    )
+
+
 def attention_run_context(*, execution=None, report=None):
     """Extract validated run timestamp and HTTPS run link from active run context."""
-    from quant_platform_kit.risk.attention_display import attention_details
+    from quant_platform_kit.risk.attention_notify import extract_attention_run_context
 
-    sources = []
     active_report = report if isinstance(report, Mapping) else _RUN.get()
-    if isinstance(active_report, Mapping):
-        sources.append(active_report)
-    if isinstance(execution, Mapping):
-        sources.append(execution)
-    occurred_at = None
-    for source in sources:
-        value = source.get("started_at") or source.get("occurred_at")
-        if value is not None:
-            occurred_at = value
-            break
-    run_url = None
-    for source in sources:
-        for field in ("console_run_url", "actions_run_url", "cloud_run_url", "strategy_cycle_url", "run_url"):
-            value = source.get(field)
-            if isinstance(value, str):
-                detail = attention_details(locale="en", daily_loss_context=None, occurred_at=None, run_url=value)[-1]
-                if detail.startswith("Run details: https://"):
-                    run_url = value
-                    break
-        if run_url:
-            break
-    return {"occurred_at": occurred_at, "run_url": run_url}
+    return extract_attention_run_context(active_report, execution)
 
 
 class GCSMarkerStore:
@@ -146,7 +158,7 @@ def _snapshot_as_of_stamp(snapshot):
     return stamp if stamp.tzinfo is not None else None
 
 
-def persist_candidate(fact, *, actually_ran=True, dry_run=False, state_store=None, candidate_store=None, env=None,
+def persist_candidate(fact, *, actually_ran=True, dry_run=False, control_paused=False, state_store=None, candidate_store=None, env=None,
                       block_reason=None, settlement=None, account_snapshot=None, account_snapshot_borrowed=False):
     """Persist event/run identity and bridge the existing candidate producer."""
     from interactive_brokers_platform.notifications.digest_candidate_projection import (
@@ -168,6 +180,8 @@ def persist_candidate(fact, *, actually_ran=True, dry_run=False, state_store=Non
     parts = [fact[k] for k in ("platform_id", "opaque_account_uid", "target_id", "strategy_profile", "business_day")]
     key = "candidate-state/" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()
     record = {"event": fact, "actually_ran": actually_ran, "dry_run": dry_run}
+    if control_paused:
+        record["control_paused"] = True
     if settlement is not None:
         record["settlement"] = settlement
     if block_reason:
@@ -186,7 +200,9 @@ def persist_candidate(fact, *, actually_ran=True, dry_run=False, state_store=Non
             count_fields = ("order_count", "fill_count")
             def comparable(v):
                 return {k: x for k, x in v["event"].items() if k not in ("occurred_at", "routine_observation_counts", *count_fields)}
-            if comparable(prior) != comparable(record) or prior.get("dry_run") != dry_run:
+            if (comparable(prior) != comparable(record)
+                    or prior.get("dry_run") != dry_run
+                    or bool(prior.get("control_paused")) != bool(control_paused)):
                 record = {**prior, "conflict": True}
             else:
                 merged = dict(prior["event"])
@@ -678,8 +694,12 @@ def publish_cycle(publisher, *, notification, execution, attention=False, heartb
             summary = report.setdefault("summary", {})
             if isinstance(summary, dict):
                 summary["notification_error"] = "notification_incident_marker_unavailable"
+    from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
+
     dry_run = report.get("dry_run") is True
     kind = _kind(execution, dry_run=dry_run)
+    if kind == "blocked_run" and is_clean_control_paused_block(report, execution, attention=attention):
+        kind = "routine_cycle"
     facts = digest_evidence(execution, dry_run=dry_run)
     if kind in {"order_submitted", "fill"} and facts.get("routine") is not True:
         kind = "order_status_unknown"
@@ -727,10 +747,16 @@ def publish_cycle(publisher, *, notification, execution, attention=False, heartb
         return publisher.publish(notification)
     def immediate():
         return send_incident(event, tracked_send, family="cycle")
+    control_paused = is_control_plane_paused_report(report) and kind == "routine_cycle"
     try:
         result = route_notification_event(
             event, env=os.environ, flag_key=FLAG,
-            persist_candidate=lambda fact: _checked_candidate(_with_routine_observations(fact, report), actually_ran=True, dry_run=dry_run),
+            persist_candidate=lambda fact: _checked_candidate(
+                _with_routine_observations(fact, report),
+                actually_ran=True,
+                dry_run=dry_run,
+                control_paused=control_paused,
+            ),
             legacy=tracked_send, immediate=immediate,
         )
     except CandidatePersistenceError:
@@ -903,11 +929,14 @@ def publish_monitor(*, kind, send, report=None, target=None, now=None, family="r
         except Exception:
             print("notification_monitor_marker_unavailable", flush=True)
             return False
+    from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
+
+    monitor_paused = is_control_plane_paused_report(source) and kind in {"routine_cycle", "healthy_heartbeat"}
     try:
         result = route_notification_event(
             event, env=os.environ, flag_key=FLAG,
             persist_candidate=lambda fact: _checked_candidate(_with_routine_observations(fact, source), actually_ran=report is not None,
-                dry_run=source.get("dry_run") is True, env=values),
+                dry_run=source.get("dry_run") is True, control_paused=monitor_paused, env=values),
             legacy=send, immediate=immediate,
         )
     except CandidatePersistenceError:
@@ -1068,10 +1097,14 @@ def persist_archived_reports(reports, env, *, now=None):
         kind = ("order_submitted" if verified_pending_summary(report) or verified_order_summary(report) else
                 _kind({**summary, "errors": (report.get("error_summary") or {}).get("errors") or report.get("errors")}, dry_run=report["dry_run"]))
         valid_facts = facts.get("schema_version") == "qsl.notification_cycle.v1" and facts.get("dry_run") is report["dry_run"]
+        from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
+
         if report["status"] in {"error", "aborted", "failed"}:
             kind = "real_error"
         elif not valid_facts:
             kind = "receipt_unacceptable"
+        elif kind == "blocked_run" and is_clean_control_paused_block(report):
+            kind = "routine_cycle"
         reason = kind
         reason_code = str(summary.get("no_op_reason") or "").split(":", 1)[0]
         if re.fullmatch(r"[a-zA-Z0-9_]{1,100}", reason_code):
@@ -1104,8 +1137,10 @@ def persist_archived_reports(reports, env, *, now=None):
         own_snapshot = _archived_account_snapshot(report, target["account_selector"], stamp, current)
         snapshot = own_snapshot or probe_snapshot
         borrowed = own_snapshot is None and snapshot is not None
+        archived_paused = is_control_plane_paused_report(report) and kind == "routine_cycle"
         if not _checked_candidate(_with_routine_observations(event.to_candidate(), report), env=env, actually_ran=True,
-                                  dry_run=report["dry_run"], block_reason=block_reason, account_snapshot=snapshot,
+                                  dry_run=report["dry_run"], control_paused=archived_paused,
+                                  block_reason=block_reason, account_snapshot=snapshot,
                                   account_snapshot_borrowed=borrowed):
             raise CandidatePersistenceError("notification_candidate_write_unconfirmed")
     return {"status": "projected", "uploaded": bool(exec_reports), "runs": len(exec_reports)}
