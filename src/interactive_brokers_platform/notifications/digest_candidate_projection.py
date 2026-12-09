@@ -235,7 +235,20 @@ def project_notification_events(records: Sequence[Mapping[str, Any]]) -> dict[st
                 "order_submitted" if "order_submitted" in kinds else "executed" if "fill" in kinds else "no_action"
             )
         if business and all(item.get("dry_run") is True for item in business):
-            row["execution_mode"] = "dry_run"
+            if not alert and all(item.get("control_paused") is True for item in business):
+                row.update(
+                    actually_ran=False,
+                    cycle_count=0,
+                    status="ok",
+                    order_count=None,
+                    fill_count=None,
+                    field_status={"cycle_count": "known", "order_count": "unknown", "fill_count": "unknown"},
+                    execution_status="not_run",
+                    reason_code="paused",
+                    notification_events=[],
+                )
+            else:
+                row["execution_mode"] = "dry_run"
         if any("settlement" in item for item in items):
             from interactive_brokers_platform.application.settlement_reporting import project_settlement_rows
 

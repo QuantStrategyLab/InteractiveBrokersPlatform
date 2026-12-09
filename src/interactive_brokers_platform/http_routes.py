@@ -526,8 +526,16 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         notification_delivery_summary = main._build_notification_delivery_summary(notification_delivery_events)
         if notification_delivery_summary:
             report_summary['notification_delivery_summary'] = notification_delivery_summary
+        from interactive_brokers_platform.notifications.unified_adapter import is_clean_control_paused_block
+
         execution_status = str(report_summary.get('execution_status') or '').strip().lower()
         execution_failed = main._is_execution_failure(execution_status, report_summary.get('no_op_reason'))
+        if (
+            execution_failed
+            and execution_status == 'blocked'
+            and is_clean_control_paused_block(report, report_summary)
+        ):
+            execution_failed = False
         if execution_failed:
             main.append_runtime_report_error(report, stage='strategy_execution', message=f"Strategy execution status is {execution_status}; reason={report_summary.get('no_op_reason') or 'unspecified'}", error_type='StrategyExecutionBlocked', failure_category='strategy_execution_blocked')
         report_diagnostics = {'result': cycle_result.result, 'price_source_mode': execution_summary.get('price_source_mode') or reconciliation_record.get('price_source_mode'), 'snapshot_price_fallback_symbols': execution_summary.get('snapshot_price_fallback_symbols') or reconciliation_record.get('snapshot_price_fallback_symbols') or [], **({'signal_snapshot': signal_snapshot} if has_signal_snapshot else {})}
