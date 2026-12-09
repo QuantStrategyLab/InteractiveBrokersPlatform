@@ -1140,6 +1140,7 @@ def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(ro
 def test_handle_request_paused_early_exit_alerts_when_candidate_unconfirmed(routing, monkeypatch):
     from interactive_brokers_platform import http_routes
     from interactive_brokers_platform.application.runtime_control_client import RuntimeControlDecision
+    from quant_platform_kit.common.execution_receipts import build_execution_receipt
 
     routing[1].ack = False
     paused_decision = RuntimeControlDecision(
@@ -1162,14 +1163,28 @@ def test_handle_request_paused_early_exit_alerts_when_candidate_unconfirmed(rout
             "runtime_target": deepcopy(TARGET),
             "run_id": "paused-unconfirmed-run",
             "started_at": NOW.isoformat(),
+            "finished_at": (NOW + timedelta(seconds=1)).isoformat(),
             "dry_run": bool(dry_run_only_override),
             "errors": [],
             "diagnostics": {},
             "summary": {},
         },
         signal_provenance=SimpleNamespace(reset=lambda: None, snapshot=lambda: None),
-        attach_cycle_execution_receipt=lambda *_a, **_kw: None,
-        finalize_runtime_report=lambda rep, **kw: rep.update(status=kw["status"], summary=kw["summary"]),
+        attach_cycle_execution_receipt=lambda rep, _summary, _rec, execution_failed=False: rep.update(
+            execution_receipt=build_execution_receipt(
+                platform="ibkr",
+                strategy_profile=TARGET["strategy_profile"],
+                strategy_revision="a" * 40,
+                execution_mode="paper",
+                outcome="no_action",
+                observed_at=NOW,
+            )
+        ),
+        finalize_runtime_report=lambda rep, **kw: rep.update(
+            status=kw["status"],
+            summary=kw["summary"],
+            diagnostics={**(rep.get("diagnostics") or {}), **(kw.get("diagnostics") or {})},
+        ),
         log_runtime_event=lambda *_a, **_kw: None,
         attach_signal_data_provenance=lambda *_a, **_kw: None,
         attach_terminal_fallback_execution_receipt=lambda *_a, **_kw: None,
@@ -1184,6 +1199,7 @@ def test_handle_request_paused_early_exit_alerts_when_candidate_unconfirmed(rout
     monkeypatch.setattr(http_routes, "_apply_runtime_control_gate", lambda *_a, **_kw: (True, paused_decision))
     body, code = http_routes._handle_request(persist_report=False)
     assert (body, code) == ("Control Plane Paused", 200)
+    assert len(routing[1].writes) == 1  # Confirms alert came from ack=False write failure, not skipped qualification
     assert len(sent_alerts) == 1
     assert "汇总候选写入未确认" in sent_alerts[0]
 
@@ -1191,9 +1207,13 @@ def test_handle_request_paused_early_exit_alerts_when_candidate_unconfirmed(rout
 @pytest.mark.parametrize(
     ("override", "decision_kwargs"),
     [
-        (True, None),  # explicit /dry-run drill must still run strategy
-        (None, {"ok": False, "found": False, "reason": "control_plane_unreachable"}),
-        (None, {"ok": True, "found": False, "reason": "account_not_found_in_control_plane"}),
+        # Explicit /dry-run drill must still run strategy even with a confirmed paused decision
+        (True, {"ok": True, "found": True, "trading_enabled": False, "observation_role": "paused", "reason": "control_plane_paused"}),
+        (None, {"ok": False, "found": False, "trading_enabled": False, "observation_role": "paused", "reason": "control_plane_unreachable"}),
+        (None, {"ok": True, "found": False, "trading_enabled": False, "observation_role": "paused", "reason": "account_not_found_in_control_plane"}),
+        (None, {"ok": True, "found": True, "trading_enabled": True, "observation_role": "paused", "reason": "control_plane_paused"}),
+        (None, {"ok": True, "found": True, "trading_enabled": False, "observation_role": "active", "reason": "control_plane_paused"}),
+        (None, {"ok": True, "found": True, "trading_enabled": False, "observation_role": "paused", "reason": "paused"}),
     ],
 )
 def test_handle_request_does_not_early_exit_on_drill_or_control_errors(monkeypatch, override, decision_kwargs):
@@ -1206,12 +1226,10 @@ def test_handle_request_does_not_early_exit_on_drill_or_control_errors(monkeypat
         def release(self):
             return None
 
-    decision = None if decision_kwargs is None else RuntimeControlDecision(
+    decision = RuntimeControlDecision(
         configured=True,
-        observation_role="paused",
         execution_mode="paused",
         strategy_profile=TARGET["strategy_profile"],
-        trading_enabled=False,
         risk_tier=None,
         revision=1,
         **decision_kwargs,

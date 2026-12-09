@@ -41,16 +41,12 @@ _CLEAN_PAUSED_BLOCK_REASONS = frozenset({"control_plane_paused"})
 
 
 def is_explicit_control_plane_pause(decision) -> bool:
-    """Return True only when Console explicitly confirmed account is paused."""
-    return (
-        decision is not None
-        and getattr(decision, "configured", False) is True
-        and getattr(decision, "ok", False) is True
-        and getattr(decision, "found", False) is True
-        and getattr(decision, "trading_enabled", True) is False
-        and str(getattr(decision, "observation_role", "") or "").strip().lower() == "paused"
-        and str(getattr(decision, "reason", "") or "").strip() == "control_plane_paused"
+    """Delegate explicit Console-pause check to application runtime-control module."""
+    from interactive_brokers_platform.application.runtime_control_client import (
+        is_explicit_control_plane_pause as _is_explicit_pause,
     )
+
+    return _is_explicit_pause(decision)
 
 
 def build_control_plane_paused_summary() -> dict[str, object]:
@@ -91,6 +87,56 @@ def persist_paused_run(report, *, env=None) -> bool:
             env=values,
         )
     )
+
+
+def _paused_candidate_unconfirmed_notice(notify_lang) -> str:
+    zh = resolve_operational_notification_locale(notify_lang) == "zh"
+    return (
+        "⚠️ 汇总候选写入未确认；请检查候选存储及运行记录。"
+        if zh
+        else "⚠️ Digest candidate write unconfirmed; check candidate storage and run records."
+    )
+
+
+def handle_control_plane_paused_run(
+    report,
+    *,
+    log_context,
+    execution_window: str,
+    attach_receipt,
+    finalize_report,
+    log_event,
+    notify_lang,
+    send_message,
+) -> tuple[str, int]:
+    """Finalize and record an explicitly paused /run cycle without executing strategy."""
+    paused_summary = build_control_plane_paused_summary()
+    attach_receipt(report, paused_summary, {}, execution_failed=False)
+    finalize_report(
+        report,
+        status="ok",
+        summary=paused_summary,
+        diagnostics={"result": "control_plane_paused"},
+    )
+    log_event(
+        log_context,
+        "strategy_cycle_paused",
+        message="Strategy execution paused by Console control plane",
+        execution_window=execution_window,
+        execution_status="no_op",
+        no_op_reason="control_plane_paused",
+    )
+    if enabled():
+        try:
+            if not persist_paused_run(report):
+                raise RuntimeError("paused_candidate_unconfirmed")
+        except Exception:
+            print("notification_candidate_write_unconfirmed", flush=True)
+            try:
+                send_message(_paused_candidate_unconfirmed_notice(notify_lang))
+            except Exception:
+                print("notification_candidate_error_delivery_failed", flush=True)
+    return ("Control Plane Paused", 200)
 
 
 def is_clean_control_paused_block(report, execution=None, *, attention=False):

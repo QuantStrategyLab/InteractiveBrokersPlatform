@@ -40,6 +40,19 @@ def apply_runtime_control_gate(
     )
 
 
+def is_explicit_control_plane_pause(decision: RuntimeControlDecision | None) -> bool:
+    """Return True only when Console explicitly confirmed account is paused."""
+    return (
+        isinstance(decision, RuntimeControlDecision)
+        and decision.configured is True
+        and decision.ok is True
+        and decision.found is True
+        and decision.trading_enabled is False
+        and str(decision.observation_role or "").strip().lower() == "paused"
+        and str(decision.reason or "").strip() == "control_plane_paused"
+    )
+
+
 __all__ = [
     "CONTROL_ACCOUNT_ENV",
     "CONTROL_ENDPOINT_ENV",
@@ -54,4 +67,5 @@ __all__ = [
     "apply_runtime_control_gate",
     "fetch_runtime_control_config",
     "is_control_plane_paused_report",
+    "is_explicit_control_plane_pause",
 ]

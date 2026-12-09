@@ -457,26 +457,19 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
     lock_acquired = False
     deadline_exceeded = False
     try:
-        from interactive_brokers_platform.notifications import unified_adapter
-        if requested_dry_run_override is None and unified_adapter.is_explicit_control_plane_pause(control_decision):
-            paused_summary = unified_adapter.build_control_plane_paused_summary()
-            main.attach_cycle_execution_receipt(report, paused_summary, {}, execution_failed=False)
-            main.finalize_runtime_report(report, status='ok', summary=paused_summary, diagnostics={'result': 'control_plane_paused'})
-            main.log_runtime_event(log_context, 'strategy_cycle_paused', message='Strategy execution paused by Console control plane', execution_window=execution_window, execution_status='no_op', no_op_reason='control_plane_paused')
-            if unified_adapter.enabled():
-                try:
-                    if not unified_adapter.persist_paused_run(report):
-                        raise RuntimeError('paused_candidate_unconfirmed')
-                except Exception:
-                    print('notification_candidate_write_unconfirmed', flush=True)
-                    from quant_platform_kit.common.operational_notification_localization import resolve_operational_notification_locale
-                    zh = resolve_operational_notification_locale(main.NOTIFY_LANG) == 'zh'
-                    notice = '⚠️ 汇总候选写入未确认；请检查候选存储及运行记录。' if zh else '⚠️ Digest candidate write unconfirmed; check candidate storage and run records.'
-                    try:
-                        main.send_tg_message(notice)
-                    except Exception:
-                        print('notification_candidate_error_delivery_failed', flush=True)
-            return ('Control Plane Paused', 200)
+        from interactive_brokers_platform.application.runtime_control_client import is_explicit_control_plane_pause
+        if requested_dry_run_override is None and is_explicit_control_plane_pause(control_decision):
+            from interactive_brokers_platform.notifications.unified_adapter import handle_control_plane_paused_run
+            return handle_control_plane_paused_run(
+                report,
+                log_context=log_context,
+                execution_window=execution_window,
+                attach_receipt=main.attach_cycle_execution_receipt,
+                finalize_report=main.finalize_runtime_report,
+                log_event=main.log_runtime_event,
+                notify_lang=main.NOTIFY_LANG,
+                send_message=main.send_tg_message,
+            )
         strategy_plugin_signals, strategy_plugin_error = main.load_strategy_plugin_signals()
         main.attach_strategy_plugin_report(report, signals=strategy_plugin_signals, error=strategy_plugin_error)
         if not strategy_plugin_error:
