@@ -444,6 +444,7 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
         return (f'{response_body} - use POST to run {dry_run_label}', 200)
     if dry_run_only_override is None and (not getattr(main.RUNTIME_SETTINGS, 'runtime_target_enabled', True)):
         return ('Runtime Target Disabled', 200)
+    requested_dry_run_override = dry_run_only_override
     dry_run_only_override, control_decision = _apply_runtime_control_gate(dry_run_only_override)
     log_context = main.build_request_log_context()
     report = main.build_execution_report(log_context, dry_run_only_override=dry_run_only_override)
@@ -456,6 +457,19 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
     lock_acquired = False
     deadline_exceeded = False
     try:
+        from interactive_brokers_platform.application.runtime_control_client import is_explicit_control_plane_pause
+        if requested_dry_run_override is None and is_explicit_control_plane_pause(control_decision):
+            from interactive_brokers_platform.notifications.unified_adapter import handle_control_plane_paused_run
+            return handle_control_plane_paused_run(
+                report,
+                log_context=log_context,
+                execution_window=execution_window,
+                attach_receipt=main.attach_cycle_execution_receipt,
+                finalize_report=main.finalize_runtime_report,
+                log_event=main.log_runtime_event,
+                notify_lang=main.NOTIFY_LANG,
+                send_message=main.send_tg_message,
+            )
         strategy_plugin_signals, strategy_plugin_error = main.load_strategy_plugin_signals()
         main.attach_strategy_plugin_report(report, signals=strategy_plugin_signals, error=strategy_plugin_error)
         if not strategy_plugin_error:

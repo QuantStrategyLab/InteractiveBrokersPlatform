@@ -1040,7 +1040,257 @@ def test_handle_request_paused_blocked_suppression_and_fail_closed(
         "_apply_runtime_control_gate",
         lambda *_a, **_kw: (True if is_paused else None, decision),
     )
-    _body, code = http_routes._handle_request(persist_report=False)
+    _body, code = http_routes._handle_request(dry_run_only_override=False, persist_report=False)
     assert code == 200
     assert finalized == [expected_status]
     assert bool(appended_errors) is expect_blocked_error
+
+
+def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(routing, monkeypatch):
+    from interactive_brokers_platform import http_routes
+    from interactive_brokers_platform.application.runtime_control_client import RuntimeControlDecision
+    from quant_platform_kit.common.execution_receipts import build_execution_receipt
+    from scripts import execution_report_heartbeat as heartbeat
+
+    paused_decision = RuntimeControlDecision(
+        configured=True, ok=True, found=True,
+        observation_role="paused", execution_mode="paused",
+        strategy_profile=TARGET["strategy_profile"], trading_enabled=False,
+        risk_tier=None, revision=1, reason="control_plane_paused",
+    )
+    persisted_reports = []
+    sent_alerts = []
+    fake_main = SimpleNamespace(
+        request=SimpleNamespace(method="POST"),
+        RUNTIME_SETTINGS=SimpleNamespace(runtime_target_enabled=True),
+        ACCOUNT_GROUP="synthetic-acct",
+        SERVICE_NAME=TARGET["service_name"],
+        STRATEGY_PROFILE=TARGET["strategy_profile"],
+        NOTIFY_LANG="zh",
+        build_request_log_context=lambda: object(),
+        build_execution_report=lambda _ctx, dry_run_only_override=None: {
+            "schema_version": "runtime_report.v1",
+            "platform": "ibkr",
+            "strategy_profile": TARGET["strategy_profile"],
+            "service_name": TARGET["service_name"],
+            "runtime_target": deepcopy(TARGET),
+            "run_id": "paused-early-exit-run",
+            "started_at": NOW.isoformat(),
+            "finished_at": (NOW + timedelta(seconds=1)).isoformat(),
+            "dry_run": bool(dry_run_only_override),
+            "errors": [],
+            "diagnostics": {},
+            "summary": {},
+        },
+        signal_provenance=SimpleNamespace(reset=lambda: None, snapshot=lambda: None),
+        attach_cycle_execution_receipt=lambda rep, _summary, _rec, execution_failed=False: rep.update(
+            execution_receipt=build_execution_receipt(
+                platform="ibkr",
+                strategy_profile=TARGET["strategy_profile"],
+                strategy_revision="a" * 40,
+                execution_mode="paper",
+                outcome="no_action",
+                observed_at=NOW,
+            )
+        ),
+        finalize_runtime_report=lambda rep, **kw: rep.update(
+            status=kw["status"],
+            summary=kw["summary"],
+            diagnostics={**(rep.get("diagnostics") or {}), **(kw.get("diagnostics") or {})},
+        ),
+        log_runtime_event=lambda *_a, **_kw: None,
+        attach_signal_data_provenance=lambda *_a, **_kw: None,
+        attach_terminal_fallback_execution_receipt=lambda *_a, **_kw: None,
+        persist_execution_report=lambda rep, **_kw: persisted_reports.append(deepcopy(rep)) or "gs://example-bucket/report.json",
+        send_tg_message=lambda msg: sent_alerts.append(msg) or True,
+        load_strategy_plugin_signals=lambda: pytest.fail("paused early exit must not load plugins"),
+        run_strategy_core=lambda **_kw: pytest.fail("paused early exit must not run strategy"),
+        RuntimeDeadlineExceeded=RuntimeError,
+        IBKRGatewayUnavailableError=RuntimeError,
+        IBKRTradingPermissionError=RuntimeError,
+        IBKRPortfolioSnapshotUnavailableError=RuntimeError,
+    )
+    monkeypatch.setattr(http_routes, "main", fake_main)
+    monkeypatch.setattr(
+        http_routes,
+        "_apply_runtime_control_gate",
+        lambda *_a, **_kw: (True, paused_decision),
+    )
+    body, code = http_routes._handle_request(persist_report=True)
+    assert (body, code) == ("Control Plane Paused", 200)
+    assert sent_alerts == []
+    assert len(persisted_reports) == 1
+    rep = persisted_reports[0]
+    assert rep["status"] == "ok"
+    assert rep["dry_run"] is True
+    assert rep["summary"]["execution_status"] == "no_op"
+    assert rep["summary"]["no_op_reason"] == "control_plane_paused"
+    # Candidate persisted canonically as paused
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["actually_ran"] is False
+    assert row["status"] == "ok"
+    assert row["execution_status"] == "not_run"
+    assert row["reason_code"] == "paused"
+    assert row["notification_events"] == []
+    # Heartbeat accepts and quiets the paused report without alerts
+    assert heartbeat._is_accepted_report(rep)[0] is True
+    assert heartbeat._is_quiet_report(rep, now=NOW + timedelta(minutes=1)) is True
+
+
+def test_handle_request_paused_early_exit_alerts_when_candidate_unconfirmed(routing, monkeypatch):
+    from interactive_brokers_platform import http_routes
+    from interactive_brokers_platform.application.runtime_control_client import RuntimeControlDecision
+    from quant_platform_kit.common.execution_receipts import build_execution_receipt
+
+    routing[1].ack = False
+    paused_decision = RuntimeControlDecision(
+        configured=True, ok=True, found=True,
+        observation_role="paused", execution_mode="paused",
+        strategy_profile=TARGET["strategy_profile"], trading_enabled=False,
+        risk_tier=None, revision=1, reason="control_plane_paused",
+    )
+    sent_alerts = []
+    fake_main = SimpleNamespace(
+        request=SimpleNamespace(method="POST"),
+        RUNTIME_SETTINGS=SimpleNamespace(runtime_target_enabled=True),
+        NOTIFY_LANG="zh",
+        build_request_log_context=lambda: object(),
+        build_execution_report=lambda _ctx, dry_run_only_override=None: {
+            "schema_version": "runtime_report.v1",
+            "platform": "ibkr",
+            "strategy_profile": TARGET["strategy_profile"],
+            "service_name": TARGET["service_name"],
+            "runtime_target": deepcopy(TARGET),
+            "run_id": "paused-unconfirmed-run",
+            "started_at": NOW.isoformat(),
+            "finished_at": (NOW + timedelta(seconds=1)).isoformat(),
+            "dry_run": bool(dry_run_only_override),
+            "errors": [],
+            "diagnostics": {},
+            "summary": {},
+        },
+        signal_provenance=SimpleNamespace(reset=lambda: None, snapshot=lambda: None),
+        attach_cycle_execution_receipt=lambda rep, _summary, _rec, execution_failed=False: rep.update(
+            execution_receipt=build_execution_receipt(
+                platform="ibkr",
+                strategy_profile=TARGET["strategy_profile"],
+                strategy_revision="a" * 40,
+                execution_mode="paper",
+                outcome="no_action",
+                observed_at=NOW,
+            )
+        ),
+        finalize_runtime_report=lambda rep, **kw: rep.update(
+            status=kw["status"],
+            summary=kw["summary"],
+            diagnostics={**(rep.get("diagnostics") or {}), **(kw.get("diagnostics") or {})},
+        ),
+        log_runtime_event=lambda *_a, **_kw: None,
+        attach_signal_data_provenance=lambda *_a, **_kw: None,
+        attach_terminal_fallback_execution_receipt=lambda *_a, **_kw: None,
+        send_tg_message=lambda msg: sent_alerts.append(msg) or True,
+        run_strategy_core=lambda **_kw: pytest.fail("paused early exit must not run strategy"),
+        RuntimeDeadlineExceeded=RuntimeError,
+        IBKRGatewayUnavailableError=RuntimeError,
+        IBKRTradingPermissionError=RuntimeError,
+        IBKRPortfolioSnapshotUnavailableError=RuntimeError,
+    )
+    monkeypatch.setattr(http_routes, "main", fake_main)
+    monkeypatch.setattr(http_routes, "_apply_runtime_control_gate", lambda *_a, **_kw: (True, paused_decision))
+    body, code = http_routes._handle_request(persist_report=False)
+    assert (body, code) == ("Control Plane Paused", 200)
+    assert len(routing[1].writes) == 1  # Confirms alert came from ack=False write failure, not skipped qualification
+    assert len(sent_alerts) == 1
+    assert "汇总候选写入未确认" in sent_alerts[0]
+
+
+@pytest.mark.parametrize(
+    ("override", "decision_kwargs"),
+    [
+        # Explicit /dry-run drill must still run strategy even with a confirmed paused decision
+        (True, {"ok": True, "found": True, "trading_enabled": False, "observation_role": "paused", "reason": "control_plane_paused"}),
+        (None, {"ok": False, "found": False, "trading_enabled": False, "observation_role": "paused", "reason": "control_plane_unreachable"}),
+        (None, {"ok": True, "found": False, "trading_enabled": False, "observation_role": "paused", "reason": "account_not_found_in_control_plane"}),
+        (None, {"ok": True, "found": True, "trading_enabled": True, "observation_role": "paused", "reason": "control_plane_paused"}),
+        (None, {"ok": True, "found": True, "trading_enabled": False, "observation_role": "active", "reason": "control_plane_paused"}),
+        (None, {"ok": True, "found": True, "trading_enabled": False, "observation_role": "paused", "reason": "paused"}),
+    ],
+)
+def test_handle_request_does_not_early_exit_on_drill_or_control_errors(monkeypatch, override, decision_kwargs):
+    from interactive_brokers_platform import http_routes
+    from interactive_brokers_platform.application.runtime_control_client import RuntimeControlDecision
+
+    class _Lock:
+        def acquire(self, blocking=False):
+            return True
+        def release(self):
+            return None
+
+    decision = RuntimeControlDecision(
+        configured=True,
+        execution_mode="paused",
+        strategy_profile=TARGET["strategy_profile"],
+        risk_tier=None,
+        revision=1,
+        **decision_kwargs,
+    )
+    strategy_called = []
+    cycle_result = SimpleNamespace(
+        result="ok",
+        execution_summary={"execution_status": "no_op", "orders_submitted_count": 0},
+        reconciliation_record={},
+        signal_metadata={},
+        target_weights={},
+        reconciliation_record_path=None,
+    )
+    fake_main = SimpleNamespace(
+        request=SimpleNamespace(method="POST"),
+        RUNTIME_SETTINGS=SimpleNamespace(runtime_target_enabled=True),
+        ACCOUNT_GROUP="synthetic-acct",
+        SERVICE_NAME=TARGET["service_name"],
+        STRATEGY_PROFILE=TARGET["strategy_profile"],
+        MARKET="US",
+        MARKET_CALENDAR="NYSE",
+        MARKET_TIMEZONE="America/New_York",
+        STRATEGY_RUN_LOCK=_Lock(),
+        os=SimpleNamespace(getenv=lambda k, d=None: "true" if k == "IBKR_FORCE_RUN" else d),
+        build_request_log_context=lambda: object(),
+        build_execution_report=lambda _ctx, dry_run_only_override=None: {
+            "run_id": "non-short-circuit",
+            "dry_run": bool(dry_run_only_override),
+            "errors": [],
+            "diagnostics": {},
+            "summary": {},
+        },
+        signal_provenance=SimpleNamespace(reset=lambda: None, snapshot=lambda: None),
+        load_strategy_plugin_signals=lambda: ((), None),
+        attach_strategy_plugin_report=lambda *_a, **_kw: None,
+        log_runtime_event=lambda *_a, **_kw: None,
+        is_market_open_now=lambda **_kw: True,
+        dca_execution_unsupported_reason=lambda *_a, **_kw: None,
+        IBKR_FRACTIONAL_EQUITY_API_UNSUPPORTED_SKIP_REASON="fractional",
+        publish_strategy_plugin_alerts=lambda *_a, **_kw: None,
+        with_notification_run=lambda _rep, fn, **_kw: fn(),
+        run_strategy_core=lambda **_kw: strategy_called.append(True) or cycle_result,
+        coerce_strategy_cycle_result=lambda res: res,
+        build_signal_snapshot=lambda **_kw: {},
+        _has_signal_snapshot_details=lambda *_a, **_kw: False,
+        _build_cycle_report_summary=lambda *_a, **_kw: {"execution_status": "no_op", "orders_submitted_count": 0},
+        _build_notification_delivery_log_for_report=lambda **_kw: None,
+        _build_notification_delivery_summary=lambda *_a, **_kw: None,
+        _is_execution_failure=lambda *_a, **_kw: False,
+        append_runtime_report_error=lambda *_a, **_kw: None,
+        attach_cycle_execution_receipt=lambda *_a, **_kw: None,
+        finalize_runtime_report=lambda rep, **kw: rep.update(kw),
+        attach_signal_data_provenance=lambda *_a, **_kw: None,
+        attach_terminal_fallback_execution_receipt=lambda *_a, **_kw: None,
+        RuntimeDeadlineExceeded=RuntimeError,
+        IBKRGatewayUnavailableError=RuntimeError,
+        IBKRTradingPermissionError=RuntimeError,
+        IBKRPortfolioSnapshotUnavailableError=RuntimeError,
+    )
+    monkeypatch.setattr(http_routes, "main", fake_main)
+    monkeypatch.setattr(http_routes, "_apply_runtime_control_gate", lambda *_a, **_kw: (True, decision))
+    _body, code = http_routes._handle_request(dry_run_only_override=override, persist_report=False)
+    assert code == 200
+    assert strategy_called == [True]
