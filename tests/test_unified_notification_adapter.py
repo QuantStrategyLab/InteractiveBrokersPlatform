@@ -1046,20 +1046,27 @@ def test_handle_request_paused_blocked_suppression_and_fail_closed(
     assert bool(appended_errors) is expect_blocked_error
 
 
-def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(routing, monkeypatch):
+def _run_control_plane_early_exit(monkeypatch, *, role, reason, run_id):
     from interactive_brokers_platform import http_routes
     from interactive_brokers_platform.application.runtime_control_client import RuntimeControlDecision
     from quant_platform_kit.common.execution_receipts import build_execution_receipt
-    from scripts import execution_report_heartbeat as heartbeat
 
-    paused_decision = RuntimeControlDecision(
+    decision = RuntimeControlDecision(
         configured=True, ok=True, found=True,
-        observation_role="paused", execution_mode="paused",
+        observation_role=role, execution_mode=role,
         strategy_profile=TARGET["strategy_profile"], trading_enabled=False,
-        risk_tier=None, revision=1, reason="control_plane_paused",
+        risk_tier=None, revision=1, reason=reason,
     )
     persisted_reports = []
     sent_alerts = []
+    unexpected_calls = []
+
+    def unexpected(name):
+        def call(*_args, **_kwargs):
+            unexpected_calls.append(name)
+            pytest.fail(f"{name} must not run during a control-plane early exit")
+        return call
+
     fake_main = SimpleNamespace(
         request=SimpleNamespace(method="POST"),
         RUNTIME_SETTINGS=SimpleNamespace(runtime_target_enabled=True),
@@ -1074,7 +1081,7 @@ def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(ro
             "strategy_profile": TARGET["strategy_profile"],
             "service_name": TARGET["service_name"],
             "runtime_target": deepcopy(TARGET),
-            "run_id": "paused-early-exit-run",
+            "run_id": run_id,
             "started_at": NOW.isoformat(),
             "finished_at": (NOW + timedelta(seconds=1)).isoformat(),
             "dry_run": bool(dry_run_only_override),
@@ -1103,8 +1110,8 @@ def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(ro
         attach_terminal_fallback_execution_receipt=lambda *_a, **_kw: None,
         persist_execution_report=lambda rep, **_kw: persisted_reports.append(deepcopy(rep)) or "gs://example-bucket/report.json",
         send_tg_message=lambda msg: sent_alerts.append(msg) or True,
-        load_strategy_plugin_signals=lambda: pytest.fail("paused early exit must not load plugins"),
-        run_strategy_core=lambda **_kw: pytest.fail("paused early exit must not run strategy"),
+        load_strategy_plugin_signals=unexpected("load_strategy_plugin_signals"),
+        run_strategy_core=unexpected("run_strategy_core"),
         RuntimeDeadlineExceeded=RuntimeError,
         IBKRGatewayUnavailableError=RuntimeError,
         IBKRTradingPermissionError=RuntimeError,
@@ -1114,9 +1121,19 @@ def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(ro
     monkeypatch.setattr(
         http_routes,
         "_apply_runtime_control_gate",
-        lambda *_a, **_kw: (True, paused_decision),
+        lambda *_a, **_kw: (True, decision),
     )
-    body, code = http_routes._handle_request(persist_report=True)
+    result = http_routes._handle_request(persist_report=True)
+    assert unexpected_calls == []
+    return result, persisted_reports, sent_alerts
+
+
+def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(routing, monkeypatch):
+    from scripts import execution_report_heartbeat as heartbeat
+
+    (body, code), persisted_reports, sent_alerts = _run_control_plane_early_exit(
+        monkeypatch, role="paused", reason="control_plane_paused", run_id="paused-early-exit-run",
+    )
     assert (body, code) == ("Control Plane Paused", 200)
     assert sent_alerts == []
     assert len(persisted_reports) == 1
@@ -1133,6 +1150,47 @@ def test_handle_request_control_plane_paused_early_exits_and_passes_heartbeat(ro
     assert row["reason_code"] == "paused"
     assert row["notification_events"] == []
     # Heartbeat accepts and quiets the paused report without alerts
+    assert heartbeat._is_accepted_report(rep)[0] is True
+    assert heartbeat._is_quiet_report(rep, now=NOW + timedelta(minutes=1)) is True
+
+
+def test_handle_request_snapshot_only_early_exits_like_control_plane_paused(routing, monkeypatch):
+    from scripts import execution_report_heartbeat as heartbeat
+
+    (body, code), persisted_reports, sent_alerts = _run_control_plane_early_exit(
+        monkeypatch,
+        role="snapshot_only",
+        reason="control_plane_snapshot_only",
+        run_id="snapshot-only-early-exit-run",
+    )
+    assert (body, code) == ("Control Plane Paused", 200)
+    assert sent_alerts == []
+    assert len(persisted_reports) == 1
+    rep = persisted_reports[0]
+    assert rep["status"] == "ok"
+    assert rep["dry_run"] is True
+    assert rep["summary"] == {
+        "execution_status": "no_op",
+        "no_op_reason": "control_plane_paused",
+        "orders_submitted_count": 0,
+        "orders_pending_count": 0,
+        "orders_filled_count": 0,
+        "orders_partially_filled_count": 0,
+        "notification_digest": {
+            "schema_version": "qsl.notification_cycle.v1",
+            "dry_run": True,
+            "routine": False,
+            "order_count": None,
+            "fill_count": None,
+        },
+    }
+    # The snapshot-only decision follows the same canonical paused candidate path.
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["actually_ran"] is False
+    assert row["status"] == "ok"
+    assert row["execution_status"] == "not_run"
+    assert row["reason_code"] == "paused"
+    assert row["notification_events"] == []
     assert heartbeat._is_accepted_report(rep)[0] is True
     assert heartbeat._is_quiet_report(rep, now=NOW + timedelta(minutes=1)) is True
 
