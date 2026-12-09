@@ -20,7 +20,7 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=0a5a47d1d746e4018f0c313f64459a22357ee26a" }]
+overrides = [{ name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=597821295b169f80f1030942766af582b23e99ae" }]
 
 [[package]]
 name = "beautifulsoup4"
@@ -795,7 +795,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'test'" },
     { name = "pytest-cov", marker = "extra == 'test'" },
     { name = "pytz" },
-    { name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=0a5a47d1d746e4018f0c313f64459a22357ee26a" },
+    { name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=597821295b169f80f1030942766af582b23e99ae" },
     { name = "requests" },
     { name = "ruff", marker = "extra == 'test'" },
     { name = "us-equity-strategies", git = "https://github.com/QuantStrategyLab/UsEquityStrategies.git?rev=d17464cfba070d7a10ad5f449fb1768a3bc30032" },
@@ -1334,7 +1334,7 @@ wheels = [
 [[package]]
 name = "quant-platform-kit"
 version = "1.0.0"
-source = { git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=0a5a47d1d746e4018f0c313f64459a22357ee26a#0a5a47d1d746e4018f0c313f64459a22357ee26a" }
+source = { git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=597821295b169f80f1030942766af582b23e99ae#597821295b169f80f1030942766af582b23e99ae" }
 
 [[package]]
 name = "requests"
