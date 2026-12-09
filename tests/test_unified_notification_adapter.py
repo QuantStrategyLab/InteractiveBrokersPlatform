@@ -786,3 +786,74 @@ def test_heartbeat_preserves_redacted_diagnostics_and_original_block(routing, mo
     if flag == "true":
         invoke()
         assert len(sent) == 1
+
+
+def _paused_diagnostics():
+    return {
+        "runtime_control": {
+            "configured": True,
+            "ok": True,
+            "found": True,
+            "trading_enabled": False,
+            "observation_role": "paused",
+            "execution_mode": "paused",
+            "reason": "control_plane_paused",
+        }
+    }
+
+
+def test_control_plane_paused_dry_run_projects_canonical_paused_row(routing):
+    source = report("paused-run", dry_run=True, diagnostics=_paused_diagnostics())
+    summary = {"execution_status": "no_op", "no_op_reason": "target_diff_below_threshold", "orders_submitted": []}
+    result, sent = cycle(summary, source=source)
+    assert result and sent == []
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["actually_ran"] is False
+    assert row["cycle_count"] == 0
+    assert row["status"] == "ok"
+    assert row["execution_status"] == "not_run"
+    assert row["reason_code"] == "paused"
+    assert row["order_count"] is None and row["fill_count"] is None
+    assert row["notification_events"] == []
+    assert "execution_mode" not in row
+
+
+def test_control_plane_paused_archive_bridge_matches_paused_projection(routing):
+    import os
+    payload = healthy_receipt_report()
+    payload.update(run_id="paused-archive-run", dry_run=True, diagnostics=_paused_diagnostics())
+    payload["summary"]["notification_digest"]["dry_run"] = True
+    payload["summary"]["notification_digest"]["routine"] = False
+    payload["summary"]["execution_status"] = "no_op"
+    env = {**os.environ, "RUNTIME_TARGET_ENABLED": "true"}
+    res = adapter.persist_archived_reports([payload], env, now=NOW + timedelta(minutes=1))
+    assert res["uploaded"] is True
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["actually_ran"] is False
+    assert row["status"] == "ok"
+    assert row["execution_status"] == "not_run"
+    assert row["reason_code"] == "paused"
+    assert row["notification_events"] == []
+
+
+def test_control_plane_paused_blocked_run_projects_paused_without_alert(routing):
+    source = report("paused-blocked-run", dry_run=True, diagnostics=_paused_diagnostics())
+    summary = {"execution_status": "blocked", "no_op_reason": "rejected:risk_gate", "orders_submitted": []}
+    result, sent = cycle(summary, source=source)
+    assert result and sent == []
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["actually_ran"] is False
+    assert row["status"] == "ok"
+    assert row["execution_status"] == "not_run"
+    assert row["reason_code"] == "paused"
+    assert row["notification_events"] == []
+
+
+def test_control_plane_paused_alert_stays_alert_not_paused(routing):
+    source = report("paused-error-run", dry_run=True, diagnostics=_paused_diagnostics())
+    summary = {"execution_status": "error", "errors": ["synthetic_failure"]}
+    _, sent = cycle(summary, source=source)
+    assert sent == ["compact"]
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["status"] == "alert"
+    assert row.get("reason_code") != "paused"

@@ -734,21 +734,14 @@ def _resolve_attention_account_alias(
     portfolio: Mapping[str, Any],
     execution: Mapping[str, Any] | None,
 ) -> str:
-    for source in (
+    from quant_platform_kit.risk.attention_notify import resolve_attention_account_alias
+
+    return resolve_attention_account_alias(
         portfolio,
         _mapping_or_empty(portfolio.get("metadata")),
         _mapping_or_empty(execution),
-    ):
-        for key in ("account_alias", "account_hash", "account_id", "account"):
-            value = source.get(key)
-            if value is not None and str(value).strip():
-                text = str(value).strip()
-                return text[-8:] if len(text) > 8 else text
-    for env_key in ("IBKR_ACCOUNT_ID", "ACCOUNT_ALIAS", "RUNTIME_CONTROL_ACCOUNT_KEY", "ACCOUNT_GROUP"):
-        env_alias = str(os.environ.get(env_key) or "").strip()
-        if env_alias:
-            return env_alias[-8:] if len(env_alias) > 8 else env_alias
-    return "unknown"
+        env_keys=("IBKR_ACCOUNT_ID", "ACCOUNT_ALIAS", "RUNTIME_CONTROL_ACCOUNT_KEY", "ACCOUNT_GROUP"),
+    )
 
 
 def maybe_publish_attention_for_admission(
@@ -778,7 +771,10 @@ def maybe_publish_attention_for_admission(
             evaluate_attention,
             resolve_mandate_dd_budget,
         )
-        from quant_platform_kit.risk.attention_notify import publish_attention_telegram_transition
+        from quant_platform_kit.risk.attention_notify import (
+            publish_attention_telegram_transition,
+            should_suppress_dry_run_attention,
+        )
     except ImportError:
         try:
             log_message("attention_telegram_skipped reason=attention_api_unavailable")
@@ -802,7 +798,7 @@ def maybe_publish_attention_for_admission(
             mandate_dd_budget=resolve_mandate_dd_budget(profile),
         )
     )
-    if dry_run_only and decision.level.value != "halt" and "PRODUCTION_DRIFT_CRITICAL" not in reasons:
+    if should_suppress_dry_run_attention(decision, dry_run_only=dry_run_only, guard_reason_codes=reasons):
         return {"sent": 0, "skipped": 1, "failed": 0}
     account_alias = _resolve_attention_account_alias(portfolio, execution)
     from interactive_brokers_platform.notifications.unified_adapter import (
