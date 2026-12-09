@@ -40,6 +40,59 @@ def with_run(report, function, *args, **kwargs):
 _CLEAN_PAUSED_BLOCK_REASONS = frozenset({"control_plane_paused"})
 
 
+def is_explicit_control_plane_pause(decision) -> bool:
+    """Return True only when Console explicitly confirmed account is paused."""
+    return (
+        decision is not None
+        and getattr(decision, "configured", False) is True
+        and getattr(decision, "ok", False) is True
+        and getattr(decision, "found", False) is True
+        and getattr(decision, "trading_enabled", True) is False
+        and str(getattr(decision, "observation_role", "") or "").strip().lower() == "paused"
+        and str(getattr(decision, "reason", "") or "").strip() == "control_plane_paused"
+    )
+
+
+def build_control_plane_paused_summary() -> dict[str, object]:
+    """Build canonical no-op execution summary for an explicit Console pause."""
+    return {
+        "execution_status": "no_op",
+        "no_op_reason": "control_plane_paused",
+        "orders_submitted_count": 0,
+        "orders_pending_count": 0,
+        "orders_filled_count": 0,
+        "orders_partially_filled_count": 0,
+        "notification_digest": {
+            "schema_version": "qsl.notification_cycle.v1",
+            "dry_run": True,
+            "routine": False,
+            "order_count": None,
+            "fill_count": None,
+        },
+    }
+
+
+def persist_paused_run(report, *, env=None) -> bool:
+    """Persist canonical paused digest candidate for an explicit Console-paused run."""
+    from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
+
+    if not enabled(env) or not is_control_plane_paused_report(report):
+        return False
+    event = event_for("routine_cycle", reason="routine_cycle:control_plane_paused", report=report)
+    _, values = _identity(report.get("runtime_target"))
+    if env is not None:
+        values = dict(env)
+    return bool(
+        _checked_candidate(
+            _with_routine_observations(event.to_candidate(), report),
+            actually_ran=True,
+            dry_run=True,
+            control_paused=True,
+            env=values,
+        )
+    )
+
+
 def is_clean_control_paused_block(report, execution=None, *, attention=False):
     """Return True only for clean Console-paused dry-run blocks with allowlisted reasons."""
     from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
