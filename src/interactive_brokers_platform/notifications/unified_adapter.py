@@ -37,11 +37,7 @@ def with_run(report, function, *args, **kwargs):
         _RUN.reset(token)
 
 
-_CLEAN_PAUSED_BLOCK_REASONS = frozenset({
-    "control_plane_paused",
-    "rejected:risk_gate",
-    "rejected:runtime_risk_limits",
-})
+_CLEAN_PAUSED_BLOCK_REASONS = frozenset({"control_plane_paused"})
 
 
 def is_clean_control_paused_block(report, execution=None, *, attention=False):

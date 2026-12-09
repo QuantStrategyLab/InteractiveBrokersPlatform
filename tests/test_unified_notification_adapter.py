@@ -838,7 +838,7 @@ def test_control_plane_paused_archive_bridge_matches_paused_projection(routing):
 
 def test_control_plane_paused_blocked_run_projects_paused_without_alert(routing):
     source = report("paused-blocked-run", dry_run=True, diagnostics=_paused_diagnostics())
-    summary = {"execution_status": "blocked", "no_op_reason": "rejected:risk_gate", "orders_submitted": []}
+    summary = {"execution_status": "blocked", "no_op_reason": "control_plane_paused", "orders_submitted": []}
     result, sent = cycle(summary, source=source)
     assert result and sent == []
     row = next(iter(routing[1].rows.values()))[1]["runs"][0]
@@ -847,6 +847,16 @@ def test_control_plane_paused_blocked_run_projects_paused_without_alert(routing)
     assert row["execution_status"] == "not_run"
     assert row["reason_code"] == "paused"
     assert row["notification_events"] == []
+
+
+def test_control_plane_paused_risk_gate_block_stays_fail_closed(routing):
+    source = report("paused-risk-block-run", dry_run=True, diagnostics=_paused_diagnostics())
+    summary = {"execution_status": "blocked", "no_op_reason": "rejected:risk_gate", "orders_submitted": []}
+    _, sent = cycle(summary, source=source)
+    assert sent == ["compact"]
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["status"] == "alert"
+    assert row.get("reason_code") != "paused"
 
 
 def test_control_plane_paused_alert_stays_alert_not_paused(routing):
@@ -872,6 +882,8 @@ def test_control_plane_paused_alert_stays_alert_not_paused(routing):
         "outcome_unknown",
         "submission_halted",
         "reconciliation_required",
+        "risk_gate_reason",
+        "runtime_risk_limits_reason",
         "unrelated_reason",
         "live_run",
     ],
@@ -883,9 +895,12 @@ def test_control_plane_paused_archive_bridge_fails_closed_on_faults(routing, mut
     payload["summary"]["notification_digest"]["dry_run"] = payload["dry_run"]
     payload["summary"]["notification_digest"]["routine"] = False
     payload["summary"]["execution_status"] = "blocked"
-    payload["summary"]["no_op_reason"] = (
-        "unrelated_block_reason" if mutation == "unrelated_reason" else "rejected:risk_gate"
-    )
+    reason_map = {
+        "risk_gate_reason": "rejected:risk_gate",
+        "runtime_risk_limits_reason": "rejected:runtime_risk_limits",
+        "unrelated_reason": "unrelated_block_reason",
+    }
+    payload["summary"]["no_op_reason"] = reason_map.get(mutation, "control_plane_paused")
     if mutation == "auth_expired":
         payload["summary"]["auth_expired"] = True
     elif mutation == "summary_errors":
@@ -918,8 +933,9 @@ def test_control_plane_paused_archive_bridge_fails_closed_on_faults(routing, mut
     ("is_paused", "summary_extra", "expected_status", "expect_blocked_error"),
     [
         (True, {}, "ok", False),
-        (True, {"no_op_reason": "rejected:runtime_risk_limits"}, "ok", False),
         (False, {}, "error", True),
+        (True, {"no_op_reason": "rejected:risk_gate"}, "error", True),
+        (True, {"no_op_reason": "rejected:runtime_risk_limits"}, "error", True),
         (True, {"no_op_reason": "unrelated_block_reason"}, "error", True),
         (True, {"auth_expired": True}, "error", True),
         (True, {"orders_submitted_count": 1}, "error", True),
@@ -958,7 +974,7 @@ def test_handle_request_paused_blocked_suppression_and_fail_closed(
     )
     summary = {
         "execution_status": "blocked",
-        "no_op_reason": "rejected:risk_gate",
+        "no_op_reason": "control_plane_paused",
         "orders_submitted_count": 0,
         "orders_pending_count": 0,
         **summary_extra,
