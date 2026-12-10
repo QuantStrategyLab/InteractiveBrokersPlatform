@@ -147,18 +147,14 @@ def copy_fuse_telemetry(target: dict[str, Any], source: Mapping[str, Any] | None
     target.update(_copy_fuse_telemetry_impl({}, source))
 
 
-def _snapshot_has_fuse_signal(snapshot: InjectedReconciliationSnapshot | None) -> bool:
-    """Preserve fail-closed AttributeError if a malformed non-None snapshot lacks fuse_enabled."""
-    if snapshot is None:
-        return False
+def _snapshot_has_fuse_signal(snapshot: InjectedReconciliationSnapshot) -> bool:
+    """Preserve fail-closed AttributeError if snapshot is None or lacks fuse_enabled."""
     _ = snapshot.fuse_enabled
     return _snapshot_has_fuse_signal_impl(snapshot)
 
 
 def new_risk_buy_prohibited(result: NewRiskAdmissionResult) -> bool:
-    """Preserve ``result`` keyword parameter and fail-closed AttributeError on malformed objects."""
-    if result is None:
-        return False
+    """Preserve ``result`` keyword parameter and fail-closed AttributeError on None/malformed objects."""
     _ = result.disposition
     return _new_risk_buy_prohibited_impl(result)
 
