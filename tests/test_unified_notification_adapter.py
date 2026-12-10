@@ -836,6 +836,39 @@ def test_control_plane_paused_archive_bridge_matches_paused_projection(routing):
     assert row["notification_events"] == []
 
 
+@pytest.mark.parametrize(
+    ("role", "reason"),
+    [
+        ("paused", "control_plane_paused"),
+        ("snapshot_only", "control_plane_snapshot_only"),
+    ],
+)
+def test_control_plane_paused_noop_archive_backfill_does_not_emit_real_error(routing, role, reason):
+    import os
+    payload = healthy_receipt_report()
+    paused_diag = _paused_diagnostics()
+    paused_diag["result"] = reason
+    paused_diag["runtime_control"]["observation_role"] = role
+    paused_diag["runtime_control"]["execution_mode"] = role
+    paused_diag["runtime_control"]["reason"] = reason
+    payload.update(run_id=f"paused-noop-{role}", dry_run=True, diagnostics=paused_diag)
+    payload["summary"] = {
+        **payload["summary"],
+        **adapter.build_control_plane_paused_summary(),
+        "no_op_reason": reason,
+    }
+    env = {**os.environ, "RUNTIME_TARGET_ENABLED": "true"}
+    assert adapter.persist_paused_run(payload, env=env) is True
+    res = adapter.persist_archived_reports([payload], env, now=NOW + timedelta(minutes=1))
+    assert res["uploaded"] is True
+    row = next(iter(routing[1].rows.values()))[1]["runs"][0]
+    assert row["actually_ran"] is False
+    assert row["status"] == "ok"
+    assert row["execution_status"] == "not_run"
+    assert row["reason_code"] == "paused"
+    assert row["notification_events"] == []
+
+
 def test_control_plane_paused_blocked_run_projects_paused_without_alert(routing):
     source = report("paused-blocked-run", dry_run=True, diagnostics=_paused_diagnostics())
     summary = {"execution_status": "blocked", "no_op_reason": "control_plane_paused", "orders_submitted": []}

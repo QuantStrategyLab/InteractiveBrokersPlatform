@@ -79,7 +79,11 @@ def persist_paused_run(report, *, env=None) -> bool:
 
     if not enabled(env) or not is_control_plane_paused_report(report):
         return False
-    event = event_for("routine_cycle", reason="routine_cycle:control_plane_paused", report=report)
+    summary = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
+    reason_code = str(summary.get("no_op_reason") or "").strip().lower()
+    if reason_code not in _CLEAN_PAUSED_BLOCK_REASONS:
+        reason_code = "control_plane_paused"
+    event = event_for("routine_cycle", reason=f"routine_cycle:{reason_code}", report=report)
     _, values = _identity(report.get("runtime_target"))
     if env is not None:
         values = dict(env)
@@ -800,7 +804,7 @@ def publish_cycle(publisher, *, notification, execution, attention=False, heartb
 
     dry_run = report.get("dry_run") is True
     kind = _kind(execution, dry_run=dry_run)
-    if kind == "blocked_run" and is_clean_control_paused_block(report, execution, attention=attention):
+    if kind in {"blocked_run", "real_error"} and is_clean_control_paused_block(report, execution, attention=attention):
         kind = "routine_cycle"
     facts = digest_evidence(execution, dry_run=dry_run)
     if kind in {"order_submitted", "fill"} and facts.get("routine") is not True:
@@ -1205,7 +1209,7 @@ def persist_archived_reports(reports, env, *, now=None):
             kind = "real_error"
         elif not valid_facts:
             kind = "receipt_unacceptable"
-        elif kind == "blocked_run" and is_clean_control_paused_block(report):
+        elif kind in {"blocked_run", "real_error"} and is_clean_control_paused_block(report):
             kind = "routine_cycle"
         reason = kind
         reason_code = str(summary.get("no_op_reason") or "").split(":", 1)[0]
