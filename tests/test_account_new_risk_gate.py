@@ -1034,3 +1034,29 @@ def test_attention_notify_populates_alias_reasons_time_and_dry_run_policy(monkey
         parsed = datetime.fromisoformat(str(call_kw["occurred_at"]))
         assert parsed.tzinfo is not None
         assert parsed.utcoffset().total_seconds() == 0
+
+
+def test_delegated_risk_gate_helpers_fail_closed_on_none_and_malformed_inputs() -> None:
+    """Pin fail-closed AttributeError behavior across QPK delegation."""
+    from types import SimpleNamespace
+
+    from quant_platform_kit.risk.account_new_risk_gate import (
+        NewRiskAdmissionResult,
+        NewRiskDisposition,
+    )
+
+    from interactive_brokers_platform.application import account_new_risk_gate_support as gate
+
+    for bad_result in (None, SimpleNamespace()):
+        with pytest.raises(AttributeError):
+            gate.new_risk_buy_prohibited(bad_result)  # type: ignore[arg-type]
+
+    for bad_snapshot in (None, SimpleNamespace()):
+        with pytest.raises(AttributeError):
+            gate._snapshot_has_fuse_signal(bad_snapshot)  # type: ignore[arg-type]
+
+    prohibited = NewRiskAdmissionResult(
+        disposition=NewRiskDisposition.NEW_RISK_PROHIBITED,
+        reason_codes=("TEST",),
+    )
+    assert gate.new_risk_buy_prohibited(result=prohibited) is True
