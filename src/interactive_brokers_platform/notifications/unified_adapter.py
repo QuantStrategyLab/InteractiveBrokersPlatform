@@ -13,6 +13,20 @@ from quant_platform_kit.notifications.unified_contract import (
     CandidatePersistenceError, IncidentTracker, NotificationEvent,
     effective_notification_mode, route_notification_event, unified_notification_enabled,
 )
+from quant_platform_kit.notifications.archive_backfill import (
+    merge_candidate_event_record,
+    project_archived_reports,
+    reconcile_account_snapshot,
+    validate_runtime_target,
+)
+from quant_platform_kit.notifications.unified_classifier import (
+    CLEAN_CONTROL_PAUSED_REASONS as _CLEAN_PAUSED_BLOCK_REASONS,
+    build_control_plane_paused_summary,
+    classify_archived_report_kind,
+    classify_cycle_kind,
+    is_clean_control_paused_block as _is_clean_control_paused_block,
+    normalize_control_paused_reason,
+)
 from quant_platform_kit.notifications.ordered_store import (
     OrderedMarkerStore as _QPKOrderedMarkerStore,
     StaleObservation,
@@ -42,9 +56,6 @@ def with_run(report, function, *args, **kwargs):
         _RUN.reset(token)
 
 
-_CLEAN_PAUSED_BLOCK_REASONS = frozenset({"control_plane_paused", "control_plane_snapshot_only"})
-
-
 def is_explicit_control_plane_pause(decision) -> bool:
     """Delegate explicit Console-pause check to application runtime-control module."""
     from interactive_brokers_platform.application.runtime_control_client import (
@@ -54,23 +65,11 @@ def is_explicit_control_plane_pause(decision) -> bool:
     return _is_explicit_pause(decision)
 
 
-def build_control_plane_paused_summary() -> dict[str, object]:
-    """Build canonical no-op execution summary for an explicit Console pause."""
-    return {
-        "execution_status": "no_op",
-        "no_op_reason": "control_plane_paused",
-        "orders_submitted_count": 0,
-        "orders_pending_count": 0,
-        "orders_filled_count": 0,
-        "orders_partially_filled_count": 0,
-        "notification_digest": {
-            "schema_version": "qsl.notification_cycle.v1",
-            "dry_run": True,
-            "routine": False,
-            "order_count": None,
-            "fill_count": None,
-        },
-    }
+def is_clean_control_paused_block(report, execution=None, *, attention=False):
+    """Delegate to QPK; an in-process report may still carry initial 'started' status."""
+    if isinstance(report, Mapping) and report.get("status") in (None, "started"):
+        report = {**report, "status": "ok"}
+    return _is_clean_control_paused_block(report, execution, attention=attention)
 
 
 def persist_paused_run(report, *, env=None) -> bool:
@@ -80,9 +79,7 @@ def persist_paused_run(report, *, env=None) -> bool:
     if not enabled(env) or not is_control_plane_paused_report(report):
         return False
     summary = report.get("summary") if isinstance(report.get("summary"), Mapping) else {}
-    reason_code = str(summary.get("no_op_reason") or "").strip().lower()
-    if reason_code not in _CLEAN_PAUSED_BLOCK_REASONS:
-        reason_code = "control_plane_paused"
+    reason_code = normalize_control_paused_reason(summary)
     event = event_for("routine_cycle", reason=f"routine_cycle:{reason_code}", report=report)
     _, values = _identity(report.get("runtime_target"))
     if env is not None:
@@ -146,43 +143,6 @@ def handle_control_plane_paused_run(
             except Exception:
                 print("notification_candidate_error_delivery_failed", flush=True)
     return ("Control Plane Paused", 200)
-
-
-def is_clean_control_paused_block(report, execution=None, *, attention=False):
-    """Return True only for clean Console-paused dry-run blocks with allowlisted reasons."""
-    from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
-
-    if attention or not isinstance(report, Mapping) or report.get("errors"):
-        return False
-    if not is_control_plane_paused_report(report):
-        return False
-    error_summary = report.get("error_summary")
-    if isinstance(error_summary, Mapping) and error_summary.get("errors"):
-        return False
-    summary = execution if isinstance(execution, Mapping) else report.get("summary")
-    if summary is None:
-        summary = {}
-    if not isinstance(summary, Mapping):
-        return False
-    reason = str(summary.get("no_op_reason") or "").strip().lower()
-    if reason not in _CLEAN_PAUSED_BLOCK_REASONS:
-        return False
-    return not any(
-        summary.get(key)
-        for key in (
-            "error",
-            "errors",
-            "auth_expired",
-            "orders_submitted_count",
-            "orders_submitted",
-            "orders_pending_count",
-            "broker_submission_done",
-            "notification_attention_reason_codes",
-            "outcome_unknown",
-            "submission_halted",
-            "reconciliation_required",
-        )
-    )
 
 
 def attention_run_context(*, execution=None, report=None):
@@ -293,112 +253,40 @@ def persist_candidate(fact, *, actually_ran=True, dry_run=False, control_paused=
     candidate_store = candidate_store or GCSCandidateStore(values.get("DIGEST_CANDIDATES_GCS_URI", ""))
     parts = [fact[k] for k in ("platform_id", "opaque_account_uid", "target_id", "strategy_profile", "business_day")]
     key = "candidate-state/" + hashlib.sha256(json.dumps(parts).encode()).hexdigest()
-    record = {"event": fact, "actually_ran": actually_ran, "dry_run": dry_run}
+    base_record = {"event": fact, "actually_ran": actually_ran, "dry_run": dry_run}
     if control_paused:
-        record["control_paused"] = True
+        base_record["control_paused"] = True
     if settlement is not None:
-        record["settlement"] = settlement
+        base_record["settlement"] = settlement
     if block_reason:
-        record["block_reason"] = block_reason
+        base_record["block_reason"] = block_reason
+    merge_settlement = None
+    if settlement is not None:
+        from interactive_brokers_platform.application.settlement_reporting import merge_settlement_record
+        merge_settlement = merge_settlement_record
     for _ in range(8):
         version, old = state_store.read(key)
         old = old or {"revision": 0, "events": {}}
         events = dict(old["events"])
         prior = events.get(fact["dedupe_key"])
-        if prior is not None and settlement is not None:
-            from interactive_brokers_platform.application.settlement_reporting import merge_settlement_record
-            record = merge_settlement_record(prior, record)
-        elif prior is not None:
-            # Observation time may change across monitors; never replace facts
-            # from the same run or lose an earlier abnormal observation.
-            count_fields = ("order_count", "fill_count")
-            def comparable(v):
-                return {k: x for k, x in v["event"].items() if k not in ("occurred_at", "routine_observation_counts", *count_fields)}
-            if (comparable(prior) != comparable(record)
-                    or prior.get("dry_run") != dry_run
-                    or bool(prior.get("control_paused")) != bool(control_paused)):
-                record = {**prior, "conflict": True}
-            else:
-                merged = dict(prior["event"])
-                conflict = prior.get("conflict") is True
-                for field in count_fields:
-                    before, after = merged.get(field), fact.get(field)
-                    conflict |= before is not None and after is not None and before != after
-                    if before is None:
-                        merged[field] = after
-                old_observations = prior["event"].get("routine_observation_counts")
-                new_observations = fact.get("routine_observation_counts")
-                if old_observations is not None and new_observations is not None:
-                    merged["routine_observation_counts"] = merge_routine_observation_counts(old_observations, new_observations)
-                elif new_observations is not None:
-                    merged["routine_observation_counts"] = merge_routine_observation_counts(new_observations, new_observations)
-                record = {**prior, "event": merged,
-                          **({"conflict": True} if conflict else {}),
-                          **({"block_reason": block_reason} if block_reason else {})}
-        prior_has_snapshot = isinstance(prior, Mapping) and "account_snapshot" in prior
-        prior_snapshot = (prior or {}).get("account_snapshot")
-        prior_borrowed = bool((prior or {}).get("account_snapshot_borrowed"))
-        if account_snapshot is None:
-            if prior_has_snapshot:
-                record["account_snapshot"] = prior_snapshot
-                if prior_borrowed and prior_snapshot is not None:
-                    record["account_snapshot_borrowed"] = True
-                else:
-                    record.pop("account_snapshot_borrowed", None)
-        else:
-            previous_snapshot = prior_snapshot
-            empty_stock = {"holdings_scope": "stocks_only", "holdings": [], "holdings_complete": True}
-            if isinstance(previous_snapshot, dict):
-                for enriched, legacy in ((account_snapshot, previous_snapshot), (previous_snapshot, account_snapshot)):
-                    # The old archive projection dropped this explicit empty list.
-                    if (isinstance(enriched, dict) and isinstance(legacy, dict)
-                            and all(enriched.get(key) == value for key, value in empty_stock.items())
-                            and legacy == {key: value for key, value in enriched.items() if key not in empty_stock}):
-                        previous_snapshot = account_snapshot = enriched
-                        break
-            if not prior_has_snapshot:
-                record["account_snapshot"] = account_snapshot
-                if account_snapshot_borrowed:
-                    record["account_snapshot_borrowed"] = True
-                else:
-                    record.pop("account_snapshot_borrowed", None)
-            elif previous_snapshot is None:
-                # Preserve an already-recorded authoritative snapshot conflict across replays.
-                record["account_snapshot"] = None
-                record.pop("account_snapshot_borrowed", None)
-            elif previous_snapshot == account_snapshot:
-                record["account_snapshot"] = account_snapshot
-                if prior_borrowed and account_snapshot_borrowed:
-                    record["account_snapshot_borrowed"] = True
-                else:
-                    record.pop("account_snapshot_borrowed", None)
-            elif prior_borrowed and not account_snapshot_borrowed:
-                record["account_snapshot"] = account_snapshot
-                record.pop("account_snapshot_borrowed", None)
-                source_run_id = fact.get("source_run_id")
-                for key_id, entry in list(events.items()):
-                    if (isinstance(entry, dict) and entry.get("account_snapshot_borrowed") is True
-                            and (entry.get("event") or {}).get("source_run_id") == source_run_id):
-                        updated = {**entry, "account_snapshot": account_snapshot}
-                        updated.pop("account_snapshot_borrowed", None)
-                        events[key_id] = updated
-            elif not prior_borrowed and account_snapshot_borrowed:
-                record["account_snapshot"] = previous_snapshot
-                record.pop("account_snapshot_borrowed", None)
-            elif prior_borrowed and account_snapshot_borrowed:
-                prev_stamp = _snapshot_as_of_stamp(previous_snapshot)
-                curr_stamp = _snapshot_as_of_stamp(account_snapshot)
-                chosen = account_snapshot if (prev_stamp is None or (curr_stamp is not None and curr_stamp >= prev_stamp)) else previous_snapshot
-                record["account_snapshot"] = chosen
-                record["account_snapshot_borrowed"] = True
-                source_run_id = fact.get("source_run_id")
-                for key_id, entry in list(events.items()):
-                    if (isinstance(entry, dict) and entry.get("account_snapshot_borrowed") is True
-                            and (entry.get("event") or {}).get("source_run_id") == source_run_id):
-                        events[key_id] = {**entry, "account_snapshot": chosen}
-            else:
-                record["account_snapshot"] = None
-                record.pop("account_snapshot_borrowed", None)
+        record = merge_candidate_event_record(
+            prior,
+            dict(base_record),
+            dry_run=dry_run,
+            control_paused=control_paused,
+            merge_observations=merge_routine_observation_counts,
+            merge_settlement=merge_settlement,
+            block_reason=block_reason,
+        )
+        reconcile_account_snapshot(
+            prior,
+            record,
+            events,
+            account_snapshot=account_snapshot,
+            account_snapshot_borrowed=account_snapshot_borrowed,
+            source_run_id=fact.get("source_run_id"),
+            snapshot_as_of_fn=_snapshot_as_of_stamp,
+        )
         events[fact["dedupe_key"]] = record
         changed = events != old["events"]
         value = {"revision": old["revision"] + int(changed), "events": events}
@@ -643,77 +531,28 @@ def digest_evidence(execution, *, dry_run=False):
 
 
 def _kind(execution, *, dry_run=False):
-    execution = _notification_evidence(execution)
-    if execution.get("auth_expired") or execution.get("auth_failure"):
+    evidence = _notification_evidence(execution)
+    if evidence.get("auth_expired") or evidence.get("auth_failure"):
         return "auth_failure"
-    if any(execution.get(k) for k in ("error", "errors", "fail_reason", "plugin_error", "persistence_error",
-                                     "report_persistence_error", "notification_error", "strategy_plugin_error")):
+    if any(evidence.get(k) for k in (
+        "error", "errors", "fail_reason", "plugin_error", "persistence_error",
+        "report_persistence_error", "notification_error", "strategy_plugin_error",
+    )):
         return "real_error"
-    if execution.get("outcome_unknown") or execution.get("submission_halted") or execution.get("reconciliation_required"):
+    if evidence.get("outcome_unknown") or evidence.get("submission_halted") or evidence.get("reconciliation_required"):
         return "order_status_unknown"
-    known_pending = _known_pending_orders(execution)
-    if not known_pending and any(execution.get(k) for k in ("orders_pending", "option_orders_pending", "orders_partially_filled",
-                                     "option_orders_partially_filled", "orders_pending_count", "option_orders_pending_count",
-                                     "pending_reconciliation", "reconciliation_required")):
-        return "order_status_unknown"
-    status = str(execution.get("execution_status") or "").lower()
-    if status in {"pending", "unknown", "pending_reconciliation", "submitted", "broker_acknowledged", "partially_filled"} and not known_pending:
-        return "order_status_unknown"
-    if status in {"error", "failed", "failure"}:
-        return "real_error"
-    if (status == "blocked" or status.endswith("_blocked")
-            or any(execution.get(k) for k in ("execution_blocked_reason", "notification_attention_reason_codes",
-                                              "account_new_risk_buy_blocked", "small_account_buy_blocked", "risk_flags"))
-            or str(execution.get("risk_gate") or "").upper() in {"BLOCK", "BLOCKED", "REJECT", "REJECTED", "DENY", "DENIED"}):
-        return "blocked_run"
-    if known_pending:
-        return "order_submitted"
-    raw_reason = str(execution.get("no_op_reason") or "")
-    reason = raw_reason.split(":", 1)[0]
-    for window_reason in ("outside_execution_window", "outside_monthly_execution_window"):
-        if raw_reason.startswith(window_reason + " "):
-            reason = window_reason
-            break
-    known_reasons = {"", "no_action", "no_signal", "no_rebalance", "below_threshold", "threshold_not_met",
-        "rebalance_diff_below_threshold", "target_diff_below_threshold", "min_notional", "quantity_zero",
-        "outside_execution_window", "outside_monthly_execution_window", "execution_already_recorded"}
-    if reason not in known_reasons or status not in {"no_action", "no_op", "completed", "executed", "dry_run", "dry_run_completed"}:
-        return "real_error"
-    if ":" in raw_reason:
-        if reason in {"min_notional", "quantity_zero"}:
-            if not re.fullmatch(r"[A-Z0-9.,_-]{1,100}", raw_reason.split(":", 1)[1]):
-                return "real_error"
-        elif reason not in {"outside_execution_window", "outside_monthly_execution_window",
-                            "execution_already_recorded"}:
-            return "real_error"
-    normal_skips = {"min_notional", "quantity_zero", "target_diff_below_threshold",
-                    "rebalance_diff_below_threshold", "below_threshold", "threshold_not_met"}
-    if any(str(skip).partition(":")[0] not in normal_skips
-           for skip in execution.get("skipped_reasons", ()) or ()):
-        return "real_error"
-    orders = list(execution.get("orders_submitted") or ()) + list(execution.get("option_orders_submitted") or ())
-    if not dry_run and orders:
-        if any(not isinstance(order, Mapping) or str(order.get("status") or "").lower() not in {"filled", "completed", "executed"} for order in orders):
-            return "order_status_unknown"
-        return "order_submitted"
-    if not dry_run and (execution.get("orders_filled") or execution.get("option_orders_filled")):
-        return "fill"
-    if not dry_run and (execution.get("broker_submission_done") or execution.get("orders_submitted_count")):
-        return "order_status_unknown"
-    # Reuse every existing urgent-field exclusion. This copy is notification
-    # evidence only; the execution result and its admission decision are intact.
-    from quant_platform_kit.notifications.digest_routing import defer_routine_cycle_to_digest
-    guard = {**execution, "execution_status": "no_action", "no_op_reason": "", "broker_submission_done": False}
-    if dry_run:
-        # Preview orders are not broker events; urgent/error evidence above
-        # still takes precedence over this routing-only copy.
-        for key in ("orders_submitted", "orders_pending", "orders_filled", "orders_partially_filled",
-                    "option_orders_submitted", "option_orders_pending", "option_orders_filled",
-                    "option_orders_partially_filled", "orders_submitted_count", "option_orders_submitted_count"):
-            guard.pop(key, None)
-    if not defer_routine_cycle_to_digest(guard, submitted_order_count=0, mode="daily_digest"):
-        return "real_error"
-    return "routine_cycle"
+    # _notification_evidence already strips risk_gate:passed only when risk_gate == APPROVE.
+    # Replace any remaining risk_flags with an opaque sentinel so QPK never strips it.
+    qpk_evidence = (
+        {**evidence, "risk_flags": ("ibkr_unapproved_risk_flag",)}
+        if evidence.get("risk_flags")
+        else evidence
+    )
+    return classify_cycle_kind(
+        qpk_evidence,
+        dry_run=dry_run,
+        known_pending=_known_pending_orders(evidence),
+    )
 
 
 def _cycle_attention_notification(kind, execution, report, diagnostics=""):
@@ -1162,92 +1001,40 @@ def _archived_account_snapshot(report, selector, started, now, *, allow_live_pro
 
 def persist_archived_reports(reports, env, *, now=None):
     target = json.loads(env["RUNTIME_TARGET_JSON"])
-    required = {"platform_id", "strategy_profile", "service_name", "account_scope", "account_selector", "deployment_selector", "dry_run_only"}
-    if (not required.issubset(target) or type(target["dry_run_only"]) is not bool
-            or any(not isinstance(target[k], str) or not target[k].strip() for k in required - {"account_selector", "dry_run_only"})
-            or not isinstance(target["account_selector"], list) or not target["account_selector"]
-            or any(not isinstance(v, str) or not v.strip() for v in target["account_selector"])):
-        raise ValueError("candidate_target_invalid")
-    current = now or datetime.now(timezone.utc)
-    from datetime import timedelta
-    probe_reports, exec_reports = [], []
-    for report in reports:
-        source_target = report.get("runtime_target")
-        stamp = datetime.fromisoformat(str(report.get("started_at", "")).replace("Z", "+00:00"))
-        if (report.get("schema_version") != "runtime_report.v1" or type(report.get("dry_run")) is not bool
-                or not isinstance(source_target, Mapping) or any(source_target.get(k) != target[k] for k in required)
-                or report.get("platform") not in {target["platform_id"], env.get("RUNTIME_HEARTBEAT_REPORT_PLATFORM", target["platform_id"])}
-                or report.get("strategy_profile") != target["strategy_profile"] or report.get("service_name") != target["service_name"]
-                or not isinstance(report.get("run_id"), str) or not report["run_id"]
-                or stamp.tzinfo is None or not timedelta(0) <= current - stamp <= timedelta(hours=36)
-                or report.get("status") not in {"ok", "completed", "success", "error", "aborted", "failed", "skipped"}
-                or target["dry_run_only"] is True and report["dry_run"] is False):
-            raise ValueError("candidate_source_invalid")
-        if is_probe_report(report):
-            probe_reports.append((report, stamp))
-        else:
-            exec_reports.append((report, stamp))
+    validate_runtime_target(target)
+    from interactive_brokers_platform.notifications.digest_candidate_projection import (
+        _latest_notification_block_reason,
+    )
+    from quant_platform_kit.common.execution_receipts import attach_execution_receipt
 
-    probe_snapshot = None
-    if not target["dry_run_only"]:
-        for report, stamp in probe_reports:
-            snap = _archived_account_snapshot(
-                report, target["account_selector"], stamp, current, allow_live_probe=True,
-            )
-            if snap and (probe_snapshot is None or (_snapshot_as_of_stamp(snap) or stamp) > (_snapshot_as_of_stamp(probe_snapshot) or stamp)):
-                probe_snapshot = snap
+    def validate_receipt(source):
+        return attach_execution_receipt(dict(source), source.get("execution_receipt"))["execution_receipt"]
 
-    for report, stamp in exec_reports:
-        summary = report.get("summary") or {}
-        facts = summary.get("notification_digest") or {}
-        kind = ("order_submitted" if verified_pending_summary(report) or verified_order_summary(report) else
-                _kind({**summary, "errors": (report.get("error_summary") or {}).get("errors") or report.get("errors")}, dry_run=report["dry_run"]))
-        valid_facts = facts.get("schema_version") == "qsl.notification_cycle.v1" and facts.get("dry_run") is report["dry_run"]
-        from quant_platform_kit.common.runtime_control_client import is_control_plane_paused_report
-
-        if report["status"] in {"error", "aborted", "failed"}:
-            kind = "real_error"
-        elif not valid_facts:
-            kind = "receipt_unacceptable"
-        elif kind in {"blocked_run", "real_error"} and is_clean_control_paused_block(report):
-            kind = "routine_cycle"
-        reason = kind
-        reason_code = str(summary.get("no_op_reason") or "").split(":", 1)[0]
-        if re.fullmatch(r"[a-zA-Z0-9_]{1,100}", reason_code):
-            reason += ":" + reason_code
-        event = NotificationEvent(
-            kind, datetime.fromisoformat(report["started_at"].replace("Z", "+00:00")), platform_id="ibkr",
-            opaque_account_uid=env.get("DIGEST_OPAQUE_ACCOUNT_UID"), target_id=env.get("DIGEST_TARGET_ID"),
-            strategy_profile=target["strategy_profile"], source_run_id=report["run_id"], incident_reason=reason,
-            order_count=facts.get("order_count") if valid_facts and not report["dry_run"] else None,
-            fill_count=facts.get("fill_count") if valid_facts and not report["dry_run"] else None,
+    def classify_report(report, summary, execution):
+        facts = summary.get("notification_digest")
+        facts = facts if isinstance(facts, Mapping) else {}
+        return classify_archived_report_kind(
+            report,
+            raw_kind=_kind(execution, dry_run=report["dry_run"]),
+            valid_facts=(facts.get("schema_version") == "qsl.notification_cycle.v1"
+                         and facts.get("dry_run") is report["dry_run"]),
+            verified_order_submitted=verified_pending_summary(report) or verified_order_summary(report),
         )
-        if kind in {"order_submitted", "fill"}:
-            from dataclasses import replace
-            from quant_platform_kit.notifications.unified_contract import order_identity_digest
-            orders = list(summary.get("orders_submitted") or ()) + list(summary.get("option_orders_submitted") or ())
-            ids = [next((str(order[k]) for k in ("broker_order_id", "permId", "orderId", "order_id", "execution_id") if order.get(k) is not None), "") for order in orders]
-            if ids and all(ids):
-                event = replace(event, order_execution_digest=order_identity_digest(json.dumps(sorted(ids))))
-            elif valid_facts:
-                digest = facts.get("order_execution_digest")
-                if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
-                    event = replace(event, order_execution_digest=digest)
-        from interactive_brokers_platform.notifications.digest_candidate_projection import (
-            _latest_notification_block_reason,
-        )
-        from quant_platform_kit.common.execution_receipts import attach_execution_receipt
-        def validate_receipt(source):
-            return attach_execution_receipt(dict(source), source.get("execution_receipt"))["execution_receipt"]
-        block_reason = _latest_notification_block_reason([report], validate_receipt)
-        own_snapshot = _archived_account_snapshot(report, target["account_selector"], stamp, current)
-        snapshot = own_snapshot or probe_snapshot
-        borrowed = own_snapshot is None and snapshot is not None
-        archived_paused = is_control_plane_paused_report(report) and kind == "routine_cycle"
-        if not _checked_candidate(_with_routine_observations(event.to_candidate(), report), env=env, actually_ran=True,
-                                  dry_run=report["dry_run"], control_paused=archived_paused,
-                                  block_reason=block_reason, account_snapshot=snapshot,
-                                  account_snapshot_borrowed=borrowed):
-            raise CandidatePersistenceError("notification_candidate_write_unconfirmed")
-    return {"status": "projected", "uploaded": bool(exec_reports), "runs": len(exec_reports)}
 
+    return project_archived_reports(
+        reports,
+        expected_target=target,
+        platform_id="ibkr",
+        opaque_account_uid=env.get("DIGEST_OPAQUE_ACCOUNT_UID"),
+        target_id=env.get("DIGEST_TARGET_ID"),
+        now=now or datetime.now(timezone.utc),
+        allowed_platforms={target["platform_id"],
+                           env.get("RUNTIME_HEARTBEAT_REPORT_PLATFORM", target["platform_id"])},
+        is_probe_report=is_probe_report,
+        classify_report=classify_report,
+        persist_entry=lambda fact, **kw: _checked_candidate(fact, env=env, **kw),
+        extract_snapshot=lambda report, started, observed: _archived_account_snapshot(
+            report, target["account_selector"], started, observed, allow_live_probe=is_probe_report(report)),
+        extract_block_reason=lambda report: _latest_notification_block_reason([report], validate_receipt),
+        decorate_fact=_with_routine_observations,
+    )
