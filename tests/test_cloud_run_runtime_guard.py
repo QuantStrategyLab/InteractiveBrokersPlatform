@@ -408,3 +408,37 @@ def test_explicit_disabled_service_is_removed_using_target_defaults(monkeypatch)
 
     assert guard._load_services() == ["enabled-service"]
 
+
+
+def test_qpk_runtime_guard_adapter_bridge_contract(monkeypatch, capsys):
+    """Pin the QPK run_runtime_guard argv/seam bridge contract for IBKR."""
+    import datetime as dt
+
+    logged_calls: list[tuple[str, str, int]] = []
+    rev_calls: list[tuple[str, str]] = []
+    monkeypatch.setenv("GCP_PROJECT_ID", "example-project")
+    monkeypatch.setenv("CLOUD_RUN_SERVICE", "example-service")
+    monkeypatch.setenv("CLOUD_RUN_REGION", "us-central1")
+    monkeypatch.setenv("RUNTIME_GUARD_CHECK_SCHEDULER", "false")
+    monkeypatch.setenv("RUNTIME_GUARD_IGNORE_PRE_READY_REVISION_LOGS", "true")
+    monkeypatch.setattr(
+        guard,
+        "_latest_ready_revision_started_at",
+        lambda project, service: rev_calls.append((project, service))
+        or dt.datetime(2026, 1, 1, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    monkeypatch.setattr(
+        guard,
+        "_run_gcloud_logging",
+        lambda project, log_filter, limit: logged_calls.append((project, log_filter, limit))
+        or [{"httpRequest": {"status": 200}}],
+    )
+    monkeypatch.setattr(guard.alert_dedupe, "clear_issues", lambda: None)
+
+    assert guard.main() == 0
+    assert rev_calls == [("example-project", "example-service")]
+    assert len(logged_calls) == 1
+    assert logged_calls[0][0] == "example-project"
+    assert 'resource.labels.service_name="example-service"' in logged_calls[0][1]
+    assert logged_calls[0][2] == 200
+    assert "Runtime guard OK: monitored_services=1, lookback=180m, successes=1" in capsys.readouterr().out
