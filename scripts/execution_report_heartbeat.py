@@ -23,7 +23,26 @@ if __package__ in {None, ""}:
 from interactive_brokers_platform.notifications.unified_adapter import enabled as unified_enabled, monitor_message, publish_monitor
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from quant_platform_kit.common.execution_receipts import validate_execution_receipt
+from quant_platform_kit.common._execution_heartbeat_helpers import (
+    DEFAULT_ACCEPT_STAGES,
+    DEFAULT_ACCEPT_STATUSES,
+    DEFAULT_REJECT_EXECUTION_STATUSES,
+    DEFAULT_REJECT_STAGES,
+    DEFAULT_REJECT_STATUSES,
+    EXPECTED_GUARD_PREFIXES,
+    QUIET_RECEIPT_OUTCOMES,
+    REPORTABLE_EXECUTION_BACKENDS,
+    ReportPolicy,
+    build_report_globs,
+    evaluate_report,
+    is_expected_execution_guard,
+    is_quiet_report,
+    match_report_payload,
+    report_execution_backend,
+    report_no_op_reason,
+    resolve_base_report_uris,
+    resolve_required_services,
+)
 from quant_platform_kit.common.execution_heartbeat_io import (
     base_report_uris,
     cat_gcs_json,
@@ -59,46 +78,39 @@ from quant_platform_kit.common.execution_heartbeat_io import (
     telegram_secret_project,
     write_assessment,
 )
+from quant_platform_kit.common.execution_heartbeat_runner import (
+    hydrate_target_schedules,
+    list_report_objects,
+    read_report_json,
+)
+from quant_platform_kit.common.execution_receipts import validate_execution_receipt
 from quant_platform_kit.common.operational_notification_localization import (
     format_operational_alert,
 )
-
-from quant_platform_kit.common.runtime_heartbeat_policy import filter_due_targets, filter_services_for_targets, load_runtime_targets, match_payload_target, runtime_target_configuration_has_enabled_targets, runtime_target_configuration_present, runtime_target_permits_standard_execution, target_key, target_label, target_latest_due_at
+from quant_platform_kit.common.runtime_heartbeat_policy import (
+    _cron_field_values as _cron_field_values,
+    _cron_token_value as _cron_token_value,
+    cron_matches,
+    filter_due_targets,
+    filter_services_for_targets,
+    load_runtime_targets,
+    match_payload_target,
+    runtime_target_configuration_has_enabled_targets,
+    runtime_target_configuration_present,
+    runtime_target_permits_standard_execution,
+    target_key,
+    target_label,
+    target_latest_due_at,
+)
 
 
 # Compatibility re-export for callers that use the assessment helper directly.
 _write_assessment = write_assessment
-
-
-DEFAULT_ACCEPT_STATUSES = {"ok", "skipped", "success", "completed", "no_action"}
-DEFAULT_REJECT_STATUSES = {"error", "failed", "failure", "cancelled", "canceled", "timed_out"}
-DEFAULT_REJECT_EXECUTION_STATUSES = {"error", "failed", "failure"}
-REPORTABLE_EXECUTION_BACKENDS = frozenset({"gateway", "quantconnect"})
-EXPECTED_EXECUTION_GUARD_REASON_PREFIXES = (
-    "pending_orders_detected:",
-    "same_day_fills_detected:",
-    "same_day_execution_locked:",
-)
+EXPECTED_EXECUTION_GUARD_REASON_PREFIXES = EXPECTED_GUARD_PREFIXES
 
 
 def _report_execution_backend(payload: Mapping[str, Any]) -> str:
-    backend = payload.get("execution_backend")
-    if isinstance(backend, str) and backend in REPORTABLE_EXECUTION_BACKENDS:
-        return backend
-    return "unknown"
-
-
-DEFAULT_ACCEPT_STAGES = {
-    "DRY_RUN_COMPLETED",
-    "FUNDING_BLOCKED",
-    "NO_ACTION",
-    "ORDERS_PLANNED",
-    "PARTIAL_SUBMITTED",
-    "RECONCILED",
-    "SUBMITTED",
-    "COMPLETED",
-}
-DEFAULT_REJECT_STAGES = {"ERROR", "EXECUTION_BLOCKED", "FAILED", "FAILURE"}
+    return report_execution_backend(payload)
 
 
 def _split_values(raw: str | None) -> list[str]:
@@ -303,7 +315,7 @@ def _month_segments(start: dt.datetime, end: dt.datetime) -> list[str]:
 
 
 def _base_report_uris() -> list[str]:
-    return base_report_uris(include_firstrade_state_bucket=False)
+    return resolve_base_report_uris(os.environ)
 
 
 def _load_target_service_candidates() -> tuple[list[str], list[str]]:
@@ -334,31 +346,20 @@ def _filter_disabled_services(
 
 
 def _load_required_service_candidates() -> tuple[list[str], bool]:
-    enabled_target_services, disabled_target_services = _load_target_service_candidates()
-    explicit_services = _split_values(os.environ.get("RUNTIME_HEARTBEAT_REQUIRED_SERVICES"))
-    if explicit_services:
-        services = _filter_disabled_services(
-            explicit_services,
-            enabled_target_services,
-            disabled_target_services,
-        )
-        return _unique_values(services), True
-
-    services = []
-    for name in (
-        "CLOUD_RUN_SERVICES",
-        "CLOUD_RUN_SERVICE",
-    ):
-        services.extend(_split_values(os.environ.get(name)))
-
-    services = _filter_disabled_services(
-        services,
-        enabled_target_services,
-        disabled_target_services,
+    targets = load_runtime_targets(os.environ, include_disabled=True)
+    enabled_targets = [target for target in targets if target.get("enabled") is True]
+    enabled_services, disabled_services = _load_target_service_candidates()
+    explicit_requested = bool(
+        _split_values(os.environ.get("RUNTIME_HEARTBEAT_REQUIRED_SERVICES"))
     )
-    services.extend(enabled_target_services)
-
-    return _unique_values(services), False
+    services = resolve_required_services(
+        os.environ,
+        enabled_targets,
+        explicit_service_override=explicit_requested,
+        enabled_services=enabled_services,
+        disabled_services=disabled_services,
+    )
+    return services, explicit_requested
 
 
 def _load_required_services(
@@ -414,13 +415,7 @@ def _resolve_required_services(
 
 
 def _unique_values(values: list[str]) -> list[str]:
-    seen = set()
-    unique = []
-    for value in values:
-        if value not in seen:
-            seen.add(value)
-            unique.append(value)
-    return unique
+    return list(dict.fromkeys(values))
 
 
 def _scheduler_location() -> str:
@@ -491,9 +486,10 @@ def _hydrate_runtime_target_schedules(
     *,
     project: str | None,
 ) -> list[dict[str, Any]]:
-    return hydrate_runtime_target_schedules(
+    return hydrate_target_schedules(
         targets,
         project=project,
+        env=os.environ,
         describe_job=_describe_scheduler_job,
     )
 
@@ -512,80 +508,10 @@ def _scheduler_job_targets_strategy_run(job: dict[str, Any], service: str) -> bo
     return bool(service_text and service_text in parsed.netloc.lower())
 
 
-def _cron_token_value(token: str, *, names: dict[str, int] | None = None) -> int:
-    normalized = token.strip().lower()
-    if names and normalized in names:
-        return names[normalized]
-    return int(normalized)
-
-
-def _cron_field_values(
-    field: str,
-    *,
-    minimum: int,
-    maximum: int,
-    names: dict[str, int] | None = None,
-) -> set[int] | None:
-    text = str(field or "").strip().lower()
-    if text in {"", "*"}:
-        return None
-    values: set[int] = set()
-    for raw_part in text.split(","):
-        part = raw_part.strip()
-        if not part:
-            continue
-        base, raw_step = part, "1"
-        if "/" in part:
-            base, raw_step = part.split("/", 1)
-        step = max(1, int(raw_step))
-        if base == "*":
-            start, end = minimum, maximum
-        elif "-" in base:
-            raw_start, raw_end = base.split("-", 1)
-            start = _cron_token_value(raw_start, names=names)
-            end = _cron_token_value(raw_end, names=names)
-        else:
-            start = end = _cron_token_value(base, names=names)
-        for value in range(start, end + 1, step):
-            if minimum <= value <= maximum:
-                values.add(value)
-            elif maximum == 6 and value == 7:
-                values.add(0)
-    return values
-
-
 def _cron_matches(schedule: str, value: dt.datetime) -> bool:
-    fields = str(schedule or "").split()
-    if len(fields) != 5:
+    if len(str(schedule or "").split()) != 5:
         return False
-    minute, hour, day_of_month, month, day_of_week = fields
-    dow_names = {
-        "sun": 0,
-        "mon": 1,
-        "tue": 2,
-        "wed": 3,
-        "thu": 4,
-        "fri": 5,
-        "sat": 6,
-    }
-    minute_values = _cron_field_values(minute, minimum=0, maximum=59)
-    hour_values = _cron_field_values(hour, minimum=0, maximum=23)
-    dom_values = _cron_field_values(day_of_month, minimum=1, maximum=31)
-    month_values = _cron_field_values(month, minimum=1, maximum=12)
-    dow_values = _cron_field_values(day_of_week, minimum=0, maximum=6, names=dow_names)
-    if minute_values is not None and value.minute not in minute_values:
-        return False
-    if hour_values is not None and value.hour not in hour_values:
-        return False
-    if month_values is not None and value.month not in month_values:
-        return False
-
-    dom_matches = dom_values is None or value.day in dom_values
-    cron_weekday = value.isoweekday() % 7
-    dow_matches = dow_values is None or cron_weekday in dow_values
-    if dom_values is not None and dow_values is not None:
-        return dom_matches or dow_matches
-    return dom_matches and dow_matches
+    return cron_matches(schedule, value)
 
 
 def _scheduler_job_due_between(
@@ -643,7 +569,12 @@ def _filter_scheduler_due_services(
 
 
 def _report_globs(since: dt.datetime, now: dt.datetime) -> list[str]:
-    return report_globs(since, now, base_uris=_base_report_uris())
+    return build_report_globs(
+        since,
+        now,
+        env=os.environ,
+        base_uris=_base_report_uris(),
+    )
 
 
 def _run_gcloud(args: list[str]) -> subprocess.CompletedProcess[str]:
@@ -651,38 +582,16 @@ def _run_gcloud(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def _list_gcs_objects(gcs_glob: str, *, project: str | None) -> list[dict[str, Any]]:
-    def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
-        command = list(args)
-        if project:
-            command.extend(["--project", project])
-        return _run_gcloud(command)
-
-    return list_gcs_objects(gcs_glob, runner=runner)
+    return list_report_objects(gcs_glob, project=project, gcloud=_run_gcloud)
 
 
 def _cat_gcs_json(uri: str, *, project: str | None) -> dict[str, Any] | None:
-    observed: list[subprocess.CompletedProcess[str]] = []
-
-    def runner(args: list[str]) -> subprocess.CompletedProcess[str]:
-        command = list(args)
-        if project:
-            command.extend(["--project", project])
-        result = _run_gcloud(command)
-        observed.append(result)
-        return result
-
-    payload = cat_gcs_json(uri, runner=runner)
-    if not observed or observed[-1].returncode != 0:
-        return None
-    if payload:
-        return payload
-    # QPK returns {} for both an empty object and a read failure; a readable
-    # empty report must stay valid rather than being reported as unreadable.
-    try:
-        decoded = json.loads(observed[-1].stdout)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    return decoded if isinstance(decoded, dict) else None
+    return read_report_json(
+        uri,
+        project=project,
+        gcloud=_run_gcloud,
+        allow_empty=True,
+    )
 
 
 def _object_uri(entry: dict[str, Any]) -> str:
@@ -713,14 +622,14 @@ def _report_execution_status(payload: dict[str, Any]) -> str:
 
 
 def _report_no_op_reason(payload: dict[str, Any]) -> str:
-    summary = payload.get("summary")
-    nested_reason = summary.get("no_op_reason") if isinstance(summary, dict) else None
-    return str(payload.get("no_op_reason") or nested_reason or "").strip()
+    return report_no_op_reason(payload)
 
 
 def _is_expected_execution_guard(execution_status: str, no_op_reason: str) -> bool:
-    return execution_status.lower() == "blocked" and no_op_reason.lower().startswith(
-        EXPECTED_EXECUTION_GUARD_REASON_PREFIXES
+    return is_expected_execution_guard(
+        execution_status,
+        no_op_reason,
+        EXPECTED_EXECUTION_GUARD_REASON_PREFIXES,
     )
 
 
@@ -738,85 +647,36 @@ def _payload_matches(
     *,
     required_targets: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str, str]:
-    expected_platform = (os.environ.get("RUNTIME_HEARTBEAT_REPORT_PLATFORM") or "").strip().lower()
-    expected_scope = (os.environ.get("RUNTIME_HEARTBEAT_ACCOUNT_SCOPE") or "").strip().lower()
-    service_name = _payload_service_name(payload)
-    if expected_platform:
-        platform = str(payload.get("platform") or "").strip().lower()
-        if platform != expected_platform:
-            return False, "", f"platform={platform or '-'}"
-    if expected_scope:
-        account_scope = _payload_account_scope(payload).lower()
-        if account_scope != expected_scope:
-            return False, "", f"account_scope={account_scope or '-'}"
-    if required_services and service_name not in required_services:
-        return False, service_name, f"service_name={service_name or '-'}"
-    if not payload_matches(
+    return match_report_payload(
         payload,
-        platform=expected_platform,
-        services=required_services,
-        account_scope=expected_scope,
-    ):
-        return False, service_name, "payload_mismatch"
-    if required_targets:
-        matched_target, reason = match_payload_target(payload, required_targets)
-        if matched_target:
-            return True, matched_target, reason
-        target_services = {
-            str(target.get("service") or "").strip()
-            for target in required_targets
-        }
-        if service_name in target_services:
-            return False, service_name, reason
-    return True, service_name, "matched filters"
+        required_services,
+        expected_platform=(os.environ.get("RUNTIME_HEARTBEAT_REPORT_PLATFORM") or "").strip().lower(),
+        expected_scope=(os.environ.get("RUNTIME_HEARTBEAT_ACCOUNT_SCOPE") or "").strip().lower(),
+        required_targets=required_targets,
+    )
+
+
+def _report_policy() -> ReportPolicy:
+    def values(key: str, default: frozenset[str], *, upper: bool = False) -> frozenset[str]:
+        return frozenset(
+            value.upper() if upper else value.lower()
+            for value in (_split_values(os.environ.get(key)) or default)
+        )
+
+    return ReportPolicy(
+        accept_statuses=values("RUNTIME_HEARTBEAT_ACCEPT_STATUSES", DEFAULT_ACCEPT_STATUSES),
+        reject_statuses=values("RUNTIME_HEARTBEAT_REJECT_STATUSES", DEFAULT_REJECT_STATUSES),
+        accept_stages=values("RUNTIME_HEARTBEAT_ACCEPT_STAGES", DEFAULT_ACCEPT_STAGES, upper=True),
+        reject_stages=values("RUNTIME_HEARTBEAT_REJECT_STAGES", DEFAULT_REJECT_STAGES, upper=True),
+        allow_errors=_env_bool("RUNTIME_HEARTBEAT_ACCEPT_REPORTS_WITH_ERRORS", False),
+        require_status=_env_bool("RUNTIME_HEARTBEAT_REQUIRE_STATUS", False),
+        guard_prefixes=EXPECTED_EXECUTION_GUARD_REASON_PREFIXES,
+        allow_empty_payload=True,
+    )
 
 
 def _is_accepted_report(payload: dict[str, Any]) -> tuple[bool, str]:
-    accepted_statuses = {
-        value.lower()
-        for value in (_split_values(os.environ.get("RUNTIME_HEARTBEAT_ACCEPT_STATUSES")) or DEFAULT_ACCEPT_STATUSES)
-    }
-    reject_statuses = {
-        value.lower()
-        for value in (_split_values(os.environ.get("RUNTIME_HEARTBEAT_REJECT_STATUSES")) or DEFAULT_REJECT_STATUSES)
-    }
-    accepted_stages = {
-        value.upper()
-        for value in (_split_values(os.environ.get("RUNTIME_HEARTBEAT_ACCEPT_STAGES")) or DEFAULT_ACCEPT_STAGES)
-    }
-    reject_stages = {
-        value.upper()
-        for value in (_split_values(os.environ.get("RUNTIME_HEARTBEAT_REJECT_STAGES")) or DEFAULT_REJECT_STAGES)
-    }
-    allow_errors = _env_bool("RUNTIME_HEARTBEAT_ACCEPT_REPORTS_WITH_ERRORS", False)
-
-    status, stage = _report_status(payload)
-    status_key = status.lower()
-    stage_key = stage.upper()
-    execution_status = _report_execution_status(payload)
-    execution_status_key = execution_status.lower()
-    no_op_reason = _report_no_op_reason(payload)
-    errors = _report_errors(payload)
-    notification_failure = _report_notification_failure(payload)
-    if errors and not allow_errors:
-        return False, f"errors={len(errors)} status={status or '-'} stage={stage or '-'}"
-    if notification_failure:
-        return False, notification_failure
-    if status_key in reject_statuses or stage_key in reject_stages:
-        return False, f"rejected status={status or '-'} stage={stage or '-'}"
-    if execution_status_key in DEFAULT_REJECT_EXECUTION_STATUSES or (
-        execution_status_key == "blocked"
-        and not _is_expected_execution_guard(execution_status, no_op_reason)
-    ):
-        return False, f"rejected execution_status={execution_status}"
-    if status_key and status_key in accepted_statuses:
-        return True, f"status={status}"
-    if stage_key and stage_key in accepted_stages:
-        return True, f"stage={stage}"
-    if not status_key and not stage_key and not errors and not _env_bool("RUNTIME_HEARTBEAT_REQUIRE_STATUS", False):
-        return True, "report exists"
-    return False, f"unaccepted status={status or '-'} stage={stage or '-'}"
-
+    return evaluate_report(payload, _report_policy())
 
 
 def _market_closed_by_calendar(payload: dict[str, Any]) -> bool:
@@ -849,89 +709,62 @@ def _market_closed_by_calendar(payload: dict[str, Any]) -> bool:
         return False
 
 
-def _is_quiet_report(payload: dict[str, Any], *, now: dt.datetime | None = None) -> bool:
-    """Quiet a complete healthy receipt without duplicating the business notification."""
-    from interactive_brokers_platform.notifications.unified_adapter import verified_pending_summary
-    pending_is_known = verified_pending_summary(payload)
-    if payload.get("errors") != [] or not isinstance(payload.get("errors"), list):
-        return False
-    if _report_errors(payload) or _report_notification_failure(payload):
-        return False
-    started = _parse_timestamp(payload.get("started_at"), require_timezone=True)
-    finished = _parse_timestamp(payload.get("finished_at"), require_timezone=True)
-    if started is None or finished is None or finished < started or (now is not None and finished > now + dt.timedelta(minutes=5)):
-        return False
-    summary = payload.get("summary")
-    diagnostics = payload.get("diagnostics")
-    if not isinstance(summary, dict) or not isinstance(diagnostics, dict):
-        return False
-    for scope in (payload, summary, diagnostics):
-        scope_status = str(scope.get("status") or "").strip().lower()
-        scope_stage = str(scope.get("stage") or "").strip().upper()
-        if scope_status and scope_status not in {"ok", "success", "completed", "no_action", "skipped"}:
-            return False
-        if scope_stage == "FUNDING_BLOCKED" or (scope_stage and scope_stage not in DEFAULT_ACCEPT_STAGES):
-            return False
-        if any(scope.get(key) for key in (
-            "pending_reconciliation", "reconciliation_required", "execution_blocked",
-            "plugin_error", "persistence_error", "report_persistence_error", "notification_error",
-        )):
-            return False
-        for key in ("orders_submitted_count", "orders_pending_count", "orders_filled_count", "orders_partially_filled_count"):
-            if key in scope and (type(scope[key]) is not int or scope[key] < 0):
-                return False
-        execution_status = str(scope.get("execution_status") or "").strip().lower()
-        if execution_status and execution_status not in {"no_op", "no_action", "completed", "dry_run_completed", "executed", "submitted", "broker_acknowledged", "partially_filled", "pending"} and not (pending_is_known and execution_status == "pending_reconciliation"):
-            return False
+def _pending_scope(scope: Mapping[str, Any]) -> Mapping[str, Any]:
+    if str(scope.get("execution_status") or "").strip().lower() != "pending_reconciliation":
+        return scope
+    return {**scope, "execution_status": "pending"}
+
+
+def _quiet_payload(payload: dict[str, Any], *, pending_is_known: bool) -> dict[str, Any] | None:
+    """Validate the IBKR receipt and translate proven pending evidence."""
     if "execution_receipt" in payload:
         try:
             receipt = validate_execution_receipt(payload["execution_receipt"])
         except (ValueError, TypeError):
-            return False
+            return None
+        if receipt["outcome"] in {"failed", "risk_blocked"}:
+            return None
+        if receipt["outcome"] == "reconciliation_required" and not pending_is_known:
+            return None
+        if receipt["strategy_profile"] != payload.get("strategy_profile"):
+            return None
+        raw_platform = payload.get("platform")
+        normalized_platform = (
+            {
+                "interactive_brokers": "ibkr",
+                "charles_schwab": "schwab",
+            }.get(raw_platform, raw_platform)
+            if isinstance(raw_platform, str)
+            else raw_platform
+        )
+        if receipt["platform"] != normalized_platform:
+            return None
         if (
-            (receipt["outcome"] in {"reconciliation_required", "failed", "risk_blocked"} and not (pending_is_known and receipt["outcome"] == "reconciliation_required"))
-            or receipt["strategy_profile"] != payload.get("strategy_profile")
-            or receipt["platform"] != {"interactive_brokers": "ibkr", "charles_schwab": "schwab"}.get(payload.get("platform"), payload.get("platform"))
+            report_status(payload).lower() == "skipped"
+            and receipt["outcome"] not in QUIET_RECEIPT_OUTCOMES
         ):
-            return False
-    status, _stage = _report_status(payload)
-    if status.lower() == "skipped":
-        runtime_target = payload.get("runtime_target")
-        closure_payload = dict(payload)
-        for key in ("market", "market_calendar", "market_timezone"):
-            nested = runtime_target.get(key) if isinstance(runtime_target, dict) else None
-            if payload.get(key) and nested and payload[key] != nested:
-                return False
-            closure_payload[key] = payload.get(key) or nested
-        if diagnostics.get("skip_reason") != "market_closed":
-            return False
-        for scope in (payload, summary, diagnostics):
-            if any(scope.get(key) for key in (
-                "orders_submitted", "submitted_orders", "orders_pending", "orders_filled",
-                "orders_partially_filled", "option_orders_submitted", "option_orders_pending",
-                "option_orders_filled", "option_orders_partially_filled",
-            )):
-                return False
-            if any(scope.get(key, 0) != 0 for key in (
-                "orders_submitted_count", "orders_pending_count", "orders_filled_count", "orders_partially_filled_count",
-            )):
-                return False
-            if str(scope.get("execution_status") or "").lower() not in {"", "no_op", "no_action"}:
-                return False
-        if "execution_receipt" in payload and receipt["outcome"] not in {"not_due", "no_action", "no_signal", "no_rebalance"}:
-            return False
-        if not closure_payload.get("market") or not closure_payload.get("market_calendar"):
-            return False
-        try:
-            ZoneInfo(str(closure_payload.get("market_timezone") or ""))
-        except (ValueError, ZoneInfoNotFoundError):
-            return False
-        return _market_closed_by_calendar(closure_payload)
-    return (
-        status.lower() in {"ok", "success", "completed", "no_action"}
-        and (str(summary.get("execution_status") or "").lower() in {"no_op", "no_action", "completed", "dry_run_completed", "executed", "submitted", "broker_acknowledged", "partially_filled", "pending"} or pending_is_known)
-        and type(summary.get("orders_submitted_count")) is int
-        and summary["orders_submitted_count"] >= 0
+            return None
+    adjusted = dict(_pending_scope(payload) if pending_is_known else payload)
+    adjusted.pop("execution_receipt", None)
+    if pending_is_known:
+        for key in ("summary", "diagnostics"):
+            scope = payload.get(key)
+            if isinstance(scope, Mapping):
+                adjusted[key] = _pending_scope(scope)
+    return adjusted
+
+
+def _is_quiet_report(payload: dict[str, Any], *, now: dt.datetime | None = None) -> bool:
+    """Quiet a complete healthy receipt without duplicating the business notification."""
+    from interactive_brokers_platform.notifications.unified_adapter import verified_pending_summary
+
+    adjusted = _quiet_payload(payload, pending_is_known=verified_pending_summary(payload))
+    if adjusted is None:
+        return False
+    return is_quiet_report(
+        adjusted,
+        now=now,
+        market_closed_checker=_market_closed_by_calendar,
     )
 
 
