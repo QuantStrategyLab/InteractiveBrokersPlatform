@@ -260,7 +260,10 @@ def part_b(bucket: str) -> dict:
 
 
 def main() -> int:
-    bucket = os.environ.get("PARITY_EVIDENCE_BUCKET") or "qsl-runtime-logs-shared"
+    bucket = os.environ.get("PARITY_EVIDENCE_BUCKET", "")
+    if not bucket:
+        print("PARITY_EVIDENCE_BUCKET is required", file=sys.stderr)
+        return 2
     report: dict = {"bucket": bucket}
     if os.environ.get("PARITY_RELEASES_JSON"):
         report["A_release_evidence"] = part_a(bucket)
