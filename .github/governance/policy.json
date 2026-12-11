@@ -26,6 +26,8 @@
   "require_clearing_label_on_r2": true,
   "require_owner_approval_on_r2": true,
   "owner_approval_paths": [
+    ".github/workflows/",
+    ".github/governance/",
     ".github/scripts/",
     "Dockerfile",
     "containers/flex-daily/Dockerfile",
