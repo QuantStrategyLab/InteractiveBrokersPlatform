@@ -1,6 +1,8 @@
 {
   "action_files": [
     ".github/workflows/ci.yml",
-    ".github/workflows/docs-check.yml"
+    ".github/workflows/docs-check.yml",
+    ".github/workflows/engineering-governance.yml",
+    ".github/workflows/weekly-gitleaks.yml"
   ]
 }
