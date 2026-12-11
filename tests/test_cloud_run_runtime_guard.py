@@ -68,7 +68,7 @@ def test_telegram_token_falls_back_to_secret_manager(monkeypatch):
     monkeypatch.delenv("TELEGRAM_TOKEN", raising=False)
     monkeypatch.delenv("TG_TOKEN", raising=False)
     monkeypatch.setenv("TELEGRAM_TOKEN_SECRET_NAME", "platform-telegram-token")
-    monkeypatch.setenv("GCP_PROJECT_ID", "interactivebrokersquant")
+    monkeypatch.setenv("GCP_PROJECT_ID", "example-project")
     observed = {}
 
     def fake_run_gcloud(command):
@@ -87,7 +87,7 @@ def test_telegram_token_falls_back_to_secret_manager(monkeypatch):
         "--secret",
         "platform-telegram-token",
         "--project",
-        "interactivebrokersquant",
+        "example-project",
     ]
 
 
@@ -193,7 +193,7 @@ def test_cloud_run_log_since_uses_latest_ready_revision(monkeypatch):
 
     fallback = dt.datetime(2026, 7, 1, 6, 0, tzinfo=dt.timezone.utc)
     result = guard._cloud_run_log_since(
-        "interactivebrokersquant",
+        "example-project",
         "interactive-brokers-live-u1599-tqqq-service",
         fallback,
     )
@@ -206,7 +206,7 @@ def test_cloud_run_log_since_uses_latest_ready_revision(monkeypatch):
         "describe",
         "interactive-brokers-live-u1599-tqqq-service",
         "--project",
-        "interactivebrokersquant",
+        "example-project",
         "--region",
         "us-central1",
         "--format=json",

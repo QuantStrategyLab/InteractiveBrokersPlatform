@@ -23,7 +23,7 @@ uploaded. No selectors, raw identities, aliases, assets or private row are
 logged or uploaded. It does not write the expected list. A missing binding is a
 safe stop, not permission to invent an identity.
 
-The probe creates one nonce-named Cloud Run Job in interactivebrokersquant,
+The probe creates one nonce-named Cloud Run Job in the IBKR GCP project,
 us-central1, using the existing c995 immutable image and original runtime SA.
 Its Python command overrides the application entrypoint, uses isolated stdlib
 only, clears its own environment and contacts only metadata email/token and

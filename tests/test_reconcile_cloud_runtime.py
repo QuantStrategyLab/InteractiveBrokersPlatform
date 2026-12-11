@@ -124,7 +124,7 @@ class ReconcileCloudRuntimeTests(unittest.TestCase):
 
         with mock.patch.object(rcr, "_run", side_effect=fake_run):
             rcr.ensure_latest_traffic(
-                project="interactivebrokersquant",
+                project="example-project",
                 region="us-central1",
                 targets=[target],
                 expected_commit="abc123",
@@ -156,7 +156,7 @@ class ReconcileCloudRuntimeTests(unittest.TestCase):
         with mock.patch.object(rcr, "_run", side_effect=fake_run):
             with self.assertRaisesRegex(rcr.ReconcileError, "No Ready revision"):
                 rcr.ensure_latest_traffic(
-                    project="interactivebrokersquant",
+                    project="example-project",
                     region="us-central1",
                     targets=[target],
                     expected_commit="abc123",
@@ -324,7 +324,7 @@ class ReconcileCloudRuntimeTests(unittest.TestCase):
 
         with mock.patch.object(rcr, "_run", side_effect=fake_run):
             rcr.ensure_latest_traffic(
-                project="interactivebrokersquant",
+                project="example-project",
                 region="us-central1",
                 targets=[target],
                 expected_commit="abc123",
@@ -370,7 +370,7 @@ class ReconcileCloudRuntimeTests(unittest.TestCase):
         ):
             rcr.delete_legacy_schedulers(
                 platform="ibkr",
-                project="interactivebrokersquant",
+                project="example-project",
                 region="us-central1",
                 scheduler_location="us-central1",
                 targets=[target],
