@@ -330,7 +330,7 @@ def test_resolve_gce_instance_ip_can_use_external_mode(strategy_module, monkeypa
             assert zone == "us-central1-a"
             assert instance == "ib-gateway"
             assert prefer_internal is False
-            return "35.211.181.174"
+            return "203.0.113.10"
 
     monkeypatch.setattr(strategy_module, "get_compute_discovery", FakeComputeDiscovery)
     monkeypatch.setattr(strategy_module, "get_project_id", lambda: "test-project")
@@ -338,7 +338,7 @@ def test_resolve_gce_instance_ip_can_use_external_mode(strategy_module, monkeypa
 
     resolved = strategy_module.resolve_gce_instance_ip("ib-gateway", "us-central1-a")
 
-    assert resolved == "35.211.181.174"
+    assert resolved == "203.0.113.10"
 
 
 def test_default_ranking_pool_uses_voo_xlk_smh(strategy_module):

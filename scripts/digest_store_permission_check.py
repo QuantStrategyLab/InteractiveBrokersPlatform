@@ -20,11 +20,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
-BUCKET = os.environ.get("DIGEST_STORE_BUCKET", "qsl-runtime-logs-shared")
+BUCKET = os.environ.get("DIGEST_STORE_BUCKET", "")
 PREFIX = os.environ.get("DIGEST_STORE_PREFIX", "digest-candidates/")
 PERMS = (
     "storage.objects.create",
@@ -51,6 +52,9 @@ def _get(url: str, token: str | None) -> tuple[int, dict]:
 
 
 def main() -> int:
+    if not BUCKET:
+        print("DIGEST_STORE_BUCKET is required", file=sys.stderr)
+        return 2
     token = subprocess.run(
         ["gcloud", "auth", "print-access-token"], check=True, capture_output=True, text=True
     ).stdout.strip()
