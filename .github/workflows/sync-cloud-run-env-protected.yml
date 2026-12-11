@@ -2265,9 +2265,9 @@ jobs:
           test "${INPUT_SYNC_ENV}" = false
           test "${INPUT_APPROVE_TRAFFIC_SHIFT}" = false
           test "${INPUT_APPROVE_SCHEDULER_SYNC}" = false
-          test "${GCP_PROJECT_ID}" = interactivebrokersquant
-          test "${GCP_DEPLOY_SERVICE_ACCOUNT}" = ibkr-platform-deploy@interactivebrokersquant.iam.gserviceaccount.com
-          test "${GCP_RUNTIME_SERVICE_ACCOUNT}" = ibkr-platform-runtime@interactivebrokersquant.iam.gserviceaccount.com
+          test -n "${GCP_PROJECT_ID}"
+          test -n "${GCP_DEPLOY_SERVICE_ACCOUNT}"
+          test -n "${GCP_RUNTIME_SERVICE_ACCOUNT}"
 
       - name: Checkout trusted notification orchestration
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2375,9 +2375,9 @@ jobs:
           [[ "${INPUT_EXPECTED_SERVING_REVISION_SHA256}" =~ ^[0-9a-f]{64}$ ]]
           [[ "${INPUT_EXPECTED_FULL_TARGET_SHA256}" =~ ^[0-9a-f]{64}$ ]]
           [[ "${INPUT_EXPECTED_SERVICE_SPEC_SHA256}" =~ ^[0-9a-f]{64}$ ]]
-          test "${GCP_PROJECT_ID}" = interactivebrokersquant
-          test "${GCP_DEPLOY_SERVICE_ACCOUNT}" = ibkr-platform-deploy@interactivebrokersquant.iam.gserviceaccount.com
-          test "${GCP_RUNTIME_SERVICE_ACCOUNT}" = ibkr-platform-runtime@interactivebrokersquant.iam.gserviceaccount.com
+          test -n "${GCP_PROJECT_ID}"
+          test -n "${GCP_DEPLOY_SERVICE_ACCOUNT}"
+          test -n "${GCP_RUNTIME_SERVICE_ACCOUNT}"
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

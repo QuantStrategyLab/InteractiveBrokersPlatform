@@ -364,7 +364,7 @@ def test_scheduler_aware_named_fallback_uses_service_alias(monkeypatch):
 
 def test_main_skips_when_no_scheduler_main_job_is_due(monkeypatch, capsys):
     monkeypatch.delenv("RUNTIME_HEARTBEAT_REQUIRED_SERVICES", raising=False)
-    monkeypatch.setenv("GCP_PROJECT_ID", "interactivebrokersquant")
+    monkeypatch.setenv("GCP_PROJECT_ID", "example-project")
     monkeypatch.setenv("RUNTIME_HEARTBEAT_NAME", "Monthly runtime")
     monkeypatch.setenv("RUNTIME_HEARTBEAT_REPORT_PLATFORM", "interactive_brokers")
     monkeypatch.setenv("CLOUD_RUN_SERVICE", "ibkr-monthly-service")
@@ -825,7 +825,7 @@ def test_telegram_token_falls_back_to_secret_manager(monkeypatch):
     monkeypatch.delenv("TELEGRAM_TOKEN", raising=False)
     monkeypatch.delenv("TG_TOKEN", raising=False)
     monkeypatch.setenv("TELEGRAM_TOKEN_SECRET_NAME", "platform-telegram-token")
-    monkeypatch.setenv("GCP_PROJECT_ID", "interactivebrokersquant")
+    monkeypatch.setenv("GCP_PROJECT_ID", "example-project")
     observed = {}
 
     def fake_run_gcloud(command):
@@ -844,7 +844,7 @@ def test_telegram_token_falls_back_to_secret_manager(monkeypatch):
         "--secret",
         "platform-telegram-token",
         "--project",
-        "interactivebrokersquant",
+        "example-project",
     ]
 
 

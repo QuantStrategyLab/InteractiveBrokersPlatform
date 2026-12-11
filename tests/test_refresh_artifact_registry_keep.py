@@ -7,7 +7,7 @@ import unittest
 from scripts.refresh_artifact_registry_keep import KEEP_ID, refresh
 
 
-PROJECT = "interactivebrokersquant"
+PROJECT = "example-project"
 REGION = "us-central1"
 REPOSITORY = "cloud-run-source-deploy"
 IMAGE_REPO = f"{REGION}-docker.pkg.dev/{PROJECT}/{REPOSITORY}/interactivebrokersplatform/cloud-run"
