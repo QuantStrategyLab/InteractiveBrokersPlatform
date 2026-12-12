@@ -407,6 +407,13 @@ class GcsV2CycleClaimStore:
     def _blob(self, signal_date: str) -> Any:
         return _blob_for(self._bucket, f"{self._claims_prefix}/{_req_date(signal_date)}.json")
 
+    def has_prior_claim(self, signal_date: str) -> bool:
+        prefix = f"{self._claims_prefix}/"
+        earlier = self._bucket.list_blobs(
+            prefix=prefix, end_offset=f"{prefix}{_req_date(signal_date)}.json", max_results=1,
+        )
+        return next(iter(earlier), None) is not None
+
     def load_claim(self, signal_date: str) -> tuple[V2CycleClaim, int]:
         expected = _req_date(signal_date)
         body, generation = _download(self._blob(expected), missing="v2_state_not_found")

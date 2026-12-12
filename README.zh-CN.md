@@ -23,6 +23,16 @@ InteractiveBrokersPlatform 是 QuantStrategyLab 的 Interactive Brokers 多市�
 
 该入口仅限 paper：配置的 IB Gateway 模式和 runtime target 的 execution mode 都必须是 `paper`，实际 Gateway 端口必须是配置的 paper 端口（`4002` 或 `7497`；`4001`、`7496` 等 live 端口会被拒绝），且 `RUNTIME_TARGET_ENABLED` 不能解析为 true。`IBKR_DRY_RUN_ONLY` 不能解析为 false；当它和 `QSL_IBKR_DRY_RUN_ONLY` 都未设置时默认为 true（dry-run），与 `resolve_dry_run_env` 一致。否则该入口返回 403/409 拒绝。
 
+## V2 每日模拟盘调仓
+
+工作日美东开盘时向私有模拟盘服务发送带身份验证的 `POST /v2-paper-autonomous`，请求体固定为 `{}`。休市跳过。按冻结的 V2 桶 A 规则，只有月末收盘后的首个 NYSE 交易日可按该信号调仓。其余交易日检查停机标记、心跳、持仓刷新、挂单、现金和风控状态，记录零单并保留原市场状态。限价单要求实时双边报价（类型 1），买入前持续复核美元已结算现金。每笔最多等待十秒确认，拒单或超时保留未决记录。实际成交另行核对。
+
+启用 `IBKR_V2_PAPER_AUTONOMOUS_ENABLED=true`，关闭 `IBKR_V2_PAPER_EXECUTE_ENABLED` 和常规运行目标，保留纯现金模拟账户绑定。用 `IBKR_V2_PAPER_START` 和 `IBKR_V2_PAPER_END` 指定首个交易日和截至日期（含当天，YYYY-MM-DD）。通过受保护配置提供 `TIINGO_API_KEY`、`IBKR_V2_PAPER_FROZEN_NAV_USD`、`IBKR_V2_PAPER_STATE_GCS_URI`、`IBKR_V2_PAPER_CLAIM_GCS_PREFIX` 和 `IBKR_V2_PAPER_HALT_MARKER_GCS_URI`。仅首日且 `IBKR_V2_PAPER_ALLOW_BOOTSTRAP=true` 时允许初始化。已有基线须沿用高水位、市场状态、资金缩放状态与执行记录。
+
+默认 dry-run，不写检查点。仅 `IBKR_DRY_RUN_ONLY=false` 时允许提交模拟订单。上个交易日缺少完成记录、执行中断或提交失败时，先对账再恢复，禁止删除执行记录重试。独立运维任务 `python -m scripts.v2_paper_marker_heartbeat` 只更新仍有效、未暂停、有到期时间且 actor 为 `owner-v2-paper-schedule` 的标记，写入时检查对象版本并保留原到期时间。执行服务只需读取标记。
+
+恢复前暂停调度，等待在途请求结束，核对挂单、成交、持仓、已结算现金与风险检查点。确认可以沿用现有风险数值后，用同一存储配置执行 `python -m scripts.v2_paper_resolve --signal-date <YYYY-MM-DD> --orders-placed <count> --confirm-reconciled`。按时间先后逐日处理，填写每个阻塞日的上一交易日日期。缺失记录时笔数填零。仅首次执行失败且已批准冻结基线时加 `--bootstrap`。工具按对象版本对齐高水位与资金缩放日期，最后写入 `resolved_by_owner`。冲突时先核查三个对象。下一交易日恢复，重新累计连续无故障天数。
+
 ## 普通 profile 与 snapshot-backed profile
 
 普通 runtime profile 通常可以直接基于 market history 或 portfolio state 执行。Snapshot-backed profile 需要先从对应 snapshot pipeline 获取当前 artifact bundle，平台才应该执行。平台不应该自行判断策略资格，而应消费策略仓和 snapshot 仓发布的状态与产物。

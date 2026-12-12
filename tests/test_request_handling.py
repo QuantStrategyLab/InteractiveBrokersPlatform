@@ -47,6 +47,7 @@ def test_cloud_run_route_contracts_are_registered(strategy_module):
         "/quote-sample": ["POST"],
         "/v2-paper-dry-run": ["POST"],
         "/v2-paper-execute": ["POST"],
+        "/v2-paper-autonomous": ["POST"],
         "/reconcile": ["POST"],
         "/settle": ["POST"],
         "/live-permission-probe": ["POST"],
