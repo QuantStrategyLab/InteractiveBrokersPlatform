@@ -164,3 +164,53 @@ def test_flex_period_return_honors_stable_binding_flag():
         account_selector=("U00001234",),
         deployment_selector="live",
     )
+
+
+def test_runtime_daily_header_uses_stable_id_only_when_enabled(monkeypatch):
+    from scripts import publish_ibkr_runtime_daily as daily_publisher
+
+    expected = {
+        "expected_project_id": "example-gcp-project",
+        "expected_service_name": "ibkr-example-service",
+        "expected_account_scope": "live",
+        "expected_account_selector": ("U00001234",),
+        "expected_deployment_selector": "live",
+    }
+    identity = {name: expected["expected_" + name] for name in (
+        "project_id", "service_name", "account_scope", "account_selector", "deployment_selector")}
+    stable_id = publisher._stable_bound_source_id(**identity)
+    legacy_id = publisher._bound_source_id(**identity, runtime_revision="ibkr-svc-00001-aaa")
+    seen = []
+
+    class Boom(Exception):
+        pass
+
+    def stop_after_header(**_kwargs):
+        raise Boom
+
+    monkeypatch.setattr(daily_publisher.daily, "project_ibkr_runtime_daily", lambda *a, **k: None)
+    monkeypatch.setattr(daily_publisher.daily, "project_ibkr_runtime_daily_from_archive", stop_after_header)
+    real = publisher._stable_bound_source_id
+    monkeypatch.setattr(publisher, "_stable_bound_source_id", lambda **k: seen.append(real(**k)) or seen[-1])
+
+    kwargs = dict(target_key="t", account_key="a", business_date="2026-09-29", observed_at=None,
+                  token="fixture-token", origin="https://fixture.example")
+    monkeypatch.setenv("IBKR_ACCOUNT_FACTS_STABLE_BINDING", "true")
+    try:
+        daily_publisher.publish_once(expected=dict(expected), **kwargs)
+    except Boom:
+        pass
+    assert seen == [stable_id] and stable_id != legacy_id
+
+
+def test_account_facts_workflows_enable_stable_binding():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+    for name in (
+        "execution-report-heartbeat.yml",
+        "publish-ibkr-primary-day-once.yml",
+        "publish-ibkr-flex-period-return.yml",
+        "check-ibkr-flex-configuration.yml",
+    ):
+        assert 'IBKR_ACCOUNT_FACTS_STABLE_BINDING: "true"' in (root / name).read_text(encoding="utf-8"), name

@@ -25,8 +25,11 @@ def publish_once(*, expected, target_key, account_key, business_date, observed_a
     # Validate target and day before accessing the archive.
     daily.project_ibkr_runtime_daily([], expected=expected, target_key=target_key,
                                      business_date=business_date, observed_at=observed_at)
-    source_id = publisher._bound_source_id(**{name: expected["expected_" + name] for name in (
-        "project_id", "service_name", "runtime_revision", "account_scope", "account_selector", "deployment_selector")})
+    stable = publisher._stable_binding_enabled()
+    source_id = (publisher._stable_bound_source_id if stable else publisher._bound_source_id)(
+        **{name: expected["expected_" + name] for name in (
+            "project_id", "service_name", *(() if stable else ("runtime_revision",)),
+            "account_scope", "account_selector", "deployment_selector")})
     projection = daily.project_ibkr_runtime_daily_from_archive(expected=expected, target_key=target_key,
                                                                 business_date=business_date, observed_at=observed_at)
     payload = json.dumps(projection, ensure_ascii=True, separators=(",", ":")).encode()
