@@ -821,7 +821,25 @@ def test_report_with_failed_notification_delivery_is_rejected():
     assert "notification delivery not acknowledged" in reason
 
 
+@pytest.mark.parametrize("preferred,expected", [("new-token", "new-token"), ("", "old-token")])
+def test_heartbeat_telegram_token_precedence(monkeypatch, preferred, expected):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", preferred)
+    monkeypatch.setenv("TELEGRAM_TOKEN", "old-token")
+    monkeypatch.setenv("GLOBAL_TELEGRAM_CHAT_ID", "synthetic-chat")
+    urls = []
+
+    def send(request, timeout):
+        urls.append(request.full_url)
+        return _FakeTelegramResponse()
+
+    monkeypatch.setattr(heartbeat.urllib.request, "urlopen", send)
+    assert heartbeat._telegram_token() == expected
+    assert heartbeat._send_telegram("synthetic alert")
+    assert len(urls) == 1 and f"/bot{expected}/" in urls[0]
+
+
 def test_telegram_token_falls_back_to_secret_manager(monkeypatch):
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     monkeypatch.delenv("TELEGRAM_TOKEN", raising=False)
     monkeypatch.delenv("TG_TOKEN", raising=False)
     monkeypatch.setenv("TELEGRAM_TOKEN_SECRET_NAME", "platform-telegram-token")

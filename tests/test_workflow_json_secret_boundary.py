@@ -128,6 +128,9 @@ def test_json_crosses_secret_boundary_before_any_execution(name: str) -> None:
         else:
             assert f"      {key}:\n        required: false" in declared
             value = f"vars.{key} || secrets.{key}" if key in PROTECTED else f"secrets.{key}"
+            if name == "execution-report-heartbeat" and key == "TELEGRAM_TOKEN":
+                value = "secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN"
+                assert f"{key}: ${{{{ {value} }}}}" in _jobs(caller)["account-facts-publisher"]
             assert f"      {key}: ${{{{ {value} }}}}" in passed
     for key in PROTECTED:
         assert f"vars.{key}" not in callee
