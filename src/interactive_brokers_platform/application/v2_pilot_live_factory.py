@@ -174,22 +174,31 @@ class _OrderBook:
             self.executions.add((ex.execId, _identity(ex), row.contract.symbol, ex.side))
         return rows
 
-    def receipt(self, attempt_id: str, ids: set[str]) -> dict:
-        ack = self.settlement._read(attempt_id, "pilot_ack")
-        if not ack or not set(ack["execution_ids"]) <= ids:
-            raise PilotCapRejected(_REVIEW)
-        return ack
-
-    def known_evidence(self, attempt_id, broker_id, key, facts, attempt):
+    def known_evidence(self, attempt_id, broker_id, item, facts, attempt):
         if broker_id and attempt["certainty"] == "TERMINAL":
-            self.receipt(attempt_id, {f.execution_id for f in facts.fills if f.order_key == key})
-        return PilotOrderEvidence(attempt_id, broker_id, key)
+            if _verified_identity(self, facts, attempt_id, item, attempt) is None:
+                raise PilotCapRejected(_REVIEW)
+        return PilotOrderEvidence(attempt_id, broker_id, item.order.order_key)
 
 
-def _unknown_resolution(
+def _related(identity, expected):
+    p, c, n, ref = identity
+    perm, client, number, attempt_id = expected
+    return p == perm or (c, n) == (client, number) or ref == attempt_id
+
+
+def _consistent(identity, expected):
+    p, c, n, ref = identity
+    perm, client, number, attempt_id = expected
+    return (p in (0, perm) and (c, n) in ((0, 0), (client, 0), (client, number))
+            and ref in ("", attempt_id))
+
+
+def _verified_identity(
     book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
-) -> PilotUnknownResolution | None:
-    ib, keys, store = book.ib, book.keys, book.settlement
+) -> tuple[int, int, int, str] | None:
+    """Require the submission, first receipt and native fills to identify one order."""
+    keys, store = book.keys, book.settlement
     account = facts.exposure.account_id
     order = item.order
     identities = [identity for identity, key in keys.items() if key == order.order_key]
@@ -201,42 +210,47 @@ def _unknown_resolution(
     ):
         return None
 
-    def related(identity):
-        p, c, n, ref = identity
-        return p == perm or (c, n) == (client, number) or ref == attempt_id
-
-    def consistent(identity):
-        p, c, n, ref = identity
-        return (p in (0, perm) and (c, n) in ((0, 0), (client, 0), (client, number))
-                and ref in ("", attempt_id))
-
+    expected = (perm, client, number, attempt_id)
     broker_id = f"{client}:{number}"
     pending = store._read(attempt_id, "pending")
     broker = store._read(attempt_id, "broker")
     permanent = store._read(attempt_id, "permanent")
     ids = {f.execution_id for f in facts.fills if f.order_key == order.order_key}
-    ack = book.receipt(attempt_id, ids)
+    ack = store._read(attempt_id, "pilot_ack")
     if (not pending or pending["attempt_id"] != attempt_id or pending["client_id"] != client
             or (pending["symbol"], pending["side"], pending["quantity"]) != (order.symbol, order.side, order.quantity)
             or store._read(attempt_id, "not_submitted") is not None
             or (broker is not None and broker["order_id"] != str(number))
             or (permanent is not None and permanent["permanent_id"] != perm)
             or attempt["observation"]["broker_order_id"] not in (None, broker_id)
+            or not ack or not set(ack["execution_ids"]) <= ids
             or ack["account"] != account or ack["order_ref"] != attempt_id
-            or not all(consistent(identity) for identity in ack["identities"])
-            or any(related(identity) for identity in book.active)):
+            or not all(_consistent(identity, expected) for identity in ack["identities"])
+            or any(_related(identity, expected) for identity in book.active)):
         return None
 
     for eid, identity, symbol, side in book.executions:
-        if related(identity) or eid in ids:
-            if (identity != (perm, client, number, attempt_id) or eid not in ids
+        if _related(identity, expected) or eid in ids:
+            if (identity != expected or eid not in ids
                     or symbol != order.symbol or side != ("BOT" if order.side == "buy" else "SLD")):
                 return None
+    return expected
+
+
+def _unknown_resolution(
+    book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
+) -> PilotUnknownResolution | None:
+    expected = _verified_identity(book, facts, attempt_id, item, attempt)
+    if expected is None:
+        return None
+    perm, client, number, _ = expected
+    broker_id = f"{client}:{number}"
+    ib, account, order = book.ib, facts.exposure.account_id, item.order
 
     # A local Trade can still hold the reference we sent. Require the broker
     # to echo it on a unique completed order, including after a timeout.
     def matches(trade):
-        return related(_identity(trade.order)) or related(_identity(trade.orderStatus))
+        return _related(_identity(trade.order), expected) or _related(_identity(trade.orderStatus), expected)
 
     previous = ib.RaiseRequestErrors
     try:
@@ -249,7 +263,7 @@ def _unknown_resolution(
     trade = completed[0]
     terminal, contract, status = trade.order, trade.contract, trade.orderStatus.status
     if (terminal.account != account or terminal.permId != perm or terminal.orderRef != attempt_id
-            or not consistent(_identity(terminal)) or not consistent(_identity(trade.orderStatus))
+            or not _consistent(_identity(terminal), expected) or not _consistent(_identity(trade.orderStatus), expected)
             or (contract.symbol, contract.secType, contract.currency) != (order.symbol, "STK", "USD")
             or terminal.action.lower() != order.side or terminal.totalQuantity != order.quantity
             or terminal.orderType != "LMT" or exact_decimal(terminal.lmtPrice, "limit") != order.limit_price
@@ -264,7 +278,7 @@ def _unknown_resolution(
         if len(callbacks) != 1:
             return None
         callback = callbacks[0].orderStatus
-        if (callbacks[0].order.account != account or not consistent(_identity(callbacks[0].order))
+        if (callbacks[0].order.account != account or not _consistent(_identity(callbacks[0].order), expected)
                 or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
                 or callback.status != status or callback.filled != filled
                 or (status == "Filled" and callback.remaining != 0)):
@@ -309,7 +323,7 @@ def _reconcile_pilot_orders(
             if attempt.get("certainty") == "UNKNOWN" or "pilot_resolution" in attempt:
                 unknown[attempt_id] = item
             else:
-                outcomes[attempt_id] = book.known_evidence(attempt_id, broker_id, key, facts, attempt)
+                outcomes[attempt_id] = book.known_evidence(attempt_id, broker_id, item, facts, attempt)
             # A missing receipt ID does not invalidate the trusted mapping
             # for provisional fills. It cannot by itself settle the order.
             if (broker_id or attempt_id not in unknown) and any(

@@ -927,22 +927,47 @@ def test_unknown_acknowledged_execution_on_another_order_is_not_coverage(live):
     assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
 
 
-def test_terminal_receipt_cannot_replace_acknowledged_execution_after_restart(live):
+@pytest.mark.parametrize("conflict,restart", [
+    (None, False), (None, True), ("permanent", False), ("permanent", True),
+    ("fill_ref", False), ("client", False), ("missing_ack", True), ("ack-different", True),
+])
+def test_terminal_receipt_requires_matching_execution_identity(live, conflict, restart):
     original = live.ib.placeOrder
 
     def filled(*args):
         placed = original(*args)
+        placed.order.permId = 22 if conflict == "permanent" else 21
         placed.orderStatus = SimpleNamespace(status="Filled", filled=2, avgFillPrice=50)
-        placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId="ack-different"))]
+        ids = ["ack-different"] if conflict == "ack-different" else ["fill-0", "fill-1"]
+        placed.fills = [fill(eid, fee=0) for eid in ids]
+        for row in placed.fills:
+            row.execution.acctNumber = PILOT_ACCOUNT
+            row.execution.permId = placed.order.permId
+            row.execution.orderRef = placed.order.orderRef
+        if conflict == "client":
+            placed.fills[0].execution.clientId = 2
         return placed
 
     live.ib.placeOrder = filled
     assert live.run().status == "completed"
     [item] = live.risk.read_state().pending
+    assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "TERMINAL"
+    if restart:
+        live.ib = TradingIB(PILOT_ACCOUNT)
+        live.runtime = replace(live.runtime, ib=live.ib, _working={})
     _broker_book(live, 2)
-    live.runtime = replace(live.runtime, _working={})
-    assert live.run().status == "blocked"
-    assert live.risk.read_state().pending == (item,)
+    if conflict == "fill_ref":
+        live.ib.executions[0].execution.orderRef = "other"
+    if conflict == "missing_ack":
+        del live.objects[next(key for key in live.objects if key.endswith("/pilot_ack.json"))]
+    receipt = live.run()
+    state = live.risk.read_state()
+    if conflict:
+        assert receipt.status == "blocked" and "PILOT_RECONCILIATION_REQUIRED" in receipt.reasons
+        assert state.review_required and state.pending == (item,)
+    else:
+        assert receipt.status == "completed" and not state.review_required and not state.pending
+        assert {f.execution_id for f in state.fills} == {"fill-0", "fill-1"}
 
 
 def test_ack_working_partial_then_filled(live):
