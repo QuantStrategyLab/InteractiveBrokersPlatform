@@ -583,7 +583,7 @@ class V2PreSubmitGuardedExecutionPort:
             if pilot_wiring is not None:
                 raise ValueError("PILOT_WIRING_CONFLICT")
             if config.mode == "pilot_live":
-                delegate = _PostCapFreshnessPort(delegate, self._recheck_active_context_after_pilot_cap)
+                delegate = _PostCapFreshnessPort(delegate, self._recheck_strict_pilot)
             self._inner_port = StrictPilotCapGuardedExecutionPort(
                 delegate, delegate_account_id=config.account_id,
                 guard=strict_pilot.guard, load_facts=strict_pilot.load_facts,
@@ -971,6 +971,13 @@ class V2PreSubmitGuardedExecutionPort:
         if reasons:
             raise SessionGuardRejected(reasons[0])
         return context.checked_at
+
+    def _recheck_strict_pilot(self) -> None:
+        # Already inside dispatch, but the broker delegate has not run yet.
+        try:
+            self._recheck_active_context_after_pilot_cap()
+        except V2PreSubmitBlocked as exc:
+            raise SessionGuardRejected(exc.reason_codes[0]) from exc
 
     def _recheck_active_context_after_pilot_cap(self) -> None:
         context = getattr(self._active_context, "context", None)
