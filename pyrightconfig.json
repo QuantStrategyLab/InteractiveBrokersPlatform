@@ -11,7 +11,11 @@
     "tests/test_v2_pilot_config.py",
     "tests/test_v2_pilot_facts.py",
     "src/interactive_brokers_platform/application/v2_pilot_market.py",
-    "tests/test_v2_pilot_market.py"
+    "tests/test_v2_pilot_market.py",
+    "src/interactive_brokers_platform/application/v2_pilot_rehearsal.py",
+    "src/interactive_brokers_platform/entrypoints/v2_pilot_rehearsal.py",
+    "tests/pilot_rehearsal_support.py",
+    "tests/test_v2_pilot_rehearsal.py"
   ],
   "extraPaths": [
     "src",
