@@ -82,7 +82,7 @@ def _check_observation(row: Any, now: datetime) -> None:
         _require(getattr(row, field, now) == now)
 
 
-def _account_values(ib: Any, account: str, now: datetime) -> dict[str, Decimal]:
+def _account_values(ib: Any, account: str, now: datetime) -> tuple[dict[str, Decimal], bool]:
     # Observe the very same bounded account download as the native cash check.
     # ib_insync AccountValue has no timestamp. Never synthesize simultaneity
     # from separate cache reads. Honor explicit timestamps on stamped feeds.
@@ -98,6 +98,7 @@ def _account_values(ib: Any, account: str, now: datetime) -> dict[str, Decimal]:
         ib.accountValueEvent.disconnect(observe)
     _require(settled is not None and settled >= 0)
     values = {}
+    nav_consistent = True
     for row in rows:
         if row.tag not in _TAGS or row.currency == "BASE":
             continue
@@ -110,13 +111,16 @@ def _account_values(ib: Any, account: str, now: datetime) -> dict[str, Decimal]:
                 raise
             # Either subscription can supply the valid value before the refresh ends.
             continue
-        if row.tag in values:
-            _require(values[row.tag] == amount)
+        if row.tag in values and values[row.tag] != amount:
+            _require(row.tag == "NetLiquidation")
+            # Keep the largest observable loss for QPK even on a disputed refresh.
+            nav_consistent = False
+            amount = min(values[row.tag], amount)
         values[row.tag] = amount
     _require("TotalCashValue" in values and "SettledCash" in values and values["SettledCash"] >= 0)
     for tag in _LOSS_TAGS:
         values.setdefault(tag, _MISSING)
-    return values
+    return values, nav_consistent
 
 
 def _symbol(contract: Any, config: PilotRuntimeConfig) -> str:
@@ -274,7 +278,7 @@ def collect_pilot_facts(
         ib.RequestTimeout = min(timeout, 10) if timeout > 0 else 10
         ib.RaiseRequestErrors = True
         book = read_book()
-        values = _account_values(ib, account, now)
+        values, nav_consistent = _account_values(ib, account, now)
         _require(read_book() == book)
     finally:
         ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
@@ -334,7 +338,7 @@ def collect_pilot_facts(
     loss = PilotLossFacts(
         key, "USD", now, day == baseline.pilot_start, baseline.day_start_nav_usd, nav,
         day_flow, pilot_flow, realized, unrealized, pending_costs, limits.fee_buffer_usd,
-        reconciled=clean and events.explained and all(values[tag].is_finite() for tag in _LOSS_TAGS),
+        reconciled=clean and events.explained and nav_consistent and all(values[tag].is_finite() for tag in _LOSS_TAGS),
     )
     risk = PilotRiskFacts(account_facts, exposure, loss, fills, baseline.observed_at)
     available = settled - buys - limits.cash_reserve_usd - pending_costs - limits.fee_buffer_usd

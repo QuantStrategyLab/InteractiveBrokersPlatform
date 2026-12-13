@@ -413,6 +413,25 @@ def test_nonpositive_nav_reaches_both_risk_views(nav):
     assert facts.loss.nav_usd == facts.exposure.nav_usd == D(nav)
 
 
+@pytest.mark.parametrize("first,second", [("0", "940"), ("940", "0"), ("940", "-1"), ("960", "940")])
+def test_conflicting_nav_preserves_loss_latches_and_stops_evidence(tmp_path, first, second):
+    clock = NOW
+    guard = make_guard(tmp_path, lambda: clock)
+    ib = FakeIB()
+    assert not guard.initialize(approval_id=config().limits.approval_id, facts=collect(ib).risk).reasons
+    clock += timedelta(seconds=1)
+    ib.dual_updates("NetLiquidation", first, second)
+    ib.values["RealizedPnL"].value = "-60"
+    facts = collect(ib, now=clock).risk
+    assert not facts.loss.reconciled
+    assert facts.loss.nav_usd == facts.exposure.nav_usd == min(D(first), D(second))
+    stopped = guard.observe_pilot_risk(facts=facts)
+    assert {"PILOT_DAILY_LOSS_LATCHED", "MAX_LOSS_REACHED", "PILOT_LOSS_EVIDENCE_STOP"} <= set(stopped.reasons)
+    state = make_guard(tmp_path, lambda: clock).read_state()
+    assert state.daily_latched_at == state.max_loss_latched_at == state.loss_evidence_stopped_at == clock
+    assert state.last_gap_at is None
+
+
 @pytest.mark.parametrize("missing", ["RealizedPnL", "UnrealizedPnL", "NetLiquidation"])
 @pytest.mark.parametrize("duplicate_invalid", [False, True])
 def test_remaining_loss_evidence_latches_both_limits_across_rebound(tmp_path, missing, duplicate_invalid):
