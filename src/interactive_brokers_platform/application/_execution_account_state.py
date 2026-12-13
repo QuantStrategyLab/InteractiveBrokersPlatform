@@ -300,8 +300,7 @@ class _SettledCashDeadlineIB:
                 self.remaining_buying_power, _investable_buying_power(value, self._reserved),
             )
 
-    def prepare_intent(self, intent, *, exchange, currency):
-        """Finish blocking qualification, then bind the resized journal intent."""
+    def _qualify_intent(self, intent, exchange, currency):
         from ib_insync import Stock
 
         if (not self._account_id or currency.upper() != self._currency
@@ -310,6 +309,17 @@ class _SettledCashDeadlineIB:
         contract = Stock(intent.symbol, exchange, currency)
         self._ib.qualifyContracts(contract)
         self._contract = contract
+
+    def prepare_claimed_intent(self, intent, *, exchange, currency):
+        """V2 already reserved a fixed whole-share intent and its commission."""
+        self._qualify_intent(intent, exchange, currency)
+        if self._invalid or intent.quantity * intent.limit_price > self.remaining_buying_power:
+            raise RuntimeError("settled_cash_changed")
+        self.prepared_quantity = intent.quantity
+
+    def prepare_intent(self, intent, *, exchange, currency):
+        """Finish blocking qualification, then bind the resized journal intent."""
+        self._qualify_intent(intent, exchange, currency)
         quantity = min(intent.quantity, _floor_order_quantity(
             self.remaining_buying_power * 0.95 / intent.limit_price,
             quantity_step=self._quantity_step,

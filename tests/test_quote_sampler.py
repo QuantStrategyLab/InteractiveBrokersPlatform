@@ -861,6 +861,65 @@ class MarketDataTypeIB(FakeIB):
         return super().reqMktData(contract, *_args, **_kwargs)
 
 
+@pytest.mark.parametrize(
+    "reported_type, ask", [(None, 100.01), (1, 100.01), (1, None), (2, 100.01), (3, 100.01), (4, 100.01)]
+)
+def test_realtime_waits_for_own_sdk_type_callback(monkeypatch, reported_type, ask):
+    from ib_insync import IB, Ticker
+
+    ib = IB()
+    clock = FakeClock()
+    cancelled = []
+    original = ib.wrapper.marketDataType
+    monkeypatch.setattr(ib, "qualifyContracts", lambda contract: [contract])
+    monkeypatch.setattr(ib.client, "getReqId", lambda: 81)
+    monkeypatch.setattr(ib.client, "reqMarketDataType", lambda kind: None)
+    monkeypatch.setattr(ib.client, "cancelMktData", cancelled.append)
+
+    def subscribe(req_id, *_args):
+        ticker = ib.wrapper.reqId2Ticker[req_id]
+        assert isinstance(ticker, Ticker) and ticker.marketDataType == 1
+        ticker.bid, ticker.ask, ticker.time = 100.0, ask, NOW
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if clock() == 0.05:
+            ib.wrapper.marketDataType(80, 1)  # Unrelated request.
+        elif clock() == 0.1 and reported_type is not None:
+            ib.client.decoder.interpret(["58", "1", "81", str(reported_type)])
+
+    monkeypatch.setattr(ib.client, "reqMktData", subscribe)
+    monkeypatch.setattr(ib, "sleep", sleep)
+    sample = fetch_quote_samples(
+        ib, ("QQQ",), clock=clock, realtime_only=True, wait_seconds=0.2,
+    )["QQQ"]
+    assert cancelled == [81]
+    assert ib.wrapper.marketDataType == original
+    if reported_type == 1 and ask is not None:
+        assert sample.error is None and sample.market_data_type == 1
+        assert sample.latency_ms == 100
+    else:
+        assert sample.error == "realtime_quote_required"
+        if reported_type is None or ask is None:
+            assert clock() == 0.2
+
+
+def test_realtime_only_does_not_infer_missing_ticker_type_from_request():
+    clock = FakeClock()
+    ib = MarketDataTypeIB(clock, {1, 3})
+    request = ib.reqMktData
+
+    def missing_type(*args):
+        ticker = request(*args)
+        ticker.marketDataType = None
+        return ticker
+
+    ib.reqMktData = missing_type
+    samples = fetch_quote_samples(ib, ("QQQ",), clock=clock, realtime_only=True)
+    assert ib.subscriptions == [("QQQ", 1)]
+    assert samples["QQQ"].error == "realtime_quote_required"
+
+
 def test_delayed_market_data_fallback_matches_dry_run_helper_and_reports_type():
     clock = FakeClock()
     fake_ib = MarketDataTypeIB(clock, {3})
