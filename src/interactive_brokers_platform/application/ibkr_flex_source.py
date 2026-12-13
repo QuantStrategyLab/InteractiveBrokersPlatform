@@ -387,6 +387,14 @@ def _finite_decimal(value: object) -> bool:
     return math.isfinite(float(value))
 
 
+def _native_accounts_match(
+    statement: ElementTree.Element, account: str, sections: Collection[str] = CONFIGURED_COVERAGE_SECTIONS,
+) -> bool:
+    native_tags = set(sections) | {CONFIGURED_COVERAGE_SECTIONS[name] for name in sections}
+    return all(row.get("accountId", "").strip() in {"", account}
+               for row in statement.iter() if row.tag in native_tags)
+
+
 def _recovery_comparability(statement, ledger, account: str, period: Mapping[str, object]) -> dict[str, object]:
     """Classify only fields and known scope; never emit or compare financial values."""
     if statement is None or ledger is None:
@@ -483,10 +491,7 @@ def diagnose_configured_flex_coverage(
             try:
                 ledger = build_flex_ledger(report, expected_account_ids=(account,),
                                            allowed_report_account_ids=allowed)
-                native_rows = set(CONFIGURED_COVERAGE_SECTIONS) | {
-                    name for name in CONFIGURED_COVERAGE_SECTIONS.values() if name is not None}
-                if any(row.get("accountId", "").strip() not in {"", account}
-                       for row in statement.iter() if row.tag in native_rows):
+                if not _native_accounts_match(statement, account):
                     error = FlexSourceError("IBKR Flex statement row account scope mismatch",
                                             endpoint="GetStatement", category="scope")
                     error.safe_diagnostic["nested_account_mismatch"] = True
