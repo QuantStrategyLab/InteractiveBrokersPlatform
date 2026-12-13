@@ -133,9 +133,64 @@ def _advance_working(
     owner.derived_total = (filled, price, gross) if price * filled != gross else None
 
 
+def _identity(row: Any) -> tuple[int, int, int, str]:
+    return (getattr(row, "permId", 0), getattr(row, "clientId", 0),
+            getattr(row, "orderId", 0), getattr(row, "orderRef", ""))
+
+
+@dataclass
+class _OrderBook:
+    """Retain native identities from both snapshot reads before QPK normalization."""
+    ib: Any
+    keys: OrderKeys
+    settlement: SettlementStore
+    active: set[tuple[int, int, int, str]] = field(default_factory=set)
+    executions: set[tuple[str, tuple[int, int, int, str], str, str]] = field(default_factory=set)
+
+    def __getattr__(self, name):
+        return getattr(self.ib, name)
+
+    def __setattr__(self, name, value):
+        if name in ("RequestTimeout", "RaiseRequestErrors"):
+            setattr(self.ib, name, value)
+        else:
+            super().__setattr__(name, value)
+
+    def _open(self, trades):
+        for trade in trades:
+            self.active.update((_identity(trade.order), _identity(trade.orderStatus)))
+        return trades
+
+    def reqAllOpenOrders(self):
+        return self._open(self.ib.reqAllOpenOrders())
+
+    def openTrades(self):
+        return self._open(self.ib.openTrades())
+
+    def reqExecutions(self, request):
+        rows = self.ib.reqExecutions(request)
+        for row in rows:
+            ex = row.execution
+            self.executions.add((ex.execId, _identity(ex), row.contract.symbol, ex.side))
+        return rows
+
+    def receipt(self, attempt_id: str, ids: set[str]) -> dict:
+        ack = self.settlement._read(attempt_id, "pilot_ack")
+        if not ack or not set(ack["execution_ids"]) <= ids:
+            raise PilotCapRejected(_REVIEW)
+        return ack
+
+    def known_evidence(self, attempt_id, broker_id, key, facts, attempt):
+        if broker_id and attempt["certainty"] == "TERMINAL":
+            self.receipt(attempt_id, {f.execution_id for f in facts.fills if f.order_key == key})
+        return PilotOrderEvidence(attempt_id, broker_id, key)
+
+
 def _unknown_resolution(
-    ib: Any, account: str, attempt_id: str, item: PilotOrderReservation, keys: OrderKeys,
+    book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
 ) -> PilotUnknownResolution | None:
+    ib, keys, store = book.ib, book.keys, book.settlement
+    account = facts.exposure.account_id
     order = item.order
     identities = [identity for identity, key in keys.items() if key == order.order_key]
     if len(identities) != 1:
@@ -145,13 +200,48 @@ def _unknown_resolution(
         other != identities[0] and (other[0] == perm or other[1:] == (client, number)) for other in keys
     ):
         return None
+
+    def related(identity):
+        p, c, n, ref = identity
+        return p == perm or (c, n) == (client, number) or ref == attempt_id
+
+    def consistent(identity):
+        p, c, n, ref = identity
+        return (p in (0, perm) and (c, n) in ((0, 0), (client, 0), (client, number))
+                and ref in ("", attempt_id))
+
+    broker_id = f"{client}:{number}"
+    pending = store._read(attempt_id, "pending")
+    broker = store._read(attempt_id, "broker")
+    permanent = store._read(attempt_id, "permanent")
+    ids = {f.execution_id for f in facts.fills if f.order_key == order.order_key}
+    ack = book.receipt(attempt_id, ids)
+    if (not pending or pending["attempt_id"] != attempt_id or pending["client_id"] != client
+            or (pending["symbol"], pending["side"], pending["quantity"]) != (order.symbol, order.side, order.quantity)
+            or store._read(attempt_id, "not_submitted") is not None
+            or (broker is not None and broker["order_id"] != str(number))
+            or (permanent is not None and permanent["permanent_id"] != perm)
+            or attempt["observation"]["broker_order_id"] not in (None, broker_id)
+            or ack["account"] != account or ack["order_ref"] != attempt_id
+            or not all(consistent(identity) for identity in ack["identities"])
+            or any(related(identity) for identity in book.active)):
+        return None
+
+    for eid, identity, symbol, side in book.executions:
+        if related(identity) or eid in ids:
+            if (identity != (perm, client, number, attempt_id) or eid not in ids
+                    or symbol != order.symbol or side != ("BOT" if order.side == "buy" else "SLD")):
+                return None
+
     # A local Trade can still hold the reference we sent. Require the broker
     # to echo it on a unique completed order, including after a timeout.
+    def matches(trade):
+        return related(_identity(trade.order)) or related(_identity(trade.orderStatus))
+
     previous = ib.RaiseRequestErrors
     try:
         ib.RaiseRequestErrors = True
-        completed = [t for t in ib.reqCompletedOrders(apiOnly=False)
-                     if t.order.permId == perm or t.order.orderRef == attempt_id]
+        completed = [t for t in ib.reqCompletedOrders(apiOnly=False) if matches(t)]
     finally:
         ib.RaiseRequestErrors = previous
     if len(completed) != 1:
@@ -159,7 +249,7 @@ def _unknown_resolution(
     trade = completed[0]
     terminal, contract, status = trade.order, trade.contract, trade.orderStatus.status
     if (terminal.account != account or terminal.permId != perm or terminal.orderRef != attempt_id
-            or (terminal.orderId and (terminal.clientId, terminal.orderId) != (client, number))
+            or not consistent(_identity(terminal)) or not consistent(_identity(trade.orderStatus))
             or (contract.symbol, contract.secType, contract.currency) != (order.symbol, "STK", "USD")
             or terminal.action.lower() != order.side or terminal.totalQuantity != order.quantity
             or terminal.orderType != "LMT" or exact_decimal(terminal.lmtPrice, "limit") != order.limit_price
@@ -168,28 +258,29 @@ def _unknown_resolution(
     # ib_insync gives completed orders a default zero OrderStatus. Take the
     # explicit quantity and use only an independent orderStatus average.
     filled = exact_decimal(terminal.filledQuantity, "filled")
-    callbacks = [t for t in ib.trades() if t.orderStatus.permId == perm]
+    callbacks = [t for t in ib.trades() if matches(t) and t is not trade]
     gross = Decimal(0)
     if filled or callbacks:
         if len(callbacks) != 1:
             return None
         callback = callbacks[0].orderStatus
-        if (callbacks[0].order.account != account or (callback.clientId, callback.orderId) != (client, number)
+        if (callbacks[0].order.account != account or not consistent(_identity(callbacks[0].order))
+                or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
                 or callback.status != status or callback.filled != filled
                 or (status == "Filled" and callback.remaining != 0)):
             return None
         gross = filled * exact_decimal(callback.avgFillPrice, "price")
-    return PilotUnknownResolution(account, attempt_id, f"{client}:{number}", status, filled, gross, terminal.orderRef)
+    return PilotUnknownResolution(account, attempt_id, broker_id, status, filled, gross, terminal.orderRef)
 
 
 def _observe_unknown(
     guard: PilotReservationGuard, facts: PilotRiskFacts, unknown: dict[str, PilotOrderReservation],
-    keys: OrderKeys, ib: Any,
+    book: _OrderBook, attempts: dict,
 ) -> None:
     resolution = None
     try:
         for attempt_id, item in unknown.items():
-            resolution = _unknown_resolution(ib, facts.exposure.account_id, attempt_id, item, keys)
+            resolution = _unknown_resolution(book, facts, attempt_id, item, attempts[attempt_id])
             if resolution is not None:
                 break
     except Exception:
@@ -201,8 +292,9 @@ def _observe_unknown(
 
 
 def _reconcile_pilot_orders(
-    guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, keys: OrderKeys, ib: Any,
+    guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, book: _OrderBook,
 ) -> PilotReconciliation:
+    keys = book.keys
     try:
         state = guard.read_state()
         bound = {p.attempt_id: p for p in state.pending if p.attempt_id is not None}
@@ -217,7 +309,7 @@ def _reconcile_pilot_orders(
             if attempt.get("certainty") == "UNKNOWN" or "pilot_resolution" in attempt:
                 unknown[attempt_id] = item
             else:
-                outcomes[attempt_id] = PilotOrderEvidence(attempt_id, broker_id, key)
+                outcomes[attempt_id] = book.known_evidence(attempt_id, broker_id, key, facts, attempt)
             # A missing receipt ID does not invalidate the trusted mapping
             # for provisional fills. It cannot by itself settle the order.
             if (broker_id or attempt_id not in unknown) and any(
@@ -235,7 +327,7 @@ def _reconcile_pilot_orders(
         raise PilotCapRejected(*observation.reasons or (_REVIEW,)) from exc
     if bound:
         if unknown:
-            _observe_unknown(guard, facts, unknown, keys, ib)
+            _observe_unknown(guard, facts, unknown, book, attempts)
         for attempt_id, outcome in outcomes.items():
             guard.reconcile_submission(
                 reservation_id=bound[attempt_id].reservation_id, facts=facts, outcome=outcome,
@@ -388,6 +480,7 @@ class _PilotCycle:
         self.day = runtime.baseline.trade_date
         self.release_id = submission_release_digest(runtime.release)
         self.store = ExecutionMarkerStore(local_dir=None, cloud_prefix_uri=runtime.namespace.execution_marker)
+        self.settlement = SettlementStore(self.store, account_id=config.account_id, profile=runtime.binding.strategy_id)
         self.cap = GcsPilotCapStateStore(runtime.namespace.capital_state)
         self.batch: PilotControlPermit | None = None
         self.orders: list[PilotOrderResult] = []
@@ -446,10 +539,10 @@ class _PilotCycle:
         if market.reason:
             raise SessionGuardRejected(market.reason)
         self.market = market
-        self.order_keys = dict(r.read_order_keys())
+        self.book = _OrderBook(r.ib, dict(r.read_order_keys()), self.settlement)
         return collect_pilot_facts(
-            ib=r.ib, config=self.config, baseline=r.baseline, quotes=market.quotes,
-            flex_report=r.read_flex(), order_keys=self.order_keys, now=r.now(),
+            ib=self.book, config=self.config, baseline=r.baseline, quotes=market.quotes,
+            flex_report=r.read_flex(), order_keys=self.book.keys, now=r.now(),
         )
 
     def _guard(self, intent_id: str) -> _BoundGuard:
@@ -475,7 +568,7 @@ class _PilotCycle:
             raise PilotCapRejected("PILOT_FACTS_INCOMPLETE", _REVIEW) from exc
         self.reconciliation = PilotReconciliation(orders="unresolved", fills="unresolved")
         self.reconciliation = _reconcile_pilot_orders(
-            self.risk, self.current.risk, self.r._working, self.order_keys, self.r.ib,
+            self.risk, self.current.risk, self.r._working, self.book,
         )
 
     def _wire(self, signal_date: date, plan: PilotPlan) -> None:
@@ -606,18 +699,33 @@ class _PilotCycle:
             except Exception as exc:
                 raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
 
-        def submit(ib: Any) -> ExecutionReport:
-            def place(contract, broker_order):
-                broker_order.orderRef = self.risk.grant.attempt_id
-                self.submitted += 1
-                trade = ib.placeOrder(contract, broker_order)
-                if getattr(trade.orderStatus, "filled", None) is None:
-                    raise ValueError(_REVIEW)
-                self.acknowledged_ids = frozenset(f.execution.execId for f in getattr(trade, "fills", ()))
-                return trade
+        def place(contract, broker_order):
+            attempt_id = self.risk.grant.attempt_id
+            broker_order.orderRef = attempt_id
+            self.submitted += 1
+            trade = None
+            try:
+                trade = r.ib.placeOrder(contract, broker_order)
+            finally:
+                # Persist before report normalization or order binding can fail.
+                # Even a timeout has an explicit empty receipt. A missing write
+                # must never be mistaken for one on restart.
+                submitted = trade.order if trade is not None else broker_order
+                executions = [f.execution for f in getattr(trade, "fills", ())]
+                self.acknowledged_ids = frozenset(ex.execId for ex in executions)
+                self.settlement._create(attempt_id, "pilot_ack", {
+                    "account": submitted.account, "order_ref": submitted.orderRef,
+                    "identities": [list(_identity(row)) for row in
+                                   (submitted, getattr(trade, "orderStatus", None), *executions)],
+                    "execution_ids": sorted(self.acknowledged_ids),
+                })
+            if trade is None or getattr(trade.orderStatus, "filled", None) is None:
+                raise ValueError(_REVIEW)
+            return trade
 
+        def submit(ib: Any) -> ExecutionReport:
             report = submit_order_intent(
-                SimpleNamespace(qualifyContracts=qualified, placeOrder=place), order,
+                SimpleNamespace(qualifyContracts=qualified, placeOrder=ib.placeOrder), order,
                 account_id=self.config.account_id, stock_factory=lambda *_: contract, pre_place_check=pre_place,
             )
             if report.average_fill_price is not None and not math.isfinite(report.average_fill_price):
@@ -627,8 +735,7 @@ class _PilotCycle:
         before = self.submitted
         try:
             report = track_submission(
-                r.ib, order, store=SettlementStore(self.store, account_id=self.config.account_id,
-                                                  profile=r.binding.strategy_id),
+                SimpleNamespace(client=r.ib.client, placeOrder=place), order, store=self.settlement,
                 attempt_id=self.risk.grant.attempt_id, source_run_id=self.risk.session.intent_id, clock=r.now,
                 submit=submit,
             )

@@ -41,6 +41,9 @@ class Objects(dict):
     def list(self, prefix):
         return [key for key in self if key.startswith(prefix)]
 
+    def exists(self, key):
+        return key in self
+
     def read_text(self, key):
         return self[key]
 
@@ -666,6 +669,7 @@ def _broker_book(live, quantity, price: float = 50, *, prices=None):
     ib.executions = [fill(eid=f"fill-{i}", price=p, fee=0) for i, p in enumerate(prices)]
     for row in ib.executions:
         row.execution.acctNumber = PILOT_ACCOUNT
+        row.execution.orderRef = item.attempt_id
     ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), quantity, price)]
     ib.values["TotalCashValue"].value = str(1000 - sum(Decimal(str(p)) for p in prices))
     ib.active = []
@@ -683,8 +687,14 @@ def _unknown_submission(live, fault):
 
     def uncertain(*args):
         placed = original(*args)
-        if fault == "incomplete":
+        if fault in ("incomplete", "permanent", "ack-different", "fill-0"):
             placed.orderStatus.status = "Filled"
+            if fault == "permanent":
+                placed.order.permId = 22
+            if fault in ("ack-different", "fill-0"):
+                placed.orderStatus.filled = 1
+                placed.orderStatus.avgFillPrice = 50
+                placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId=fault))]
             return placed
         if fault == "guard_after_place":
             raise SessionGuardRejected("late")
@@ -803,6 +813,136 @@ def test_unknown_terminal_conflict_retains_reservation(live, conflict):
     assert len(state.provisional_fills) == 2 and state.filled_turnover_usd == 100
     assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
     assert not live.ib.RaiseRequestErrors and len(live.ib.writes) == 1
+
+
+def _assert_unknown_blocks_new_signal(live, item, filled):
+    weights = {"QLD": Decimal("0.2" if filled else "0.1")}
+    live.plan = PilotPlan(weights, weights, True, (), (live.order,))
+    # The first claim was for yesterday. A new date would otherwise allow a new buy.
+    qualified = live.ib.qualified
+    receipt = live.run()
+    assert receipt.status == "blocked" and "PILOT_RECONCILIATION_REQUIRED" in receipt.reasons
+    state = live.risk.read_state()
+    assert state.review_required and state.pending == (item,) and not state.fills
+    assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
+    assert len(live.ib.writes) == 1 and live.ib.qualified == qualified
+
+
+@pytest.mark.parametrize("conflict", ["fill_ref", "permanent", "submitted", "extra_callback", "callback_ref"])
+def test_unknown_conflicting_identity_blocks_new_signal(live, conflict):
+    from ib_insync import Trade
+
+    item = _unknown_submission(live, "permanent" if conflict == "permanent" else "timeout")
+    quantity = 0 if conflict in ("submitted", "extra_callback") else 2
+    _, callback = _terminal_book(live, item, quantity)
+    if conflict == "fill_ref":
+        live.ib.executions[0].execution.orderRef = "other"
+    elif conflict == "permanent":
+        # Only the persisted receipt retains the original permId after a restart.
+        live.ib.writes[0][1].permId = 21
+    elif conflict == "submitted":
+        callback.permId, callback.status = 22, "Submitted"
+    elif conflict == "extra_callback":
+        contract, order = live.ib.writes[0]
+        extra = replace(callback, permId=22, status="Submitted")
+        live.ib.trades = lambda: [Trade(contract, order, callback), Trade(contract, order, extra)]
+    elif conflict == "callback_ref":
+        live.ib.writes[0][1].orderRef = "other"
+    live.runtime = replace(live.runtime, _working={})
+    _assert_unknown_blocks_new_signal(live, item, quantity)
+
+
+def test_unknown_does_not_offer_resolution_with_conflicting_open_order(live, monkeypatch):
+    item = _unknown_submission(live, "timeout")
+    _terminal_book(live, item, 0)
+    working = trade("BUY")
+    working.order.account, working.order.orderRef = PILOT_ACCOUNT, item.attempt_id
+    working.order.permId, working.order.orderId = 22, 8
+    working.order.totalQuantity, working.orderStatus.filled = 2, 0
+    live.ib.cached = [working]
+    live.runtime = replace(live.runtime, read_order_keys=lambda: {
+        (21, 1, 7): item.order.order_key, (22, 1, 8): "other",
+    })
+    resolutions = []
+    observe = PilotReservationGuard.observe_pilot_risk
+
+    def capture(guard, *, facts, resolution=None):
+        resolutions.append(resolution)
+        return observe(guard, facts=facts, resolution=resolution)
+
+    monkeypatch.setattr(PilotReservationGuard, "observe_pilot_risk", capture)
+    _assert_unknown_blocks_new_signal(live, item, 0)
+    assert resolutions == [None]
+
+
+def test_missing_first_receipt_cannot_be_treated_as_empty(live, monkeypatch):
+    create = live.objects.create_text
+
+    def fail_ack(key, value, content_type):
+        if key.endswith("/pilot_ack.json"):
+            raise OSError("unavailable")
+        return create(key, value, content_type)
+
+    monkeypatch.setattr(live.objects, "create_text", fail_ack)
+    item = _unknown_submission(live, "ack-different")
+    _terminal_book(live, item)
+    _assert_unknown_blocks_new_signal(live, item, 2)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("ack", ["ack-different", "fill-0"])
+def test_unknown_first_receipt_execution_ids_survive_restart(live, restart, ack):
+    item = _unknown_submission(live, ack)
+    if restart:
+        writes = live.ib.writes
+        live.ib = TradingIB(PILOT_ACCOUNT)
+        live.ib.writes = writes
+        live.runtime = replace(live.runtime, ib=live.ib, _working={})
+    _terminal_book(live, item)
+    if ack == "fill-0":
+        assert live.run().status == "completed"
+        assert not live.risk.read_state().pending
+    else:
+        _assert_unknown_blocks_new_signal(live, item, 2)
+        assert {f.execution_id for f in live.risk.read_state().provisional_fills} == {"fill-0", "fill-1"}
+
+
+def test_unknown_acknowledged_execution_on_another_order_is_not_coverage(live):
+    from ib_insync import Position, Stock
+
+    item = _unknown_submission(live, "ack-different")
+    _terminal_book(live, item)
+    other = fill("ack-different", fee=0)
+    other.execution.acctNumber = PILOT_ACCOUNT
+    other.execution.orderRef = "other"
+    other.execution.permId, other.execution.orderId = 22, 8
+    live.ib.executions.append(other)
+    live.ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), 3, 50)]
+    live.ib.values["TotalCashValue"].value = "850"
+    live.runtime = replace(live.runtime, read_order_keys=lambda: {
+        (21, 1, 7): item.order.order_key, (22, 1, 8): "other",
+    }, _working={})
+    assert live.run().status == "blocked"
+    assert live.risk.read_state().pending == (item,)
+    assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
+
+
+def test_terminal_receipt_cannot_replace_acknowledged_execution_after_restart(live):
+    original = live.ib.placeOrder
+
+    def filled(*args):
+        placed = original(*args)
+        placed.orderStatus = SimpleNamespace(status="Filled", filled=2, avgFillPrice=50)
+        placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId="ack-different"))]
+        return placed
+
+    live.ib.placeOrder = filled
+    assert live.run().status == "completed"
+    [item] = live.risk.read_state().pending
+    _broker_book(live, 2)
+    live.runtime = replace(live.runtime, _working={})
+    assert live.run().status == "blocked"
+    assert live.risk.read_state().pending == (item,)
 
 
 def test_ack_working_partial_then_filled(live):
