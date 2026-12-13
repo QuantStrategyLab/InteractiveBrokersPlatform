@@ -1,0 +1,343 @@
+"""Read-only IB pilot facts. No cached balance or inferred opening baseline."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotAccountFacts
+from quant_platform_kit.common.pilot_reservations import PilotFill, PilotRiskFacts
+from quant_platform_kit.risk.pilot_execution_limits import (
+    PilotExposureFacts, PilotLossFacts, PilotQuote, PilotReservation,
+)
+from quant_platform_kit.risk.pilot_live_cap import exact_decimal
+
+from ._execution_account_state import _settled_cash_for_currency
+from .broker_reconciliation import _load_recent_executions, load_read_only_open_trades
+from .ibkr_flex_ledger import build_flex_ledger
+from .ibkr_flex_source import FlexReport
+from .v2_pilot_cash_events import PilotFill as CashEventFill
+from .v2_pilot_cash_events import reconcile_cash_events
+from .v2_pilot_config import PilotRuntimeConfig
+
+_ET = ZoneInfo("America/New_York")
+_ZERO = Decimal(0)
+_LOSS_TAGS = {"NetLiquidation", "RealizedPnL", "UnrealizedPnL"}
+_TAGS = _LOSS_TAGS | {"TotalCashValue", "SettledCash"}
+# QPK rejects non-finite evidence independently for NAV and P&L.
+_MISSING = Decimal("NaN")
+# Account-scoped (permId, clientId, orderId) -> original QPK reservation key.
+OrderKeys = Mapping[tuple[int, int, int], str]
+
+
+@dataclass(frozen=True)
+class PilotBaseline:
+    """Protected reconciled inputs. Roll the realized offset at broker resets."""
+
+    account_id: str
+    pilot_start: date
+    trade_date: date
+    day_start_nav_usd: Decimal
+    realized_offset_usd: Decimal
+    initial_unrealized_usd: Decimal
+    flex_through: date  # latest completed statement date expected by the caller
+    observed_at: datetime  # in the configured Flex time zone for local event timestamps
+    cash_usd: Decimal
+    positions: Mapping[str, int]
+    execution_ids: frozenset[str]  # this broker day's fills already in cash_usd
+
+
+@dataclass(frozen=True)
+class PilotSnapshot:
+    risk: PilotRiskFacts
+    cash_usd: Decimal
+    settled_cash_usd: Decimal
+    # Deduct any uncovered local reservations before sizing a new buy.
+    available_settled_cash_usd: Decimal
+    cash_event_reason: str | None
+
+
+def _require(ok: bool) -> None:
+    if not ok:
+        raise ValueError("PILOT_FACTS_INCOMPLETE")
+
+
+def _number(value: Any) -> Decimal:
+    return exact_decimal(Decimal(value) if isinstance(value, str) else value, "pilot_fact")
+
+
+def _shares(value: Any) -> Decimal:
+    qty = _number(value)
+    _require(qty >= 0 and qty == qty.to_integral_value())
+    return qty
+
+
+def _check_observation(row: Any, now: datetime) -> None:
+    _require(not getattr(row, "stale", False))
+    for field in ("as_of", "observed_at"):
+        _require(getattr(row, field, now) == now)
+
+
+def _account_values(ib: Any, account: str, now: datetime) -> dict[str, Decimal]:
+    # Observe the very same bounded account download as the native cash check.
+    # ib_insync AccountValue has no timestamp. Never synthesize simultaneity
+    # from separate cache reads. Honor explicit timestamps on stamped feeds.
+    rows = []
+
+    def observe(row: Any) -> None:
+        rows.append(row)
+
+    ib.accountValueEvent.connect(observe)
+    try:
+        settled = _settled_cash_for_currency(ib, currency="USD", account_ids=(account,))
+    finally:
+        ib.accountValueEvent.disconnect(observe)
+    _require(settled is not None and settled >= 0)
+    values = {}
+    for row in rows:
+        if row.tag not in _TAGS or row.currency == "BASE":
+            continue
+        _require(row.account == account and row.currency == "USD" and not row.modelCode)
+        _check_observation(row, now)
+        try:
+            amount = _number(row.value)
+        except (ArithmeticError, ValueError):
+            if row.tag not in _LOSS_TAGS:
+                raise
+            # Either subscription can supply the valid value before the refresh ends.
+            continue
+        if row.tag == "NetLiquidation" and amount <= 0:
+            continue
+        if row.tag in values:
+            _require(values[row.tag] == amount)
+        values[row.tag] = amount
+    _require("TotalCashValue" in values and "SettledCash" in values and values["SettledCash"] >= 0)
+    for tag in _LOSS_TAGS:
+        values.setdefault(tag, _MISSING)
+    return values
+
+
+def _symbol(contract: Any, config: PilotRuntimeConfig) -> str:
+    _require(contract.secType == "STK" and contract.currency == "USD")
+    _require(contract.symbol in config.limits.allowed_symbols)
+    return contract.symbol
+
+
+def _positions(rows: Any, config: PilotRuntimeConfig, now: datetime) -> dict[str, tuple[Decimal, Decimal]]:
+    _require(isinstance(rows, (tuple, list)))
+    positions = {}
+    for row in rows:
+        _require(row.account == config.account_id)
+        _check_observation(row, now)
+        qty = _shares(row.position)
+        if not qty:
+            continue
+        symbol = _symbol(row.contract, config)
+        cost = _number(row.avgCost)
+        _require(symbol not in positions and cost >= 0)
+        positions[symbol] = (qty, cost)
+    return positions
+
+
+def _order_key(row: Any, keys: OrderKeys) -> str:
+    identity = (row.permId, row.clientId, row.orderId)
+    return keys.get(identity) or f"external/{row.permId}/{row.clientId}/{row.orderId}"
+
+
+def _working(
+    trades: tuple[Any, ...], config: PilotRuntimeConfig, day: date,
+    keys: OrderKeys, quotes: Mapping[str, PilotQuote], now: datetime,
+) -> dict[str, tuple[PilotReservation, Decimal, str]]:
+    working = {}
+    for trade in trades:
+        order, status = trade.order, trade.orderStatus
+        _check_observation(status, now)
+        _require(order.account == config.account_id and order.orderType == "LMT")
+        _require(order.tif == "DAY" and not order.outsideRth)
+        symbol = _symbol(trade.contract, config)
+        key = _order_key(order, keys)
+        remaining = _shares(status.remaining)
+        filled = _shares(status.filled)
+        _require(remaining > 0 and remaining + filled == _shares(order.totalQuantity))
+        side = order.action.lower()
+        limit = _number(order.lmtPrice)
+        _require(limit > 0 and side in ("buy", "sell"))
+        price = limit
+        if side == "sell":
+            quote = quotes[symbol]
+            _require(quote.symbol == symbol and quote.currency == "USD")
+            price = max(limit, _number(quote.ask))
+        bound = (remaining * price).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+        item = PilotReservation(key, config.limits.cap_record.binding.account_key, day,
+                                symbol, side, remaining, limit, bound)
+        evidence = (item, filled, getattr(status, "status", ""))
+        _require(working.setdefault(key, evidence) == evidence)
+    return working
+
+
+def _executions(
+    ib: Any, config: PilotRuntimeConfig, prior: PilotBaseline, now: datetime, keys: OrderKeys,
+    day_start: datetime,
+) -> dict[str, tuple[PilotFill, str, str, datetime, Decimal | None]]:
+    from ib_insync import ExecutionFilter
+
+    # An interval spanning 20:00 ET needs earlier fills for cash only.
+    start = min(day_start, prior.observed_at).replace(microsecond=0)
+    request = ExecutionFilter(acctCode=config.account_id, time=start.astimezone(timezone.utc).strftime("%Y%m%d %H:%M:%S UTC"))
+    rows = _load_recent_executions(ib, execution_filter=request, require_response=True)
+    # ib_insync attaches commissions to the first Fill instance, which may
+    # predate reqExecutions. Use the cache only for matching native reports.
+    reports = {f.execution.execId: f.commissionReport for f in ib.fills()
+               if f.execution.acctNumber == config.account_id and f.execution.time >= start}
+    unique = {}
+    for row in rows:
+        ex = row.execution
+        _require(ex.acctNumber == config.account_id and start <= ex.time <= now)
+        symbol = _symbol(row.contract, config)
+        eid = ex.execId
+        _require(isinstance(eid, str) and bool(eid.strip()) and ex.side in ("BOT", "SLD"))
+        qty, price = _shares(ex.shares), _number(ex.price)
+        _require(qty > 0 and price > 0)
+        fill = PilotFill(eid, _order_key(ex, keys), qty, qty * price)
+        report = row.commissionReport
+        if not report.execId:
+            report = reports.get(eid, report)
+        fee = None
+        if report.execId:
+            _require(report.execId == eid and report.currency == "USD")
+            fee = _number(report.commission)
+        evidence = (fill, symbol, ex.side, ex.time, fee)
+        if eid in unique:
+            _require(unique[eid] == evidence)
+            continue
+        unique[eid] = evidence
+    _require(prior.execution_ids <= unique.keys() and reports.keys() <= unique.keys())
+    return unique
+
+
+def _flows(report: FlexReport, prior: PilotBaseline) -> tuple[Decimal, Decimal, bool]:
+    ledger = build_flex_ledger(report, expected_account_ids=[prior.account_id])
+    _require(ledger["currency"] == "USD")
+    flows = ledger["external_flow_facts"]
+    if flows.get("status") != "available" or flows.get("coverage") != "reported":
+        return _ZERO, _ZERO, False
+    period = flows["period"]
+    clean = (ledger.get("account_capabilities") == "CASH"
+             and period["from"] <= prior.flex_through.isoformat() <= period["to"])
+    day = total = _ZERO
+    for entry in flows["records"]:
+        effective = date.fromisoformat(entry["effective_date"])
+        if prior.pilot_start <= effective <= prior.trade_date:
+            _require(entry["currency"] == "USD")
+            clean = False  # Even offsetting transfers violate the no-flow approval.
+            amount = _number(entry["amount"])
+            total += amount
+            if effective == prior.trade_date:
+                day += amount
+    return day, total, clean
+
+
+def collect_pilot_facts(
+    *,
+    ib: Any,
+    config: PilotRuntimeConfig,
+    baseline: PilotBaseline,
+    now: datetime,
+    flex_report: FlexReport,
+    quotes: Mapping[str, PilotQuote],
+    order_keys: OrderKeys,
+) -> PilotSnapshot:
+    """Read one account cycle. Advance cash and positions only after reconciliation.
+
+    Quotes and order keys come from the trusted market reader and journal.
+    """
+    account, limits = config.account_id, config.limits
+    day = baseline.trade_date
+    _require(tuple(ib.managedAccounts()) == (account,) and baseline.account_id == account)
+    _require(baseline.pilot_start <= day and baseline.observed_at <= now and now.utcoffset() is not None)
+    _require(limits.cap_record.signed_at <= now < limits.cap_record.valid_until)
+    day_start = datetime.combine(day - timedelta(days=1), time(20), _ET)
+    _require(day_start <= now < day_start + timedelta(days=1))
+    day_flow, pilot_flow, clean = _flows(flex_report, baseline)
+
+    def read_book():
+        # Freeze each response before the next request can update live IB objects.
+        positions = _positions(ib.reqPositions(), config, now)
+        orders = _working(load_read_only_open_trades(ib), config, day, order_keys, quotes, now)
+        executions = _executions(ib, config, baseline, now, order_keys, day_start)
+        return positions, orders, executions
+
+    timeout, errors = ib.RequestTimeout, ib.RaiseRequestErrors
+    try:
+        ib.RequestTimeout = min(timeout, 10) if timeout > 0 else 10
+        ib.RaiseRequestErrors = True
+        book = read_book()
+        values = _account_values(ib, account, now)
+        _require(read_book() == book)
+    finally:
+        ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
+
+    positions, orders, executions = book
+    fills = tuple(fill for fill, _, _, when, _ in executions.values() if when >= day_start)
+    interval_fills = []
+    for fill, symbol, side, when, fee in executions.values():
+        if when <= baseline.observed_at or fill.execution_id in baseline.execution_ids:
+            continue
+        sign = 1 if side == "BOT" else -1
+        net_cash = -sign * fill.notional_usd - fee if fee is not None else _MISSING
+        interval_fills.append(CashEventFill(symbol, sign * int(fill.quantity), net_cash))
+
+    cash, settled = values["TotalCashValue"], values["SettledCash"]
+    shares = {symbol: int(qty) for symbol, (qty, _) in positions.items()}
+    events = reconcile_cash_events(
+        cash - _number(baseline.cash_usd),
+        previous_at=baseline.observed_at, current_at=now.astimezone(baseline.observed_at.tzinfo),
+        previous_positions=baseline.positions, current_positions=shares, fills=interval_fills,
+        account_id=account, report=flex_report,
+    )
+    if events.explained:
+        shares.update(events.split_positions)
+
+    working = tuple(item[0] for item in orders.values())
+    holdings = {}
+    capital = _ZERO
+    for symbol, count in shares.items():
+        qty, cost = Decimal(count), positions[symbol][1]
+        quote = quotes[symbol]
+        ask = _number(quote.ask)
+        _require(quote.symbol == symbol and quote.currency == "USD" and ask > 0)
+        holdings[symbol] = qty
+        capital += qty * max(cost, ask)
+    sellable = dict(holdings)
+    buys = _ZERO
+    for order, filled, _ in orders.values():
+        _require(filled == sum((f.quantity for f in fills if f.order_key == order.order_key), _ZERO))
+        if order.side == "buy":
+            buys += order.notional_bound
+        else:
+            _require(sellable.get(order.symbol, _ZERO) >= order.quantity)
+            sellable[order.symbol] -= order.quantity
+
+    nav = values["NetLiquidation"]
+    realized = values["RealizedPnL"] + _number(baseline.realized_offset_usd)
+    unrealized = values["UnrealizedPnL"] - _number(baseline.initial_unrealized_usd)
+    key = limits.cap_record.binding.account_key
+    pending_costs = limits.fee_buffer_usd * len(working)
+    account_facts = PilotAccountFacts(now, capital + buys, realized, unrealized, sellable)
+    exposure = PilotExposureFacts(
+        key, account, day, now, nav, holdings, quotes, working,
+        sum((f.notional_usd for f in fills), _ZERO),
+        reconciled=all(not item.order_key.startswith("external/") for item in (*fills, *working)),
+    )
+    loss = PilotLossFacts(
+        key, "USD", now, day == baseline.pilot_start, baseline.day_start_nav_usd, nav,
+        day_flow, pilot_flow, realized, unrealized, pending_costs, limits.fee_buffer_usd,
+        reconciled=clean and events.explained and all(values[tag].is_finite() for tag in _LOSS_TAGS),
+    )
+    risk = PilotRiskFacts(account_facts, exposure, loss, fills, baseline.observed_at)
+    available = settled - buys - limits.cash_reserve_usd - pending_costs - limits.fee_buffer_usd
+    return PilotSnapshot(risk, cash, settled, available, events.reason)
