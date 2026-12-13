@@ -27,7 +27,7 @@ jobs:
        (inputs.target == 'digest-candidate-release' && inputs.operation == 'verify'))
     permissions:
       id-token: write
-    uses: QuantStrategyLab/.github/.github/workflows/deploy-job.yml@fcf38f37e25c34580776ef1318718f434286f6e2
+    uses: QuantStrategyLab/.github/.github/workflows/deploy-job.yml@16cf1879615971f943de930d092cc22258feb43c
     with:
       provider: gcp
       environment: ${{ inputs.target }}
