@@ -10,7 +10,6 @@ QuantStrategyLab 现有平台仓库里，能接入港股股票交易的平台是
 | `LongBridgePlatform` | 可接入。LongBridge 支持港股账户、`.HK` 行情符号和 HKD 现金口径。 | 在对应仓库单独接入。 |
 | `CharlesSchwabPlatform` | 不适合作为港股交易入口。 | 保持 US equity 边界，不改。 |
 | `FirstradePlatform` | 不适合作为港股交易入口。 | 保持 US equity 边界，不改。 |
-| `BinancePlatform` | 加密货币平台，不是港股股票交易入口。 | 不改。 |
 
 ## 运行时设计
 
