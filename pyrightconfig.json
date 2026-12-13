@@ -9,7 +9,9 @@
     "src/interactive_brokers_platform/application/v2_pilot_config.py",
     "src/interactive_brokers_platform/application/v2_pilot_facts.py",
     "tests/test_v2_pilot_config.py",
-    "tests/test_v2_pilot_facts.py"
+    "tests/test_v2_pilot_facts.py",
+    "src/interactive_brokers_platform/application/v2_pilot_market.py",
+    "tests/test_v2_pilot_market.py"
   ],
   "extraPaths": [
     "src",
