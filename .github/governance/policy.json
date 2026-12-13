@@ -29,6 +29,7 @@
     ".github/workflows/",
     ".github/governance/",
     ".github/scripts/",
+    "qsl.toml",
     "Dockerfile",
     "containers/flex-daily/Dockerfile",
     "config/cloud_run_sync_secret_names.json",

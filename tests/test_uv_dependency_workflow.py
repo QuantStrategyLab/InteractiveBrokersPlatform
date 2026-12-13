@@ -100,12 +100,12 @@ def test_ci_uses_declared_immutable_internal_dependency_revisions() -> None:
         "QuantPlatformKit",
         "UsEquityStrategies",
     }
+    qsl = tomllib.loads(Path("qsl.toml").read_text(encoding="utf-8"))
+    assert qsl["qsl"]["requires"]["quant_platform_kit"] == revisions["QuantPlatformKit"]
     for repository, revision in revisions.items():
         assert f"{repository}.git?rev={revision}#{revision}" in lockfile
-    assert (
-        f"QPK_EXPECTED_PIN={revisions['QuantPlatformKit']} "
-        "uv run --no-sync python scripts/check_qpk_pin_consistency.py"
-    ) in ci
+    assert "uv run --no-sync python scripts/check_qpk_pin_consistency.py --from-qsl" in ci
+    assert "QPK_EXPECTED_PIN=" not in ci
     assert "ref: main" not in ci
     assert "Resolve QuantPlatformKit ref" not in ci
     assert "repository: QuantStrategyLab/" not in ci
