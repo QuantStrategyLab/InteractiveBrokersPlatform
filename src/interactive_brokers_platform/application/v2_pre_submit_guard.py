@@ -22,7 +22,7 @@ from math import isfinite
 from pathlib import Path
 import re
 from threading import Lock, local
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
@@ -39,6 +39,9 @@ from quant_platform_kit.risk.broker_heartbeat import HeartbeatDecision, evaluate
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision, RiskAction
 from quant_platform_kit.risk.central_halt import HaltDecision, evaluate_central_halt
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
+
+if TYPE_CHECKING:
+    from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, PilotRiskFacts
 
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 _PAPER_ACCOUNT_RE = re.compile(r"^DU(?:R)?[0-9]+$")
@@ -384,6 +387,12 @@ def build_pilot_cap_state_store(
 
 
 @dataclass(frozen=True)
+class StrictPilotWiring:
+    guard: PilotReservationGuard
+    load_facts: Callable[[OrderIntent], PilotRiskFacts]
+
+
+@dataclass(frozen=True)
 class PilotLiveGuardWiring:
     """Everything the durable ``PILOT_LIVE`` cap guard needs beyond the config."""
 
@@ -537,6 +546,8 @@ class V2PreSubmitGuardedExecutionPort:
         pilot_wiring: PilotLiveGuardWiring | None = None,
         load_paper_positions: Callable[[], PaperPositionSnapshot | None] | None = None,
         now: Callable[[], datetime] | None = None,
+        *,
+        strict_pilot: StrictPilotWiring | None = None,
     ) -> None:
         errors = validate_v2_pre_submit_guard_config(config)
         if errors:
@@ -565,7 +576,19 @@ class V2PreSubmitGuardedExecutionPort:
         self._paper_reconciled_ids: set[str] = set()
         self._active_context = local()
 
-        if config.mode == "pilot_live":
+        self._inner_port: ExecutionPort
+        if strict_pilot is not None:
+            from quant_platform_kit.common.pilot_cap_guarded_execution_port import StrictPilotCapGuardedExecutionPort
+
+            if pilot_wiring is not None:
+                raise ValueError("PILOT_WIRING_CONFLICT")
+            if config.mode == "pilot_live":
+                delegate = _PostCapFreshnessPort(delegate, self._recheck_active_context_after_pilot_cap)
+            self._inner_port = StrictPilotCapGuardedExecutionPort(
+                delegate, delegate_account_id=config.account_id,
+                guard=strict_pilot.guard, load_facts=strict_pilot.load_facts,
+            )
+        elif config.mode == "pilot_live":
             if pilot_wiring is None:
                 raise ValueError("PILOT_WIRING_REQUIRED")
             _validate_pilot_live_wiring(config, pilot_wiring)
@@ -573,7 +596,7 @@ class V2PreSubmitGuardedExecutionPort:
                 delegate,
                 self._recheck_active_context_after_pilot_cap,
             )
-            self._inner_port: ExecutionPort = PilotCapGuardedExecutionPort(
+            self._inner_port = PilotCapGuardedExecutionPort(
                 downstream_port,
                 binding=pilot_wiring.binding,
                 account_id=config.account_id,
@@ -934,6 +957,20 @@ class V2PreSubmitGuardedExecutionPort:
             )
             self._paper_sell_reservations.append(reservation)
         return (), reservation
+
+    def require_final_health(self, order: OrderIntent, require_open_now: Callable[[], object]) -> datetime:
+        """Re-evaluate the same observations after the last blocking calendar lookup."""
+        context = _CheckContext(order.symbol, order.side, self._validated_now(order.symbol, order.side))
+        reasons = self._heartbeat_reasons(context) or self._halt_reasons(context)
+        if reasons:
+            raise SessionGuardRejected(reasons[0])
+        require_open_now()
+        context.checked_at = self._validated_now(order.symbol, order.side)
+        reasons = (self._evaluate_halt(context, context.halt_marker)
+                   or self._evaluate_heartbeat(context, context.heartbeat_observations))
+        if reasons:
+            raise SessionGuardRejected(reasons[0])
+        return context.checked_at
 
     def _recheck_active_context_after_pilot_cap(self) -> None:
         context = getattr(self._active_context, "context", None)
