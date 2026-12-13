@@ -1,0 +1,192 @@
+"""Protected PAPER rehearsal bindings and pilot cycle evidence."""
+
+from __future__ import annotations
+
+from dataclasses import astuple, dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Literal, Protocol
+
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
+from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotQuote
+
+from .v2_pre_submit_guard import (
+    V2PreSubmitGuardConfig,
+    validate_v2_pre_submit_guard_config,
+)
+
+
+@dataclass(frozen=True, repr=False)
+class PilotNamespace:
+    """Canonical resource identities from protected configuration, never credentials."""
+
+    gateway_session: str
+    account_id: str
+    trading_switch: str
+    execution_marker: str
+    capital_state: str
+    stop_object: str
+
+    def isolated_from(self, live: PilotNamespace) -> bool:
+        paper_ids, live_ids = astuple(self), astuple(live)
+        return (
+            all(isinstance(key, str) and key and key == key.strip() for key in paper_ids + live_ids)
+            and len(set(paper_ids)) == len(paper_ids)
+            and set(paper_ids).isdisjoint(live_ids)
+        )
+
+
+@dataclass(frozen=True, repr=False)
+class PaperApproval:
+    """Verified by the PAPER factory independently of the live permission source."""
+
+    namespace: PilotNamespace
+    limits: PilotExecutionLimits
+    service_name: str
+
+    def require_fresh_quote(self, quote: PilotQuote, *, now: datetime) -> None:
+        age = Decimal(str((now - quote.as_of).total_seconds()))
+        if not 0 <= age <= self.limits.max_quote_age_seconds:
+            raise SessionGuardRejected("PILOT_QUOTE_INVALID")
+
+
+@dataclass(frozen=True, repr=False)
+class PaperIdentity:
+    """Observed on the bound execution adapter before starting the cycle."""
+
+    namespace: PilotNamespace
+    account_key: str
+    target_id: str
+    gateway_mode: str
+    permission_source: str
+    live_credentials: bool
+    live_write_access: bool
+
+
+@dataclass(frozen=True)
+class RehearsalWindow:
+    scenario: str
+    starts_at: datetime
+    ends_at: datetime
+    expected_status: Literal["completed", "blocked", "unknown"]
+    expected_reasons: tuple[str, ...]
+    expected_submissions: int
+
+
+@dataclass(frozen=True)
+class PilotOrderResult:
+    """One plan decision, including attempts without an acknowledged broker result."""
+
+    limit_checks: tuple[tuple[str, str], ...]
+    state_version: str
+    reservation_id: str | None
+    attempt_id: str | None
+    control_version: str | None
+    final_stop_check_at: datetime | None
+    outcome: str
+
+
+@dataclass(frozen=True)
+class PilotReconciliation:
+    """Per-source conclusions. None means the check was not performed."""
+
+    orders: str | None = None
+    fills: str | None = None
+    cash: str | None = None
+    positions: str | None = None
+    commissions: str | None = None
+    corporate_actions: str | None = None
+
+
+@dataclass(frozen=True)
+class PilotCycleEvidence:
+    """Protected record. Missing observations are distinct from measured zeroes."""
+
+    cycle_id: str
+    trade_date: date
+    planned: int
+    reserved: int
+    submitted: int
+    rejected: int
+    facts_from: datetime | None
+    facts_through: datetime | None
+    quote_age_seconds: float | None
+    clock_skew_seconds: float | None
+    fuse_as_of: datetime | None
+    orders: tuple[PilotOrderResult, ...]
+    unresolved: int
+    reconciliation: PilotReconciliation
+    alerts: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PilotCycleResult:
+    status: Literal["completed", "blocked", "unknown"]
+    reasons: tuple[str, ...]
+    evidence: PilotCycleEvidence | None = field(repr=False)
+
+
+@dataclass(frozen=True)
+class PilotCycleReceipt(PilotCycleResult):
+    signal_date: date
+    approval_id: str = field(repr=False)
+    strategy_version: str = field(repr=False)
+    risk_tier: str = field(repr=False)
+    calendar_version: str = field(repr=False)
+    rehearsal: RehearsalWindow | None = field(repr=False)
+
+
+class StrictPilotCycle(Protocol):
+    """Inject the shared guarded cycle, never an unguarded broker submit callback.
+
+    The factory binds the frozen planner, loss and reservation guards, submission
+    journal, final checks, reconciliation and alerts to the observed adapter.
+    Control reads must use the independent PAPER permission source.
+    """
+
+    def read_identity(self) -> PaperIdentity: ...
+
+    def run(
+        self, *, signal_date: date, approval: PaperApproval, guard: V2PreSubmitGuardConfig,
+    ) -> PilotCycleResult:
+        """Call approval.require_fresh_quote with a fresh clock reading after
+        qualification and all blocking checks, immediately before each placeOrder.
+        """
+        ...
+
+
+@dataclass(frozen=True, repr=False)
+class PilotRehearsalRuntime:
+    guard: V2PreSubmitGuardConfig
+    approval: PaperApproval
+    live_namespace: PilotNamespace
+    strict_cycle: StrictPilotCycle
+    rehearsal: RehearsalWindow | None = None
+
+    def paper_errors(self) -> tuple[str, ...]:
+        config = self.guard
+        errors = validate_v2_pre_submit_guard_config(config)
+        if errors:
+            return errors
+        if config.mode != "paper" or config.paper_enabled is not True:
+            return ("PILOT_PAPER_REQUIRED",)
+        approved = self.approval.namespace
+        if (
+            config.account_id != approved.account_id
+            or config.service_name != self.approval.service_name
+            or self.approval.limits.cap_record.binding.broker != "ibkr"
+            or not approved.isolated_from(self.live_namespace)
+        ):
+            return ("PILOT_APPROVAL_INVALID",)
+        observed = self.strict_cycle.read_identity()
+        if (
+            observed.namespace != approved
+            or observed.account_key != self.approval.limits.cap_record.binding.account_key
+            or observed.target_id != self.approval.limits.target_id
+            or observed.gateway_mode != "paper"
+            or observed.permission_source != "paper"
+            or observed.live_credentials is not False
+            or observed.live_write_access is not False
+        ):
+            return ("PILOT_PAPER_REQUIRED",)
+        return ()
