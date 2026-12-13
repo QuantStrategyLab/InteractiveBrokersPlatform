@@ -1,0 +1,18 @@
+name: Structural ratchet
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    uses: CodeGovernanceLab/PrGovernance/.github/workflows/reusable-hygiene-and-ratchet.yml@8823d0e064a986e29f1bbe77524bc7310c2eaa6a
+    with:
+      max_lines: 600
+      max_complexity: 15
+      max_function_lines: 80
+      run_actionlint: false
+      run_secret_name_check: false
+      run_test_integrity_ratchet: true
