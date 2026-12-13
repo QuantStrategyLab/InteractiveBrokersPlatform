@@ -405,6 +405,14 @@ def make_guard(tmp_path, now):
     )
 
 
+@pytest.mark.parametrize("nav", ["0", "-1"])
+def test_nonpositive_nav_reaches_both_risk_views(nav):
+    ib = FakeIB()
+    ib.dual_updates("NetLiquidation", nav, nav)
+    facts = collect(ib).risk
+    assert facts.loss.nav_usd == facts.exposure.nav_usd == D(nav)
+
+
 @pytest.mark.parametrize("missing", ["RealizedPnL", "UnrealizedPnL", "NetLiquidation"])
 @pytest.mark.parametrize("duplicate_invalid", [False, True])
 def test_remaining_loss_evidence_latches_both_limits_across_rebound(tmp_path, missing, duplicate_invalid):
@@ -415,8 +423,7 @@ def test_remaining_loss_evidence_latches_both_limits_across_rebound(tmp_path, mi
     clock += timedelta(seconds=1)
     breached_at = clock
     if duplicate_invalid:
-        invalid = "0" if missing == "NetLiquidation" else "NaN"
-        ib.dual_updates(missing, invalid, invalid)
+        ib.dual_updates(missing, "NaN", "NaN")
     else:
         del ib.values[missing]
     if missing == "NetLiquidation":

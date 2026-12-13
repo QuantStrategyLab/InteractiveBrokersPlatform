@@ -110,8 +110,6 @@ def _account_values(ib: Any, account: str, now: datetime) -> dict[str, Decimal]:
                 raise
             # Either subscription can supply the valid value before the refresh ends.
             continue
-        if row.tag == "NetLiquidation" and amount <= 0:
-            continue
         if row.tag in values:
             _require(values[row.tag] == amount)
         values[row.tag] = amount
