@@ -53,6 +53,7 @@ class Objects(dict):
 
 class TradingIB(FakeIB):
     RequestTimeout = 3
+    client = SimpleNamespace(clientId=1)
     now = NOW
     skew = 0
     qualified = 0
@@ -81,8 +82,16 @@ class TradingIB(FakeIB):
 
     def placeOrder(self, contract, order):
         self.writes.append((contract, order))
+        order.clientId = self.client.clientId
         order.orderId = 7
         return SimpleNamespace(order=order, orderStatus=SimpleNamespace(status="Submitted", filled=0))
+
+    def reqCompletedOrders(self, apiOnly):
+        assert not apiOnly and self.RaiseRequestErrors
+        return []
+
+    def trades(self):
+        return []
 
 
 class Harness:
@@ -669,8 +678,7 @@ def _broker_book(live, quantity, price: float = 50, *, prices=None):
         ib.active = [working]
 
 
-@pytest.mark.parametrize("fault", ["timeout", "disconnect", "incomplete", "guard_after_place"])
-def test_unknown_never_replayed_or_released_even_with_fill(live, fault):
+def _unknown_submission(live, fault):
     original = live.ib.placeOrder
 
     def uncertain(*args):
@@ -688,13 +696,113 @@ def test_unknown_never_replayed_or_released_even_with_fill(live, fault):
     assert receipt.evidence and receipt.evidence.submitted == receipt.evidence.unresolved == 1
     [item] = live.risk.read_state().pending
     assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
+    assert live.ib.writes[0][1].orderRef == item.attempt_id
+    return item
+
+
+@pytest.mark.parametrize("fault", ["timeout", "disconnect", "incomplete", "guard_after_place"])
+def test_unknown_never_replayed_or_released_even_with_fill(live, fault):
+    item = _unknown_submission(live, fault)
     assert live.run().status == "blocked"
+    plan = live.plan
     _broker_book(live, 2)
+    live.plan = plan
     assert live.run().status == "blocked"
     state = live.risk.read_state()
     assert state.review_required and state.pending == (item,) and state.filled_turnover_usd == 100
+    assert not state.fills
+    assert {f.execution_id for f in state.provisional_fills} == {"fill-0", "fill-1"}
+    assert all(f.order_key == item.order.order_key for f in state.provisional_fills)
     assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
     assert len(live.ib.writes) == live.ib.qualified == 1
+
+
+def _terminal_book(live, item, quantity=2):
+    from ib_insync import LimitOrder, OrderStatus, Stock, Trade
+
+    _broker_book(live, quantity)
+    live.ib.active = []
+    status = "Filled" if quantity == 2 else "Cancelled"
+    # Completed orders carry the broker's reference and quantity, but the SDK
+    # leaves the average price on the separate orderStatus callback.
+    order = LimitOrder("BUY", 2, 50, account=PILOT_ACCOUNT, permId=21, orderRef=item.attempt_id,
+                       filledQuantity=quantity, tif="DAY")
+    completed = Trade(Stock("QLD", "SMART", "USD"), order, OrderStatus(status=status))
+    callback = OrderStatus(orderId=7, clientId=1, permId=21, status=status, filled=quantity,
+                           remaining=2 - quantity, avgFillPrice=50 if quantity else 0)
+    live.ib.reqCompletedOrders = lambda apiOnly: [completed]
+    contract, submitted = live.ib.writes[0]
+    live.ib.trades = lambda: [Trade(contract, submitted, callback)]
+    return completed, callback
+
+
+@pytest.mark.parametrize("fault,quantity", [("timeout", 2), ("incomplete", 2), ("disconnect", 1), ("timeout", 0)])
+def test_unknown_settles_only_against_independent_terminal(live, fault, quantity):
+    item = _unknown_submission(live, fault)
+    _broker_book(live, quantity)
+    assert live.run().status == "blocked"
+    provisional = live.risk.read_state().provisional_fills
+    assert len(provisional) == quantity
+    _terminal_book(live, item, quantity)
+    for _ in range(2):
+        receipt = live.run()
+        assert receipt.status == "completed", receipt.reasons
+        state = live.risk.read_state()
+        assert not state.pending and not state.review_required and not state.provisional_fills
+        assert state.fills == provisional and state.filled_turnover_usd == 50 * quantity
+    [attempt] = live.risk.session.read_state()["attempts"].values()
+    assert attempt["certainty"] == "TERMINAL" and attempt["filled_quantity"] == quantity
+    assert attempt["pilot_resolution"]["broker_order_id"] == "1:7"
+    assert len(live.ib.writes) == live.ib.qualified == 1
+
+
+@pytest.mark.parametrize("conflict", [
+    "reference", "account", "permanent_id", "client", "duplicate", "status", "quantity",
+    "no_average", "amount", "execution_id", "read_error", "ambiguous_key", "remaining",
+])
+def test_unknown_terminal_conflict_retains_reservation(live, conflict):
+    item = _unknown_submission(live, "timeout")
+    _broker_book(live, 2)
+    assert live.run().status == "blocked"
+    completed, callback = _terminal_book(live, item)
+    if conflict == "reference":
+        completed.order.orderRef = ""
+    elif conflict == "account":
+        completed.order.account = "other"
+    elif conflict == "permanent_id":
+        completed.order.permId += 1
+    elif conflict == "client":
+        callback.clientId += 1
+    elif conflict == "ambiguous_key":
+        live.runtime = replace(live.runtime, read_order_keys=lambda: {
+            (21, 1, 7): item.order.order_key, (22, 1, 8): item.order.order_key,
+        })
+    elif conflict == "remaining":
+        callback.remaining = 1
+    elif conflict == "duplicate":
+        live.ib.reqCompletedOrders = lambda apiOnly: [completed, completed]
+    elif conflict == "status":
+        completed.orderStatus.status = "Submitted"
+    elif conflict == "quantity":
+        completed.order.filledQuantity = 1
+    elif conflict == "no_average":
+        live.ib.trades = lambda: [completed]
+    elif conflict == "amount":
+        callback.avgFillPrice = 49
+    elif conflict == "execution_id":
+        live.ib.executions[0].execution.execId = "changed"
+        live.ib.executions[0].commissionReport.execId = "changed"
+    else:
+        def unavailable(apiOnly):
+            raise TimeoutError()
+        live.ib.reqCompletedOrders = unavailable
+    receipt = live.run()
+    assert receipt.status == "blocked" and "PILOT_RECONCILIATION_REQUIRED" in receipt.reasons
+    state = live.risk.read_state()
+    assert state.review_required and state.pending == (item,) and not state.fills
+    assert len(state.provisional_fills) == 2 and state.filled_turnover_usd == 100
+    assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
+    assert not live.ib.RaiseRequestErrors and len(live.ib.writes) == 1
 
 
 def test_ack_working_partial_then_filled(live):

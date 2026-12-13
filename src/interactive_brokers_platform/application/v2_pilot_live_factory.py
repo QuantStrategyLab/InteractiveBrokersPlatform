@@ -22,6 +22,7 @@ from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import (
     PilotFill, PilotOrderEvidence, PilotOrderReservation, PilotRecovery, PilotReservationGuard, PilotRiskFacts,
+    PilotUnknownResolution,
 )
 from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
@@ -132,21 +133,97 @@ def _advance_working(
     owner.derived_total = (filled, price, gross) if price * filled != gross else None
 
 
+def _unknown_resolution(
+    ib: Any, account: str, attempt_id: str, item: PilotOrderReservation, keys: OrderKeys,
+) -> PilotUnknownResolution | None:
+    order = item.order
+    identities = [identity for identity, key in keys.items() if key == order.order_key]
+    if len(identities) != 1:
+        return None
+    perm, client, number = identities[0]
+    if perm <= 0 or client < 0 or number <= 0 or any(
+        other != identities[0] and (other[0] == perm or other[1:] == (client, number)) for other in keys
+    ):
+        return None
+    # A local Trade can still hold the reference we sent. Require the broker
+    # to echo it on a unique completed order, including after a timeout.
+    previous = ib.RaiseRequestErrors
+    try:
+        ib.RaiseRequestErrors = True
+        completed = [t for t in ib.reqCompletedOrders(apiOnly=False)
+                     if t.order.permId == perm or t.order.orderRef == attempt_id]
+    finally:
+        ib.RaiseRequestErrors = previous
+    if len(completed) != 1:
+        return None
+    trade = completed[0]
+    terminal, contract, status = trade.order, trade.contract, trade.orderStatus.status
+    if (terminal.account != account or terminal.permId != perm or terminal.orderRef != attempt_id
+            or (terminal.orderId and (terminal.clientId, terminal.orderId) != (client, number))
+            or (contract.symbol, contract.secType, contract.currency) != (order.symbol, "STK", "USD")
+            or terminal.action.lower() != order.side or terminal.totalQuantity != order.quantity
+            or terminal.orderType != "LMT" or exact_decimal(terminal.lmtPrice, "limit") != order.limit_price
+            or status not in ("Filled", "Cancelled", "ApiCancelled", "Rejected", "rejected")):
+        return None
+    # ib_insync gives completed orders a default zero OrderStatus. Take the
+    # explicit quantity and use only an independent orderStatus average.
+    filled = exact_decimal(terminal.filledQuantity, "filled")
+    callbacks = [t for t in ib.trades() if t.orderStatus.permId == perm]
+    gross = Decimal(0)
+    if filled or callbacks:
+        if len(callbacks) != 1:
+            return None
+        callback = callbacks[0].orderStatus
+        if (callbacks[0].order.account != account or (callback.clientId, callback.orderId) != (client, number)
+                or callback.status != status or callback.filled != filled
+                or (status == "Filled" and callback.remaining != 0)):
+            return None
+        gross = filled * exact_decimal(callback.avgFillPrice, "price")
+    return PilotUnknownResolution(account, attempt_id, f"{client}:{number}", status, filled, gross, terminal.orderRef)
+
+
+def _observe_unknown(
+    guard: PilotReservationGuard, facts: PilotRiskFacts, unknown: dict[str, PilotOrderReservation],
+    keys: OrderKeys, ib: Any,
+) -> None:
+    resolution = None
+    try:
+        for attempt_id, item in unknown.items():
+            resolution = _unknown_resolution(ib, facts.exposure.account_id, attempt_id, item, keys)
+            if resolution is not None:
+                break
+    except Exception:
+        # A missing terminal must not suppress provisional fills or loss latches.
+        resolution = None
+    decision = guard.observe_pilot_risk(facts=facts, resolution=resolution)
+    if decision.reasons:
+        raise PilotCapRejected(*decision.reasons)
+
+
 def _reconcile_pilot_orders(
-    guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, keys: OrderKeys,
+    guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, keys: OrderKeys, ib: Any,
 ) -> PilotReconciliation:
     try:
         state = guard.read_state()
         bound = {p.attempt_id: p for p in state.pending if p.attempt_id is not None}
         attempts = guard.session.read_state()["attempts"] if bound else {}
         outcomes = {}
+        unknown = {}
         for attempt_id, item in bound.items():
-            observation = attempts.get(attempt_id, {}).get("observation")
+            attempt = attempts.get(attempt_id, {})
+            observation = attempt.get("observation")
             broker_id = observation and observation["broker_order_id"]
             key = item.order.order_key
-            if any(mapped == key and str(identity[2]) != broker_id for identity, mapped in keys.items()):
+            if attempt.get("certainty") == "UNKNOWN" or "pilot_resolution" in attempt:
+                unknown[attempt_id] = item
+            else:
+                outcomes[attempt_id] = PilotOrderEvidence(attempt_id, broker_id, key)
+            # A missing receipt ID does not invalidate the trusted mapping
+            # for provisional fills. It cannot by itself settle the order.
+            if (broker_id or attempt_id not in unknown) and any(
+                mapped == key and f"{client}:{number}" != broker_id for (_, client, number), mapped in keys.items()
+            ):
                 facts = replace(facts, exposure=replace(facts.exposure, reconciled=False))
-            outcomes[attempt_id] = PilotOrderEvidence(attempt_id, broker_id, key)
         # QPK checks all quantities together, even when settling a single order.
         for attempt_id, item in bound.items():
             attempt = attempts.get(attempt_id)
@@ -157,10 +234,11 @@ def _reconcile_pilot_orders(
         observation = guard.observe_pilot_risk(facts=facts)
         raise PilotCapRejected(*observation.reasons or (_REVIEW,)) from exc
     if bound:
-        for attempt_id, item in bound.items():
-            # UNKNOWN and PREPARED remain fenced even if fills have arrived.
+        if unknown:
+            _observe_unknown(guard, facts, unknown, keys, ib)
+        for attempt_id, outcome in outcomes.items():
             guard.reconcile_submission(
-                reservation_id=item.reservation_id, facts=facts, outcome=outcomes[attempt_id],
+                reservation_id=bound[attempt_id].reservation_id, facts=facts, outcome=outcome,
             )
         state = guard.read_state()
         for attempt_id in bound.keys() - {p.attempt_id for p in state.pending}:
@@ -396,7 +474,9 @@ class _PilotCycle:
             self.risk.record_observation_gap()
             raise PilotCapRejected("PILOT_FACTS_INCOMPLETE", _REVIEW) from exc
         self.reconciliation = PilotReconciliation(orders="unresolved", fills="unresolved")
-        self.reconciliation = _reconcile_pilot_orders(self.risk, self.current.risk, self.r._working, self.order_keys)
+        self.reconciliation = _reconcile_pilot_orders(
+            self.risk, self.current.risk, self.r._working, self.order_keys, self.r.ib,
+        )
 
     def _wire(self, signal_date: date, plan: PilotPlan) -> None:
         r = self.r
@@ -528,6 +608,7 @@ class _PilotCycle:
 
         def submit(ib: Any) -> ExecutionReport:
             def place(contract, broker_order):
+                broker_order.orderRef = self.risk.grant.attempt_id
                 self.submitted += 1
                 trade = ib.placeOrder(contract, broker_order)
                 if getattr(trade.orderStatus, "filled", None) is None:
@@ -545,12 +626,17 @@ class _PilotCycle:
 
         before = self.submitted
         try:
-            return track_submission(
+            report = track_submission(
                 r.ib, order, store=SettlementStore(self.store, account_id=self.config.account_id,
                                                   profile=r.binding.strategy_id),
                 attempt_id=self.risk.grant.attempt_id, source_run_id=self.risk.session.intent_id, clock=r.now,
                 submit=submit,
             )
+            # SettlementStore uses IB's numeric ID. The account journal needs
+            # the client scope too, since IB can reuse the number across clients.
+            if report.broker_order_id:
+                report = replace(report, broker_order_id=f"{r.ib.client.clientId}:{report.broker_order_id}")
+            return report
         except SessionGuardRejected as exc:
             if self.submitted != before:
                 # Dispatch treats this exception type as proof of non-submission.
