@@ -424,8 +424,9 @@ def test_sell_rechecks_the_reserved_ask_bound(live, move):
         live.ib.on_qualify = lambda: setattr(live, "quote", replace(live.quote, bid=50., ask=50.01))
     receipt = live.run()
     if move:
-        assert receipt.reasons == ("PILOT_ORDER_LIMIT",)
-        assert not live.ib.writes
+        # The bound reservation no longer covers two shares at the latest ask.
+        assert receipt.status == "blocked" and receipt.reasons == ("PILOT_RECONCILIATION_REQUIRED",)
+        assert live.ib.qualified == 1 and not live.ib.writes
     else:
         assert receipt.status == "completed", receipt.reasons
         assert len(live.ib.writes) == 1 and live.ib.writes[0][1].action == "SELL"
