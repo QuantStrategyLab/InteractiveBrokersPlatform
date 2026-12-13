@@ -33,19 +33,8 @@
     "containers/flex-daily/Dockerfile",
     "config/cloud_run_sync_secret_names.json",
     "config/cloud-run-scheduled-dispatch.yaml",
-    "src/interactive_brokers_platform/application/",
-    "src/interactive_brokers_platform/main.py",
-    "src/interactive_brokers_platform/decision_mapper.py",
-    "src/interactive_brokers_platform/runtime_execution_policy.py",
-    "src/interactive_brokers_platform/runtime_wiring.py",
-    "src/interactive_brokers_platform/runtime_config_support.py",
-    "src/interactive_brokers_platform/http_routes.py",
-    "src/interactive_brokers_platform/entrypoints/",
     "scripts/build_cloud_run_env_sync_plan.py",
     "scripts/deploy_pilot_no_traffic.py",
-    "scripts/deploy_notification_only.py",
-    "scripts/maintain_live_cloud_run.py",
-    "scripts/cloud_run_warm_recovery.py",
-    "scripts/pilot_cycle_entry.py"
+    "scripts/deploy_notification_only.py"
   ]
 }
