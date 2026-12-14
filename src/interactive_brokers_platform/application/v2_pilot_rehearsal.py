@@ -27,13 +27,37 @@ class PilotNamespace:
     capital_state: str
     stop_object: str
 
+    def __post_init__(self) -> None:
+        # Only the marker store strips slashes (like ``_parse_cloud_uri``), so
+        # bindings treat its trailing-slash variants as one resource. The cap
+        # and stop objects keep their exact identity for their own contracts.
+        value = self.execution_marker
+        if isinstance(value, str) and value.startswith(("gs://", "s3://")):
+            scheme, _, rest = value.partition("://")
+            bucket, _, prefix = rest.partition("/")
+            object.__setattr__(self, "execution_marker", f"{scheme}://{bucket}/{prefix.strip('/')}".rstrip("/"))
+
     def isolated_from(self, live: PilotNamespace) -> bool:
         paper_ids, live_ids = astuple(self), astuple(live)
-        return (
-            all(isinstance(key, str) and key and key == key.strip() for key in paper_ids + live_ids)
-            and len(set(paper_ids)) == len(paper_ids)
-            and set(paper_ids).isdisjoint(live_ids)
+        if not all(isinstance(key, str) and key and key == key.strip() for key in paper_ids + live_ids):
+            return False
+        paper, other = [_canonical_resource(key) for key in paper_ids], [_canonical_resource(key) for key in live_ids]
+        return len(set(paper)) == len(paper) and not any(
+            _overlaps(left, right) for left in paper for right in other
         )
+
+
+def _canonical_resource(value: str) -> str:
+    """Mirror the storage layer (strip slashes) and also fold case and double slashes."""
+
+    scheme, sep, rest = value.casefold().partition("://")
+    if not sep:
+        return value.casefold().strip("/")
+    return scheme + sep + "/".join(part for part in rest.split("/") if part)
+
+
+def _overlaps(left: str, right: str) -> bool:
+    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
 @dataclass(frozen=True, repr=False)

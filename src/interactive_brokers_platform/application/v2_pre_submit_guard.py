@@ -492,9 +492,9 @@ class V2PreSubmitGuardedExecutionPort:
         self._inner_port: ExecutionPort
         if strict_pilot is not None:
             from quant_platform_kit.common.pilot_cap_guarded_execution_port import StrictPilotCapGuardedExecutionPort
-
             if pilot_wiring is not None:
                 raise ValueError("PILOT_WIRING_CONFLICT")
+            strict_pilot.require_frozen_defensive(self._defensive_symbols)
             if config.mode == "pilot_live":
                 delegate = _PostCapFreshnessPort(delegate, self._recheck_strict_pilot)
             self._inner_port = StrictPilotCapGuardedExecutionPort(
