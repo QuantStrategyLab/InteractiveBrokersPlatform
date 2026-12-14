@@ -42,6 +42,7 @@ from .ibkr_flex_source import FlexReport
 from .order_settlement import SettlementStore, track_submission
 from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
+from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import OrderKeys, PilotBaseline, PilotSnapshot, collect_pilot_facts
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity, _OrderBook, _WorkingAttempt, _WorkingAttempts
 from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
@@ -101,6 +102,10 @@ class PilotRuntime:
     now: Callable[[], datetime]
     monotonic: Callable[[], float] = time.monotonic
     ack_timeout_seconds: float = _ACK_TIMEOUT_SECONDS
+    # Wait for commission reports of fills before building facts: at least 3 reads spread over this many seconds.
+    commission_wait_seconds: float = 60.0
+    commission_reads: int = 3
+    sleep: Callable[[float], None] = time.sleep
     control_env: Mapping[str, str] | None = None
     paper_permit: Callable[[], PilotControlPermit] | None = None
     paper_approval: PaperApproval | None = None
@@ -225,6 +230,13 @@ class _PilotCycle:
         )
 
     def snapshot(self) -> PilotSnapshot:
+        r = self.r
+        return read_with_commission_wait(
+            self._snapshot_once, lambda seen: self.risk.hold_pilot_observation(facts=seen.risk), r.sleep,
+            r.commission_reads, r.commission_wait_seconds,
+        )
+
+    def _snapshot_once(self) -> PilotSnapshot:
         r = self.r
         self.read_identity()
         market = read_pilot_market(r.ib, limits=self.limits, read_quote=r.read_quote, utc_now=r.now, monotonic=r.monotonic)
