@@ -49,7 +49,10 @@ def summarize_url(raw: Any) -> dict[str, bool]:
     text = str(raw or "").strip()
     if not text:
         return {"configured": False, "valid_https_url": False, "has_path": False}
-    parsed = urlparse(text)
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return {"configured": True, "valid_https_url": False, "has_path": False}
     valid_https = parsed.scheme == "https" and bool(parsed.netloc)
     has_path = bool(parsed.path and parsed.path != "/")
     return {"configured": True, "valid_https_url": valid_https, "has_path": has_path}

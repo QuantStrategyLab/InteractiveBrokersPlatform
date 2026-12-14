@@ -87,3 +87,16 @@ def test_build_report_handles_empty_and_malformed_inputs() -> None:
         "target_count": 0,
         "targets": [],
     }
+
+
+def test_malformed_url_with_fullwidth_slash_does_not_raise_or_leak() -> None:
+    report = build_report({
+        "EXECUTION_EVIDENCE_SYNC_URL": "https://internal.example.test\uff0fapi/evidence",
+    })
+    serialized = json.dumps(report)
+    assert "internal.example.test" not in serialized
+    assert report["execution_evidence_sync_url"] == {
+        "configured": True,
+        "valid_https_url": False,
+        "has_path": False,
+    }
