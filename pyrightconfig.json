@@ -24,7 +24,10 @@
     "tests/pilot_outcome_support.py",
     "tests/test_v2_pilot_live_unknown.py",
     "tests/test_v2_pilot_live_settlement.py",
-    "tests/test_v2_pilot_rehearsal.py"
+    "tests/test_v2_pilot_rehearsal.py",
+    "src/interactive_brokers_platform/application/v2_pilot_wiring.py",
+    "src/interactive_brokers_platform/application/v2_pilot_wiring_config.py",
+    "tests/test_v2_pilot_wiring.py"
   ],
   "extraPaths": [
     "src",
