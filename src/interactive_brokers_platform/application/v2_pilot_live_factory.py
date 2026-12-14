@@ -56,6 +56,14 @@ from .v2_pre_submit_guard import (
 )
 
 
+# ib_insync starts orders PendingSubmit. Classes follow QPK's account journal.
+_UNCONFIRMED = ("PendingSubmit", "ApiPending", "ApiPendingSubmit")
+_WORKING = ("Submitted", "PreSubmitted", "Partial", "PartiallyFilled")
+_REFUSED = ("Rejected", "rejected", "Cancelled", "ApiCancelled")
+_ACK_TIMEOUT_SECONDS = 10.0
+_MAX_ACK_TIMEOUT_SECONDS = 30.0
+
+
 @dataclass(frozen=True)
 class PilotPlan:
     """Output of the protected frozen planner, including its original validity."""
@@ -92,6 +100,7 @@ class PilotRuntime:
     max_observation_gap: timedelta
     now: Callable[[], datetime]
     monotonic: Callable[[], float] = time.monotonic
+    ack_timeout_seconds: float = _ACK_TIMEOUT_SECONDS
     control_env: Mapping[str, str] | None = None
     paper_permit: Callable[[], PilotControlPermit] | None = None
     paper_approval: PaperApproval | None = None
@@ -383,6 +392,16 @@ class _PilotCycle:
             raise SessionGuardRejected(reason)
         self.checked_at = now
 
+    def _await_ack(self, trade: Any) -> None:
+        """Pump the SDK until the broker confirms; a deadline raises (unknown, reserved, no resend)."""
+        r = self.r
+        limit = min(max(float(r.ack_timeout_seconds), 0.0), _MAX_ACK_TIMEOUT_SECONDS)
+        deadline = r.monotonic() + limit
+        while trade.orderStatus.status in _UNCONFIRMED:
+            remaining = deadline - r.monotonic()
+            if remaining <= 0 or not r.ib.waitOnUpdate(timeout=remaining):
+                raise TimeoutError("broker_ack_timeout")
+
     def submit_order(self, order: OrderIntent) -> ExecutionReport:
         """Called only inside QPK dispatch, with the exact reserved intent."""
         r = self.r
@@ -413,6 +432,7 @@ class _PilotCycle:
             trade = None
             try:
                 trade = r.ib.placeOrder(contract, broker_order)
+                self._await_ack(trade)
             finally:
                 # Persist before report normalization or order binding can fail.
                 # Even a timeout has an explicit empty receipt. A missing write
@@ -433,7 +453,7 @@ class _PilotCycle:
         def submit(ib: Any) -> ExecutionReport:
             report = submit_order_intent(
                 SimpleNamespace(qualifyContracts=qualified, placeOrder=ib.placeOrder), order,
-                account_id=self.config.account_id, stock_factory=lambda *_: contract, pre_place_check=pre_place,
+                account_id=self.config.account_id, wait_seconds=0, stock_factory=lambda *_: contract, pre_place_check=pre_place,
             )
             if report.average_fill_price is not None and not math.isfinite(report.average_fill_price):
                 return replace(report, average_fill_price=None)
@@ -502,14 +522,16 @@ class _PilotCycle:
             if self.submitted == before:
                 raise
             report = None
-        if report and report.status in (
-            "PendingSubmit", "ApiPending", "ApiPendingSubmit", "Submitted", "PreSubmitted", "Partial", "PartiallyFilled",
-        ):
+        status = report.status if report else None
+        if status in _WORKING:
             grant = self.risk.grant
             self.r._working[grant.attempt_id] = _WorkingAttempt(self.risk.session, grant, self.acknowledged_ids)
-        if report is None or report.status not in ("Submitted", "PreSubmitted", "Filled", "PartiallyFilled"):
+        elif status in _REFUSED:
+            # Journal is TERMINAL: keep the true status and stop; the next observation settles it.
+            return self._failed_order(status, ("PILOT_BROKER_ORDER_TERMINAL",))
+        elif status != "Filled":
             return self._failed_order("Unknown", (_REVIEW,))
-        self._record(report.status)
+        self._record(status)
         return None
 
     def _refused(self, exc: SessionGuardRejected) -> PilotCycleResult:
