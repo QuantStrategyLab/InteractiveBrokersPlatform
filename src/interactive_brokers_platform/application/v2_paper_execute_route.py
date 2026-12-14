@@ -206,8 +206,8 @@ def _response_payload(
     }
 
 
-def _halt_marker_location() -> tuple[str, str] | None:
-    raw = os.environ.get(HALT_MARKER_GCS_URI_ENV)
+def _halt_marker_location(uri: str | None = None) -> tuple[str, str] | None:
+    raw = os.environ.get(HALT_MARKER_GCS_URI_ENV) if uri is None else uri
     if not isinstance(raw, str) or not raw.startswith(_GCS_PREFIX):
         return None
     if any(character in raw for character in (" ", "\t", "\n", "\r", "?", "#")):
@@ -216,9 +216,9 @@ def _halt_marker_location() -> tuple[str, str] | None:
     return (bucket, blob) if bucket and blob and not blob.startswith("/") else None
 
 
-def load_halt_marker() -> object | None:
+def load_halt_marker(uri: str | None = None) -> object | None:
     """Fetch the central halt marker, returning ``None`` on every uncertainty."""
-    location = _halt_marker_location()
+    location = _halt_marker_location(uri)
     if location is None:
         return None
     try:

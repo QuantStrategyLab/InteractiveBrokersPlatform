@@ -194,6 +194,11 @@ def _observation(source, latency):
     return build_broker_heartbeat_observation(source, "ok", _utc_now(), latency)
 
 
+def observe_broker_heartbeats(ib, vps, data):
+    """The three observations the heartbeat gate needs, probed at call time."""
+    return (vps, data, _probe_heartbeat(ib, 0, _utc_now()))
+
+
 def _daily_risk(state, scaling, equity, tier, signal, stamp):
     """Advance HWM and the drawdown ratchet without evaluating a new signal."""
     spec = _planning_spec(tier)
@@ -270,7 +275,7 @@ def _cycle(main, config, sessions, states, claims):
         broker = _broker_state(ib, config.account_id)
 
         def heartbeat():
-            return (vps, data, _probe_heartbeat(ib, 0, _utc_now()))
+            return observe_broker_heartbeats(ib, vps, data)
 
         # Zero-intent plans never reach the per-order guard.
         if not evaluate_broker_heartbeat(
