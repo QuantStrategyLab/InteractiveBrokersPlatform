@@ -217,21 +217,8 @@ class FakeCycle:
         for order in self.plan:
             prior = len(self.risk.read_state().pending)
             writes = len(ib.writes)
-            try:
-                ib.check_control()
-                if not ib.scheduled or not ib.running:
-                    raise SessionGuardRejected(STOP)
-                outcome = port.submit_order(order).status
-                self.reconcile_working()
-                reconciled = True
-            except (PilotCapRejected, SessionGuardRejected) as exc:
-                reasons = exc.reasons if isinstance(exc, PilotCapRejected) else (exc.reason,)
-                if len(ib.writes) != writes:
-                    status, outcome, reasons = "unknown", "UNKNOWN", (REVIEW,)
-                else:
-                    status, outcome = "blocked", "Rejected"
-            except TimeoutError:
-                status, outcome, reasons = "unknown", "UNKNOWN", (REVIEW,)
+            outcome, status, reasons, done = self._attempt(port, order, writes, status, reasons)
+            reconciled = reconciled or done
             pending = self.risk.read_state().pending
             item = pending[-1] if len(pending) > prior else None
             orders.append(PilotOrderResult(
@@ -241,6 +228,31 @@ class FakeCycle:
             ))
             if reasons:
                 break
+        evidence = self._evidence(before, orders, reconciled, status, reasons)
+        return PilotCycleResult(status, reasons, evidence)
+
+    def _attempt(self, port, order, writes, status, reasons):
+        ib = self.ib
+        done = False
+        try:
+            ib.check_control()
+            if not ib.scheduled or not ib.running:
+                raise SessionGuardRejected(STOP)
+            outcome = port.submit_order(order).status
+            self.reconcile_working()
+            done = True
+        except (PilotCapRejected, SessionGuardRejected) as exc:
+            reasons = exc.reasons if isinstance(exc, PilotCapRejected) else (exc.reason,)
+            if len(ib.writes) != writes:
+                status, outcome, reasons = "unknown", "UNKNOWN", (REVIEW,)
+            else:
+                status, outcome = "blocked", "Rejected"
+        except TimeoutError:
+            status, outcome, reasons = "unknown", "UNKNOWN", (REVIEW,)
+        return outcome, status, reasons, done
+
+    def _evidence(self, before, orders, reconciled, status, reasons):
+        ib = self.ib
         facts = ib.facts
         quote = facts.exposure.quotes.get("QLD")
         unresolved = len(self.risk.read_state().pending)
@@ -255,4 +267,4 @@ class FakeCycle:
             unresolved=unresolved, reconciliation=PilotReconciliation(order_check),
             alerts=reasons,
         )
-        return PilotCycleResult(status, reasons, evidence)
+        return evidence
