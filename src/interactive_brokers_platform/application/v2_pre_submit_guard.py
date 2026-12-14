@@ -19,7 +19,6 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from math import isfinite
-from pathlib import Path
 import re
 from threading import Lock, local
 from typing import Any, NoReturn
@@ -27,9 +26,7 @@ from typing import Any, NoReturn
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import (
-    PilotAccountFacts,
     PilotCapGuardedExecutionPort,
-    PilotCapStateStore,
 )
 from quant_platform_kit.common.pilot_cap_state_store import FilePilotCapStateStore
 from quant_platform_kit.common.ports import ExecutionPort
@@ -40,11 +37,16 @@ from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision, Risk
 from quant_platform_kit.risk.central_halt import HaltDecision, evaluate_central_halt
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 
+from .v2_pre_submit_pilot_wiring import (
+    PilotLiveGuardWiring,
+    StrictPilotWiring,
+    _PostCapFreshnessPort,
+    build_pilot_cap_state_store,
+)
+
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,62}$")
 _PAPER_ACCOUNT_RE = re.compile(r"^DU(?:R)?[0-9]+$")
 _PILOT_ACCOUNT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,31}$")
-# Split so this source file contains no bare cloud URI literal.
-_GCS_URI_PREFIX = "gs:" + "//"
 
 # Both spellings appear in legacy profile names; the service-name pattern only
 # allows kebab-case, so matching both prevents a legacy profile from slipping
@@ -356,47 +358,6 @@ def validate_v2_pre_submit_guard_config(config: V2PreSubmitGuardConfig) -> tuple
     return tuple(errors)
 
 
-def build_pilot_cap_state_store(
-    location: str | Path,
-    *,
-    project_id: str | None = None,
-    client_factory: Callable[[], Any] | None = None,
-) -> PilotCapStateStore:
-    """Build a durable state store; never fall back to an in-memory store."""
-
-    if isinstance(location, str) and location.startswith(_GCS_URI_PREFIX):
-        return GcsPilotCapStateStore(
-            location,
-            project_id=project_id,
-            client_factory=client_factory,
-        )
-    if not isinstance(location, (str, Path)):
-        raise ValueError("pilot cap state location must be a string or Path")
-    if isinstance(location, str):
-        if not location or location != location.strip():
-            raise ValueError("pilot cap state location must be non-empty without padding")
-        if "://" in location:
-            raise ValueError("pilot cap state location must not be a URI")
-    target = Path(location)
-    if not target.is_absolute():
-        raise ValueError("pilot cap state location must be an absolute path")
-    return FilePilotCapStateStore(location)
-
-
-@dataclass(frozen=True)
-class PilotLiveGuardWiring:
-    """Everything the durable ``PILOT_LIVE`` cap guard needs beyond the config."""
-
-    binding: PilotCapBinding
-    delegate_account_id: str
-    trusted_record_digest: str
-    load_record: Callable[[], str | None]
-    load_facts: Callable[[], PilotAccountFacts]
-    state_store: PilotCapStateStore
-    max_facts_age: timedelta
-    reservation_hold: timedelta
-
-
 def _validate_pilot_live_wiring(
     config: V2PreSubmitGuardConfig,
     wiring: PilotLiveGuardWiring,
@@ -501,29 +462,6 @@ class _CheckContext:
     paper_positions: PaperPositionSnapshot | None = None
 
 
-class _PostCapFreshnessPort:
-    """Delegate wrapper placed downstream of ``PilotCapGuardedExecutionPort``.
-
-    Re-checks V2 halt/heartbeat freshness immediately after the pilot cap guard
-    finishes its record, facts, and durable state-store I/O.
-    """
-
-    def __init__(
-        self,
-        delegate: ExecutionPort,
-        recheck: Callable[[], None],
-    ) -> None:
-        self._delegate = delegate
-        self._recheck = recheck
-
-    def submit_order(self, order: OrderIntent) -> ExecutionReport:
-        self._recheck()
-        return self._delegate.submit_order(order)
-
-    def cancel_order(self, order_id: str) -> Any:
-        return self._delegate.cancel_order(order_id)  # type: ignore[attr-defined]
-
-
 class V2PreSubmitGuardedExecutionPort:
     """Run the V2 safety checks and then delegate exactly one submit call."""
 
@@ -537,6 +475,8 @@ class V2PreSubmitGuardedExecutionPort:
         pilot_wiring: PilotLiveGuardWiring | None = None,
         load_paper_positions: Callable[[], PaperPositionSnapshot | None] | None = None,
         now: Callable[[], datetime] | None = None,
+        *,
+        strict_pilot: StrictPilotWiring | None = None,
     ) -> None:
         errors = validate_v2_pre_submit_guard_config(config)
         if errors:
@@ -565,7 +505,19 @@ class V2PreSubmitGuardedExecutionPort:
         self._paper_reconciled_ids: set[str] = set()
         self._active_context = local()
 
-        if config.mode == "pilot_live":
+        self._inner_port: ExecutionPort
+        if strict_pilot is not None:
+            from quant_platform_kit.common.pilot_cap_guarded_execution_port import StrictPilotCapGuardedExecutionPort
+
+            if pilot_wiring is not None:
+                raise ValueError("PILOT_WIRING_CONFLICT")
+            if config.mode == "pilot_live":
+                delegate = _PostCapFreshnessPort(delegate, self._recheck_active_context_after_pilot_cap)
+            self._inner_port = StrictPilotCapGuardedExecutionPort(
+                delegate, delegate_account_id=config.account_id,
+                guard=strict_pilot.guard, load_facts=strict_pilot.load_facts,
+            )
+        elif config.mode == "pilot_live":
             if pilot_wiring is None:
                 raise ValueError("PILOT_WIRING_REQUIRED")
             _validate_pilot_live_wiring(config, pilot_wiring)
@@ -573,7 +525,7 @@ class V2PreSubmitGuardedExecutionPort:
                 delegate,
                 self._recheck_active_context_after_pilot_cap,
             )
-            self._inner_port: ExecutionPort = PilotCapGuardedExecutionPort(
+            self._inner_port = PilotCapGuardedExecutionPort(
                 downstream_port,
                 binding=pilot_wiring.binding,
                 account_id=config.account_id,
@@ -934,6 +886,20 @@ class V2PreSubmitGuardedExecutionPort:
             )
             self._paper_sell_reservations.append(reservation)
         return (), reservation
+
+    def require_final_health(self, order: OrderIntent, require_open_now: Callable[[], object]) -> datetime:
+        """Re-evaluate the same observations after the last blocking calendar lookup."""
+        context = _CheckContext(order.symbol, order.side, self._validated_now(order.symbol, order.side))
+        reasons = self._heartbeat_reasons(context) or self._halt_reasons(context)
+        if reasons:
+            raise SessionGuardRejected(reasons[0])
+        require_open_now()
+        context.checked_at = self._validated_now(order.symbol, order.side)
+        reasons = (self._evaluate_halt(context, context.halt_marker)
+                   or self._evaluate_heartbeat(context, context.heartbeat_observations))
+        if reasons:
+            raise SessionGuardRejected(reasons[0])
+        return context.checked_at
 
     def _recheck_active_context_after_pilot_cap(self) -> None:
         context = getattr(self._active_context, "context", None)
