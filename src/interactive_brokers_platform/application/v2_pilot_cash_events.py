@@ -141,6 +141,75 @@ def _split_position(row: Element, shares: int) -> int | None:
     return adjusted
 
 
+def _invalid_interval(previous_at: datetime, current_at: datetime) -> bool:
+    return (previous_at.tzinfo is None or current_at.tzinfo != previous_at.tzinfo
+            or current_at <= previous_at)
+
+
+def _invalid_snapshot(
+    cash_delta: Decimal,
+    previous_positions: Mapping[str, int],
+    current_positions: Mapping[str, int],
+) -> bool:
+    return not cash_delta.is_finite() or any(
+        not symbol or type(shares) is not int or shares < 0
+        for positions in (previous_positions, current_positions)
+        for symbol, shares in positions.items()
+    )
+
+
+def _apply_fills(
+    fills: Sequence[PilotFill], expected: Counter[str],
+) -> tuple[set[str], Decimal] | None:
+    """Add fills to expected shares; return (traded symbols, net cash) or None if invalid."""
+    traded: set[str] = set()
+    expected_cash = Decimal(0)
+    for fill in fills:
+        if (not fill.symbol or type(fill.signed_shares) is not int or not fill.signed_shares
+                or not fill.net_cash.is_finite()):
+            return None
+        traded.add(fill.symbol)
+        expected[fill.symbol] += fill.signed_shares
+        expected_cash += fill.net_cash
+    return traded, expected_cash
+
+
+def _cash_event_value(
+    row: Element,
+    previous_positions: Mapping[str, int],
+    current_positions: Mapping[str, int],
+    traded: set[str],
+) -> Decimal | str:
+    """Return the dividend or withholding amount, or a failure reason."""
+    symbol = row.get("symbol", "")
+    if not (previous_positions.get(symbol) or current_positions.get(symbol) or symbol in traded):
+        return "cash_symbol_mismatch"
+    amount = _number(row.get("amount"), fee=True)
+    if amount is None:
+        return "invalid_cash_amount"
+    value = Decimal(amount)
+    if not (
+        (row.get("type") == "Dividends" and value > 0)
+        or (row.get("type") == "Withholding Tax" and value < 0)
+    ):
+        return "unsupported_cash_event"
+    return value
+
+
+def _apply_split_event(
+    row: Element, expected: Counter[str], traded: set[str], splits: dict[str, int],
+) -> str | None:
+    """Record a split in expected and splits; return a failure reason or None."""
+    symbol = row.get("symbol", "")
+    if symbol in traded or symbol in splits:
+        return "ambiguous_split"
+    adjusted = _split_position(row, expected[symbol])
+    if adjusted is None:
+        return "split_mismatch"
+    splits[symbol] = expected[symbol] = adjusted
+    return None
+
+
 def reconcile_cash_events(
     cash_delta: Decimal,
     *,
@@ -158,53 +227,31 @@ def reconcile_cash_events(
     fills from the verified account. Both timestamps must be expressed in
     the configured Flex time zone for native local dateTime values.
     """
-    if (previous_at.tzinfo is None or current_at.tzinfo != previous_at.tzinfo
-            or current_at <= previous_at):
+    if _invalid_interval(previous_at, current_at):
         return CashEventResult("invalid_interval")
-    if not cash_delta.is_finite() or any(
-        not symbol or type(shares) is not int or shares < 0
-        for positions in (previous_positions, current_positions)
-        for symbol, shares in positions.items()
-    ):
+    if _invalid_snapshot(cash_delta, previous_positions, current_positions):
         return CashEventResult("invalid_snapshot")
 
     expected = Counter(previous_positions)
-    traded: set[str] = set()
-    expected_cash = Decimal(0)
-    for fill in fills:
-        if (not fill.symbol or type(fill.signed_shares) is not int or not fill.signed_shares
-                or not fill.net_cash.is_finite()):
-            return CashEventResult("invalid_fill")
-        traded.add(fill.symbol)
-        expected[fill.symbol] += fill.signed_shares
-        expected_cash += fill.net_cash
+    applied = _apply_fills(fills, expected)
+    if applied is None:
+        return CashEventResult("invalid_fill")
+    traded, expected_cash = applied
 
     splits: dict[str, int] = {}
     events = _interval_events(report, account_id, previous_at, current_at)
     if isinstance(events, str):
         return CashEventResult(events)
     for row in events:
-        symbol = row.get("symbol", "")
         if row.tag == "CashTransaction":
-            if not (previous_positions.get(symbol) or current_positions.get(symbol) or symbol in traded):
-                return CashEventResult("cash_symbol_mismatch")
-            amount = _number(row.get("amount"), fee=True)
-            if amount is None:
-                return CashEventResult("invalid_cash_amount")
-            value = Decimal(amount)
-            if not (
-                (row.get("type") == "Dividends" and value > 0)
-                or (row.get("type") == "Withholding Tax" and value < 0)
-            ):
-                return CashEventResult("unsupported_cash_event")
+            value = _cash_event_value(row, previous_positions, current_positions, traded)
+            if isinstance(value, str):
+                return CashEventResult(value)
             expected_cash += value
         else:
-            if symbol in traded or symbol in splits:
-                return CashEventResult("ambiguous_split")
-            adjusted = _split_position(row, expected[symbol])
-            if adjusted is None:
-                return CashEventResult("split_mismatch")
-            splits[symbol] = expected[symbol] = adjusted
+            reason = _apply_split_event(row, expected, traded, splits)
+            if reason is not None:
+                return CashEventResult(reason)
 
     if expected != Counter(current_positions):
         return CashEventResult("position_mismatch")
