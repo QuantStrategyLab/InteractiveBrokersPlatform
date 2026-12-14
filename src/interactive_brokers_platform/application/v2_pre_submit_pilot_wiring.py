@@ -26,6 +26,8 @@ from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 if TYPE_CHECKING:
     from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, PilotRiskFacts
 
+    from .v2_pre_submit_guard import V2PreSubmitGuardConfig
+
 # Split so this source file contains no bare cloud URI literal.
 _GCS_URI_PREFIX = "gs:" + "//"
 
@@ -98,3 +100,20 @@ class _PostCapFreshnessPort:
 
     def cancel_order(self, order_id: str) -> Any:
         return self._delegate.cancel_order(order_id)  # type: ignore[attr-defined]
+
+
+def _validate_pilot_live_wiring(
+    config: V2PreSubmitGuardConfig,
+    wiring: PilotLiveGuardWiring,
+) -> None:
+    if not isinstance(wiring, PilotLiveGuardWiring):
+        raise ValueError("PILOT_WIRING_INVALID")
+    if not isinstance(wiring.state_store, (FilePilotCapStateStore, GcsPilotCapStateStore)):
+        raise ValueError("PILOT_STATE_STORE_MUST_BE_DURABLE")
+    binding = wiring.binding
+    if not isinstance(binding, PilotCapBinding):
+        raise ValueError("PILOT_BINDING_INVALID")
+    if not isinstance(binding.broker, str) or binding.broker.strip().lower() != "ibkr":
+        raise ValueError("PILOT_BINDING_BROKER_MUST_BE_IBKR")
+    if wiring.delegate_account_id != config.account_id:
+        raise ValueError("PILOT_DELEGATE_ACCOUNT_MUST_MATCH_CONFIG")

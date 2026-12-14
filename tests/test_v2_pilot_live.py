@@ -130,11 +130,25 @@ def test_final_rejection_after_qualification(live, monkeypatch, fault, reason):
     assert live.ib.qualified == 1 and not live.ib.writes
     assert receipt.status == "blocked" and any(code.startswith(reason) for code in receipt.reasons), receipt.reasons
     state = live.risk.read_state()
-    assert len(state.pending) == (0 if fault in ("central", "heartbeats") else 1)
+    attempts = live.risk.session.read_state()["attempts"]
+    if fault in ("central", "heartbeats"):
+        assert not attempts and not state.pending
+    else:
+        [attempt] = attempts.values()
+        assert attempt["certainty"] == "TERMINAL"
+        assert attempt["observation"]["status"] == "Rejected"
+        assert receipt.evidence and receipt.evidence.submitted == 0 and receipt.evidence.rejected == 1
+        assert receipt.evidence.orders[0].outcome == "Rejected"
+        # Stale or disputed facts cannot settle even a definitive refusal.
+        assert len(state.pending) == (1 if fault in ("closed", "evidence") else 0)
     if fault == "loss":
         assert state.daily_latched_at
     if fault == "evidence":
         assert state.loss_evidence_stopped_at
+        live.ib.values["TotalCashValue"].value = "1000"
+        live.plan = replace(live.plan, orders=())
+        assert live.run().status == "completed"
+        assert not live.risk.read_state().pending
 
 
 @pytest.mark.parametrize("changes,reason", [
@@ -230,6 +244,9 @@ def test_pre_dispatch_binding_refusal_never_reaches_adapter(live, monkeypatch):
     monkeypatch.setattr(PilotReservationGuard, "require_bound", reject)
     assert live.run().status == "blocked"
     assert live.ib.qualified == 1 and not live.ib.writes
+    assert not live.risk.read_state().pending
+    [attempt] = live.risk.session.read_state()["attempts"].values()
+    assert attempt["certainty"] == "TERMINAL"
 
 
 def test_uninitialized_state_is_never_created_by_a_cycle(monkeypatch):
