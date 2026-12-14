@@ -147,6 +147,72 @@ def _quote(
     return PilotQuote(symbol, bid, ask, event.currency, event.source, as_of)
 
 
+def _limits_valid(limits: PilotExecutionLimits) -> bool:
+    try:
+        return bool(
+            limits.allowed_symbols
+            and limits.allowed_quote_sources
+            and 0 < limits.max_quote_age_seconds <= 10
+            and 0 <= limits.max_half_spread_bps <= 10
+            and 0 <= limits.max_clock_skew_seconds <= 2
+            and limits.max_clock_rtt_ms > 0
+        )
+    except Exception:
+        return False
+
+
+def _initial_clock(
+    ib: Any,
+    limits: PilotExecutionLimits,
+    utc_now: Callable[[], datetime],
+    monotonic: Callable[[], float],
+) -> tuple[Any, PilotMarketDecision | None]:
+    try:
+        clock = _measure_clock(ib, limits, utc_now, monotonic)
+        if clock.exceeds_skew(limits):
+            return clock, PilotMarketDecision("PILOT_CLOCK_SKEW", clock_offset=clock.offset)
+    except Exception:
+        return None, PilotMarketDecision("PILOT_CLOCK_INVALID")
+    return clock, None
+
+
+def _session_window(
+    limits: PilotExecutionLimits, clock: Any
+) -> tuple[Any, PilotMarketDecision | None]:
+    try:
+        if limits.calendar_version != version("pandas_market_calendars"):
+            return None, PilotMarketDecision("PILOT_CALENDAR_INVALID")
+        window, error = resolve_market_session(
+            calendar_name="NYSE", timezone_name="America/New_York", now=clock.local
+        )
+        if error is not None:
+            return None, PilotMarketDecision("PILOT_CALENDAR_INVALID")
+        if window is None or not clock.in_session(window):
+            return None, PilotMarketDecision("FUSE_SESSION_BLOCKED", clock_offset=clock.offset)
+    except Exception:
+        return None, PilotMarketDecision("PILOT_CALENDAR_INVALID")
+    return window, None
+
+
+def _advance_clock(
+    clock: Any,
+    limits: PilotExecutionLimits,
+    window: Any,
+    offset: Any,
+    utc_now: Callable[[], datetime],
+    monotonic: Callable[[], float],
+) -> tuple[Any, PilotMarketDecision | None]:
+    try:
+        clock = clock.advance(_utc(utc_now()), monotonic())
+        if clock.exceeds_skew(limits):
+            return clock, PilotMarketDecision("PILOT_CLOCK_SKEW", clock_offset=offset)
+        if not clock.in_session(window):
+            return clock, PilotMarketDecision("FUSE_SESSION_BLOCKED", clock_offset=offset)
+    except Exception:
+        return None, PilotMarketDecision("PILOT_CLOCK_INVALID")
+    return clock, None
+
+
 def read_pilot_market(
     ib: Any,
     *,
@@ -160,39 +226,17 @@ def read_pilot_market(
     The caller supplies a read-only broker client with a bounded request
     timeout and the qualified event reader. No execution authority is granted.
     """
-    try:
-        if not (
-            limits.allowed_symbols
-            and limits.allowed_quote_sources
-            and 0 < limits.max_quote_age_seconds <= 10
-            and 0 <= limits.max_half_spread_bps <= 10
-            and 0 <= limits.max_clock_skew_seconds <= 2
-            and limits.max_clock_rtt_ms > 0
-        ):
-            return PilotMarketDecision("PILOT_APPROVAL_INVALID")
-    except Exception:
+    if not _limits_valid(limits):
         return PilotMarketDecision("PILOT_APPROVAL_INVALID")
 
-    try:
-        clock = _measure_clock(ib, limits, utc_now, monotonic)
-        offset = clock.offset
-        if clock.exceeds_skew(limits):
-            return PilotMarketDecision("PILOT_CLOCK_SKEW", clock_offset=offset)
-    except Exception:
-        return PilotMarketDecision("PILOT_CLOCK_INVALID")
+    clock, decision = _initial_clock(ib, limits, utc_now, monotonic)
+    if decision is not None:
+        return decision
+    offset = clock.offset
 
-    try:
-        if limits.calendar_version != version("pandas_market_calendars"):
-            return PilotMarketDecision("PILOT_CALENDAR_INVALID")
-        window, error = resolve_market_session(
-            calendar_name="NYSE", timezone_name="America/New_York", now=clock.local
-        )
-        if error is not None:
-            return PilotMarketDecision("PILOT_CALENDAR_INVALID")
-        if window is None or not clock.in_session(window):
-            return PilotMarketDecision("FUSE_SESSION_BLOCKED", clock_offset=offset)
-    except Exception:
-        return PilotMarketDecision("PILOT_CALENDAR_INVALID")
+    window, decision = _session_window(limits, clock)
+    if decision is not None:
+        return decision
 
     try:
         events = {symbol: read_quote(symbol) for symbol in sorted(limits.allowed_symbols)}
@@ -200,14 +244,9 @@ def read_pilot_market(
         return PilotMarketDecision("PILOT_QUOTE_UNAVAILABLE", clock_offset=offset)
 
     # Evaluate all events against the same interval after blocking reads.
-    try:
-        clock = clock.advance(_utc(utc_now()), monotonic())
-        if clock.exceeds_skew(limits):
-            return PilotMarketDecision("PILOT_CLOCK_SKEW", clock_offset=offset)
-        if not clock.in_session(window):
-            return PilotMarketDecision("FUSE_SESSION_BLOCKED", clock_offset=offset)
-    except Exception:
-        return PilotMarketDecision("PILOT_CLOCK_INVALID")
+    clock, decision = _advance_clock(clock, limits, window, offset, utc_now, monotonic)
+    if decision is not None:
+        return decision
 
     try:
         quotes = {
