@@ -1,0 +1,42 @@
+name: Diagnose Repository Config (protected execution)
+
+# Register structural JSON and internal URL variables as workflow secrets before
+# any runner step header so GitHub masks them in public run logs.
+on:
+  workflow_call:
+    secrets:
+      CLOUD_RUN_SERVICE_TARGETS_JSON:
+        required: false
+      EXECUTION_EVIDENCE_SYNC_URL:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  diagnose:
+    name: Inspect redacted repository config
+    if: github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      CASH_ONLY_EXECUTION: ${{ vars.CASH_ONLY_EXECUTION }}
+      CLOUD_RUN_CLEANUP_ENABLED: ${{ vars.CLOUD_RUN_CLEANUP_ENABLED }}
+      CLOUD_RUN_ENV_SYNC_WAIT_FOR_COMMIT: ${{ vars.CLOUD_RUN_ENV_SYNC_WAIT_FOR_COMMIT }}
+      CLOUD_RUN_REGION: ${{ vars.CLOUD_RUN_REGION }}
+      ENABLE_GITHUB_CLOUD_RUN_DEPLOY: ${{ vars.ENABLE_GITHUB_CLOUD_RUN_DEPLOY }}
+      ENABLE_GITHUB_ENV_SYNC: ${{ vars.ENABLE_GITHUB_ENV_SYNC }}
+      ENABLE_MAIN_PUSH_CLOUD_RUN_AUTOMATION: ${{ vars.ENABLE_MAIN_PUSH_CLOUD_RUN_AUTOMATION }}
+      IBKR_ACCOUNT_FACTS_ADDITIONAL_DAILY_ENABLED: ${{ vars.IBKR_ACCOUNT_FACTS_ADDITIONAL_DAILY_ENABLED }}
+      CLOUD_RUN_SERVICE_TARGETS_JSON: ${{ secrets.CLOUD_RUN_SERVICE_TARGETS_JSON }}
+      EXECUTION_EVIDENCE_SYNC_URL: ${{ secrets.EXECUTION_EVIDENCE_SYNC_URL }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Emit redacted repository config summary
+        run: python3 -u scripts/diagnose_repo_config.py

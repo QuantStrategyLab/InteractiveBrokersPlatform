@@ -10,6 +10,7 @@ PROTECTED = ("CLOUD_RUN_SERVICE_TARGETS_JSON", "RUNTIME_TARGET_JSON")
 WORKFLOWS = (
     "runtime-guard", "execution-report-heartbeat", "sync-cloud-run-env",
     "env-sync-drift-check", "notify-route-check", "collect-reconciliation-evidence",
+    "diagnose-repo-config",
 )
 
 # The route observer forwards these existing same-value settings as reusable
@@ -94,6 +95,8 @@ def _expected_default_secret_value(name: str, key: str, caller: str) -> str:
         if name == "execution-report-heartbeat":
             assert f"{key}: ${{{{ {value} }}}}" in _jobs(caller)["account-facts-publisher"]
         return value
+    if name == "diagnose-repo-config" and key == "EXECUTION_EVIDENCE_SYNC_URL":
+        return "vars.EXECUTION_EVIDENCE_SYNC_URL"
     return f"vars.{key} || secrets.{key}" if key in PROTECTED else f"secrets.{key}"
 
 
