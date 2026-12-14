@@ -1,0 +1,424 @@
+"""Strict pilot integration with synthetic protected documents, object stores and IB."""
+
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+from quant_platform_kit.common import session_guarded_execution_port as sessions
+from quant_platform_kit.common.execution_state import (
+    AccountSubmissionSession,
+)
+from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
+from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
+from quant_platform_kit.common.runtime_control_client import (
+    PilotControlRejected,
+)
+from quant_platform_kit.common.session_guarded_execution_port import (
+    SessionGuardRejected,
+)
+from quant_platform_kit.risk.fuse_readback_store import (
+    PilotFuseRejected,
+)
+
+from interactive_brokers_platform.application.v2_pilot_live_factory import (
+    PilotPlan,
+    build_pilot_cycle,
+)
+from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
+from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import (
+    run_pilot_rehearsal,
+)
+from tests.pilot_live_support import Harness, cached_session
+from tests.test_v2_pilot_config import NOW
+from tests.test_v2_pilot_facts import DAY
+from tests.test_v2_pre_submit_guard import (
+    PILOT_ACCOUNT,
+    _clear_marker,
+    _healthy_observations,
+    _normal_decision,
+)
+
+
+@pytest.fixture
+def live(monkeypatch):
+    fixture = Harness(monkeypatch)
+    fixture.initialize()
+    return fixture
+
+
+def test_single_bound_submission(live):
+    receipt = live.run()
+    assert receipt.status == "completed", receipt.reasons
+    assert receipt.evidence and receipt.evidence.submitted == 1
+    assert live.ib.qualified == 1 and live.reads == 2
+    [(contract, order)] = live.ib.writes
+    assert contract is live.ib.confirmed_contract
+    assert type(order.totalQuantity) is int and type(order.lmtPrice) is float
+    assert (contract.symbol, contract.secType, contract.currency) == ("QLD", "STK", "USD")
+    assert (order.action, order.account, order.orderType, order.tif, order.totalQuantity, order.lmtPrice,
+            order.outsideRth) == ("BUY", PILOT_ACCOUNT, "LMT", "DAY", 2, 50, False)
+    [pending] = live.risk.read_state().pending
+    assert pending.attempt_id == receipt.evidence.orders[0].attempt_id
+    assert live.risk.session.read_state()["attempts"][pending.attempt_id]["certainty"] == "KNOWN_PENDING"
+    assert live.run().status == "blocked"
+    assert len(live.ib.writes) == 1
+
+
+def _apply_control_fault(live, fault):
+    if fault == "paused":
+        live.control.update(halted=True)
+    elif fault == "unreachable":
+        live.timeout = True
+    elif fault == "revision":
+        live.control.update(revision=2)
+    elif fault == "pause_resume":
+        live.control.update(stop_revision=3)
+    elif fault == "central":
+        live.halt = None
+    elif fault == "heartbeats":
+        live.heartbeats.clear()
+    elif fault == "stale":
+        live.quote = replace(live.quote, event_time=NOW - timedelta(seconds=11))
+    elif fault == "fuse":
+        live.fuse.update(loss_breakers_armed=False)
+    elif fault == "expired_fuse":
+        live.fuse.update(valid_until=NOW.isoformat())
+
+
+def _apply_broker_fault(live, monkeypatch, fault):
+    if fault == "skew":
+        live.ib.skew = 3
+    elif fault == "cash":
+        live.ib.values["SettledCash"].value = "102"
+    elif fault == "loss":
+        live.ib.values["NetLiquidation"].value = "970"
+        live.ib.values["RealizedPnL"].value = "-30"
+    elif fault == "evidence":
+        live.ib.values["TotalCashValue"].value = "990"
+    elif fault == "binding":
+        def refuse(*args, **kwargs):
+            raise PilotCapRejected("PILOT_RECONCILIATION_REQUIRED")
+        monkeypatch.setattr(PilotReservationGuard, "require_bound", refuse)
+    elif fault == "identity":
+        live.ib.accounts.clear()
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("paused", "PILOT_STOP_ACTIVE"), ("unreachable", "PILOT_CONTROL_UNAVAILABLE"),
+    ("revision", "PILOT_CONTROL_UNAVAILABLE"), ("pause_resume", "PILOT_CONTROL_UNAVAILABLE"),
+    ("central", "CENTRAL_HALT:"), ("heartbeats", "BROKER_HEARTBEAT:"),
+    ("stale", "PILOT_QUOTE_TIME"), ("skew", "PILOT_CLOCK_SKEW"),
+    ("closed", "FUSE_SESSION_BLOCKED"), ("fuse", "FUSE_STATE_PRODUCER_INVALID"),
+    ("expired_fuse", "FUSE_READBACK_STALE_FAIL_CLOSED"), ("cash", "PILOT_SETTLED_CASH"),
+    ("loss", "PILOT_DAILY_LOSS_LATCHED"), ("evidence", "PILOT_LOSS_EVIDENCE_STOP"),
+    ("binding", "PILOT_RECONCILIATION_REQUIRED"), ("identity", "PILOT_IDENTITY_MISMATCH"),
+])
+def test_final_rejection_after_qualification(live, monkeypatch, fault, reason):
+    def change():
+        _apply_control_fault(live, fault)
+        _apply_broker_fault(live, monkeypatch, fault)
+
+    if fault == "closed":
+        def identity():
+            if live.ib.qualified:
+                live.ib.now = NOW.replace(hour=21)
+            return live.identity
+        live.runtime = replace(live.runtime, read_identity=identity)
+    live.ib.on_qualify = change
+    receipt = live.run()
+    assert live.ib.qualified == 1 and not live.ib.writes
+    assert receipt.status == "blocked" and any(code.startswith(reason) for code in receipt.reasons), receipt.reasons
+    state = live.risk.read_state()
+    assert len(state.pending) == (0 if fault in ("central", "heartbeats") else 1)
+    if fault == "loss":
+        assert state.daily_latched_at
+    if fault == "evidence":
+        assert state.loss_evidence_stopped_at
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"quantity": 3}, "PILOT_ORDER_LIMIT"),
+    ({"symbol": "SHY"}, "PILOT_SYMBOL_NOT_ALLOWED"),
+    ({"order_type": "market"}, "ORDER_INVALID"),
+    ({"limit_price": 45}, "PILOT_LIMIT_DEVIATION"),
+])
+def test_first_refusal_stops_remaining_orders(live, changes, reason):
+    live.plan = replace(live.plan, orders=(replace(live.order, **changes), live.order))
+    receipt = live.run()
+    assert not live.ib.writes and not live.ib.qualified
+    assert reason in receipt.reasons, receipt.reasons
+
+
+def test_clock_moves_during_control_read(live):
+    def delay():
+        if live.reads == 2:
+            live.ib.now += timedelta(seconds=4)
+
+    live.quote = replace(live.quote, event_time=NOW - timedelta(seconds=8))
+    live.on_control = delay
+    assert live.run().reasons == ("PILOT_QUOTE_TIME",)
+    assert not live.ib.writes and live.ib.qualified == 1
+
+
+@pytest.mark.parametrize("field", [
+    "read_quote", "read_heartbeats", "read_halt", "read_document", "read_flex", "plan", "read_scaling",
+    "read_order_keys", "read_identity", "control_env", "now", "ib", "fuse", "baseline", "release",
+])
+def test_missing_component_cannot_build(live, field):
+    with pytest.raises((SessionGuardRejected, ValueError, RuntimeError, AttributeError)):
+        build_pilot_cycle(replace(live.runtime, **{field: None}))
+    assert not live.ib.writes
+
+
+def test_no_permission_or_unarmed_fuse_at_batch_start(live):
+    with pytest.raises(PilotControlRejected):
+        build_pilot_cycle(replace(live.runtime, control_env={}))
+    live.fuse.update(loss_breakers_armed=False)
+    with pytest.raises(PilotFuseRejected):
+        live.run()
+    live.fuse.update(loss_breakers_armed=True)
+    live.control.update(halted=True)
+    with pytest.raises(PilotControlRejected):
+        live.run()
+    assert not live.ib.writes
+
+
+def test_live_and_paper_cannot_switch_by_request(live):
+    for entry in (run_pilot_live, run_pilot_rehearsal):
+        with pytest.raises(TypeError):
+            entry(signal_date=DAY, runtime=live.runtime, **{"mode": "pilot_live"})
+    with pytest.raises(ValueError, match="PILOT_PAPER_REQUIRED"):
+        run_pilot_rehearsal(signal_date=DAY, runtime=live.runtime)
+    for flags in ({"pilot_live_enabled": False}, {"paper_enabled": True}, {"live_enabled": True}):
+        with pytest.raises(SessionGuardRejected):
+            build_pilot_cycle(replace(live.runtime, guard=replace(live.runtime.guard, **flags)))
+    assert not live.ib.writes
+
+
+def test_older_reference_trade_expires_at_latest_possible_broker_time(live):
+    def delay():
+        if live.reads == 2:
+            live.ib.now += timedelta(seconds=2)
+    live.quote = replace(live.quote, trade_time=NOW - timedelta(seconds=8.5))
+    live.on_control = delay
+    assert live.run().reasons == ("PILOT_QUOTE_TIME",)
+    assert not live.ib.writes
+
+
+def test_cumulative_loss_is_persisted_before_order_checks(live):
+    live.ib.values["NetLiquidation"].value = "940"
+    live.ib.values["RealizedPnL"].value = "-60"
+    live.plan = replace(live.plan, orders=(replace(live.order, quantity=3),))
+    assert live.run().status == "blocked"
+    assert live.risk.read_state().max_loss_latched_at
+    assert not live.ib.writes and not live.ib.qualified
+
+
+def test_duplicate_cycle_claim_prevents_a_second_grant(live):
+    live.halt = None
+    assert live.run().status == "blocked"
+    live.halt = _clear_marker()
+    assert live.run().reasons == ("PILOT_EXECUTION_CLAIM_DENIED",)
+    assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
+
+
+def test_pre_dispatch_binding_refusal_never_reaches_adapter(live, monkeypatch):
+    def reject(*args, **kwargs):
+        raise PilotCapRejected("PILOT_RECONCILIATION_REQUIRED")
+
+    monkeypatch.setattr(PilotReservationGuard, "require_bound", reject)
+    assert live.run().status == "blocked"
+    assert live.ib.qualified == 1 and not live.ib.writes
+
+
+def test_uninitialized_state_is_never_created_by_a_cycle(monkeypatch):
+    pilot = Harness(monkeypatch)
+    assert pilot.run().status == "blocked"
+    assert not pilot.ib.writes and not pilot.ib.qualified
+
+
+def test_second_order_cannot_ignore_new_pause(live):
+    live.plan = replace(live.plan, orders=(live.order, replace(live.order, quantity=1)))
+
+    def pause():
+        if live.reads == 3:
+            live.control.update(halted=True)
+
+    live.on_control = pause
+    assert live.run().reasons == ("PILOT_STOP_ACTIVE",)
+    assert len(live.ib.writes) == 1
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_sell_rechecks_the_reserved_ask_bound(live, move):
+    from ib_insync import Position, Stock
+
+    live.ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), 4, 50)]
+    live.runtime = replace(live.runtime, baseline=replace(live.runtime.baseline, positions={"QLD": 4}))
+    live.plan = replace(live.plan, orders=(replace(live.order, side="sell", limit_price=49.99),))
+    if move:
+        live.ib.on_qualify = lambda: setattr(live, "quote", replace(live.quote, bid=50., ask=50.01))
+    receipt = live.run()
+    if move:
+        # The bound reservation no longer covers two shares at the latest ask.
+        assert receipt.status == "blocked" and receipt.reasons == ("PILOT_RECONCILIATION_REQUIRED",)
+        assert live.ib.qualified == 1 and not live.ib.writes
+    else:
+        assert receipt.status == "completed", receipt.reasons
+        assert len(live.ib.writes) == 1 and live.ib.writes[0][1].action == "SELL"
+        assert live.risk.read_state().pending[0].order.notional_bound == 100
+
+
+def test_drawdown_stop_during_qualification(live):
+    from tests.test_v2_pre_submit_guard import _no_new_risk_decision
+
+    live.runtime = replace(live.runtime, read_scaling=lambda: (
+        _no_new_risk_decision() if live.ib.qualified else _normal_decision()
+    ))
+    assert live.run().reasons == ("OD12_NO_NEW_RISK",)
+    assert live.ib.qualified == 1 and not live.ib.writes
+
+
+def test_foreign_account_owner_blocks_before_reservation(live):
+    from quant_platform_kit.common.execution_state import claim_account_owner
+
+    store = build_pilot_cycle(live.runtime).store
+    claim_account_owner(store, broker="ibkr", account_id=PILOT_ACCOUNT, owner_id="other-owner")
+    assert live.run().reasons == ("PILOT_EXECUTION_CLAIM_DENIED",)
+    assert not live.risk.read_state().pending and not live.ib.writes
+
+
+@pytest.mark.parametrize("fault", ["scaling", "empty_plan"])
+def test_loss_observed_before_planning_survives_rebound(live, fault):
+    from tests.test_v2_pre_submit_guard import _no_new_risk_decision
+
+    runtime, plan = live.runtime, live.plan
+    if fault == "scaling":
+        live.runtime = replace(runtime, read_scaling=_no_new_risk_decision)
+    else:
+        live.plan = PilotPlan({}, {}, False, ("INVALID",), ())
+    live.ib.values["NetLiquidation"].value = "940"
+    live.ib.values["RealizedPnL"].value = "-60"
+    assert live.run().status == "blocked"
+    state = live.risk.read_state()
+    assert state.daily_latched_at and state.max_loss_latched_at
+    live.runtime, live.plan = runtime, plan
+    live.ib.values["NetLiquidation"].value = "1000"
+    live.ib.values["RealizedPnL"].value = "0"
+    assert "MAX_LOSS_REACHED" in live.run().reasons
+    assert live.risk.read_state().max_loss_latched_at == state.max_loss_latched_at
+    assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
+
+
+def test_disputed_evidence_persists_before_scaling(live):
+    from tests.test_v2_pre_submit_guard import _no_new_risk_decision
+
+    live.runtime = replace(live.runtime, read_scaling=_no_new_risk_decision)
+    live.ib.values["TotalCashValue"].value = "990"
+    assert "PILOT_LOSS_EVIDENCE_STOP" in live.run().reasons
+    assert live.risk.read_state().loss_evidence_stopped_at and not live.ib.writes
+
+
+@pytest.mark.parametrize("weight,held,side", [("0.01", 0, "buy"), ("0.05", 0, "buy"), ("0.15", 2, "sell")])
+def test_order_must_match_whole_share_target(live, weight, held, side):
+    from ib_insync import Position, Stock
+
+    if held:
+        live.ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), held, 50)]
+        live.runtime = replace(live.runtime, baseline=replace(live.runtime.baseline, positions={"QLD": held}))
+    live.plan = replace(live.plan, frozen_targets={"QLD": Decimal("0.15")}, targets={"QLD": Decimal(weight)},
+                        orders=(replace(live.order, side=side),))
+    assert live.run().reasons == ("PILOT_TARGET_MISMATCH",)
+    assert not live.ib.writes and not live.risk.read_state().pending
+
+
+@pytest.mark.parametrize("held,first_side,first_weight,next_side", [
+    (3, "sell", "0.05", "buy"),
+    (1, "buy", "0.15", "sell"),
+])
+def test_unbound_reservation_cannot_reverse_next_order(live, monkeypatch, held, first_side, first_weight, next_side):
+    from unittest.mock import Mock
+
+    from ib_insync import Position, Stock
+
+    live.ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), held, 50)]
+    live.runtime = replace(live.runtime, baseline=replace(live.runtime.baseline, positions={"QLD": held}))
+    weights = {"QLD": Decimal(first_weight)}
+    live.plan = PilotPlan(weights, weights, True, (), (replace(live.order, side=first_side),))
+    with monkeypatch.context() as patch:
+        patch.setattr(AccountSubmissionSession, "reserve", Mock(side_effect=OSError("before grant")))
+        with pytest.raises(OSError, match="before grant"):
+            run_pilot_live(signal_date=DAY - timedelta(days=1), runtime=live.runtime)
+
+    [pending] = live.risk.read_state().pending
+    assert (pending.order.side, pending.order.quantity) == (first_side, 2)
+    assert pending.attempt_id is None and pending.working is None
+    assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
+
+    weights = {"QLD": Decimal("0.1")}
+    live.plan = PilotPlan(weights, weights, True, (), (replace(live.order, side=next_side, quantity=1),))
+    receipt = live.run()
+    assert receipt.status == "blocked" and receipt.reasons == ("PILOT_TARGET_MISMATCH",)
+    assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
+    assert live.risk.read_state().pending == (pending,)
+
+
+@pytest.mark.parametrize("reason", ["CENTRAL_HALT:EXPIRED_MARKER", "BROKER_HEARTBEAT:STALE_SOURCE:ibkr_gateway"])
+def test_final_calendar_delay_expires_health_without_reread(live, monkeypatch, reason):
+    from unittest.mock import Mock
+
+    if reason.startswith("CENTRAL"):
+        live.halt["expires_at"] = (NOW + timedelta(seconds=1)).isoformat()
+    else:
+        live.heartbeats = _healthy_observations(NOW - timedelta(seconds=109))
+    halt, heartbeats = Mock(return_value=live.halt), Mock(return_value=live.heartbeats)
+    live.runtime = replace(live.runtime, read_halt=halt, read_heartbeats=heartbeats)
+    reads = []
+
+    def slow_calendar(**kwargs):
+        if live.reads == 2:
+            reads.append((halt.call_count, heartbeats.call_count))
+            live.ib.now += timedelta(seconds=2)
+        return cached_session(**kwargs)
+
+    monkeypatch.setattr(sessions, "resolve_market_session", slow_calendar)
+    assert live.run().reasons == (reason,)
+    assert reads == [(halt.call_count, heartbeats.call_count)]
+    assert not live.ib.writes
+
+
+@pytest.mark.parametrize("fault", ["empty", "timeout", "wrong_symbol"])
+def test_failed_qualification_takes_no_reservation_or_grant(live, fault):
+    def fail(contract):
+        if fault == "timeout":
+            raise TimeoutError()
+        if fault == "wrong_symbol":
+            contract.symbol, contract.conId = "SHY", 1
+            return [contract]
+        return []
+
+    live.ib.qualifyContracts = fail
+    assert live.run().reasons == ("PILOT_CONTRACT_INVALID",)
+    assert not live.risk.read_state().pending and not live.risk.session.read_state()["attempts"]
+    assert not live.ib.writes
+
+
+def test_downshifted_whole_share_floor(live):
+    live.plan = replace(live.plan, targets={"QLD": Decimal("0.075")}, orders=(replace(live.order, quantity=1),))
+    assert live.run().status == "completed"
+    assert len(live.ib.writes) == 1 and live.ib.writes[0][1].totalQuantity == 1
+
+
+def test_target_delta_changes_before_placement(live):
+    live.ib.on_qualify = lambda: setattr(live, "quote", replace(live.quote, ask=50.01))
+    assert live.run().reasons == ("PILOT_TARGET_MISMATCH",)
+    assert not live.ib.writes
+
+
+def test_limit_not_representable_by_adapter_is_rejected_before_claim(live):
+    order = replace(live.order, limit_price=Decimal("49.99999999999999999"))
+    live.plan = replace(live.plan, orders=(order,))
+    assert live.run().reasons == ("ORDER_INVALID",)
+    assert not live.risk.read_state().pending and not live.risk.session.read_state()["attempts"]
+    assert not live.ib.qualified and not live.ib.writes

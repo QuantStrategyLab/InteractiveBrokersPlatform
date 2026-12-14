@@ -15,6 +15,11 @@
     "src/interactive_brokers_platform/application/v2_pilot_rehearsal.py",
     "src/interactive_brokers_platform/entrypoints/v2_pilot_rehearsal.py",
     "tests/pilot_rehearsal_support.py",
+    "src/interactive_brokers_platform/application/v2_pilot_live_factory.py",
+    "src/interactive_brokers_platform/entrypoints/v2_pilot_live.py",
+    "tests/test_v2_pilot_live.py",
+    "tests/test_v2_pilot_live_rehearsal.py",
+    "tests/pilot_live_support.py",
     "tests/test_v2_pilot_rehearsal.py"
   ],
   "extraPaths": [

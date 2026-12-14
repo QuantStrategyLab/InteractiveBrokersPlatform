@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Context, Decimal, Inexact, localcontext
+from functools import partial
 from importlib.metadata import version
 import time
 from types import MappingProxyType
@@ -42,6 +43,7 @@ class PilotMarketDecision:
     reason: str | None
     quotes: Mapping[str, PilotQuote] = field(default_factory=dict)
     clock_offset: timedelta | None = None
+    recheck: Callable[[datetime], str | None] | None = field(default=None, compare=False, repr=False)
 
     @property
     def allowed(self) -> bool:
@@ -213,6 +215,26 @@ def _advance_clock(
     return clock, None
 
 
+def _recheck(
+    clock: _ClockSample, window: MarketSessionWindow, limits: PilotExecutionLimits,
+    events: Mapping[str, BrokerQuote], monotonic: Callable[[], float], now: datetime,
+) -> str | None:
+    """Advance the broker interval without I/O after the last blocking check."""
+    try:
+        current = clock.advance(_utc(now), monotonic())
+        if current.exceeds_skew(limits):
+            return "PILOT_CLOCK_SKEW"
+        if not current.in_session(window):
+            return "FUSE_SESSION_BLOCKED"
+        for symbol, event in events.items():
+            _quote(symbol, event, limits, window, current)
+    except PilotLimitError as exc:
+        return exc.code
+    except Exception:
+        return "PILOT_CLOCK_INVALID"
+    return None
+
+
 def read_pilot_market(
     ib: Any,
     *,
@@ -257,4 +279,6 @@ def read_pilot_market(
         return PilotMarketDecision(exc.code, clock_offset=offset)
     except Exception:
         return PilotMarketDecision("PILOT_QUOTE_INVALID", clock_offset=offset)
-    return PilotMarketDecision(None, MappingProxyType(quotes), offset)
+
+    recheck = partial(_recheck, clock, window, limits, events, monotonic)
+    return PilotMarketDecision(None, MappingProxyType(quotes), offset, recheck)

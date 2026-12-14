@@ -240,11 +240,14 @@ def test_no_live_resource_can_be_shared(cycle, name):
     assert not cycle.calls and not cycle.ib.writes
 
 
-@pytest.mark.parametrize("changes", [
+PAPER_GUARD_MISMATCHES = [
     {"mode": "pilot_live", "paper_enabled": False, "pilot_live_enabled": True, "account_id": "synthetic"},
     {"paper_enabled": False}, {"live_enabled": True}, {"pilot_live_enabled": True},
     {"account_id": "synthetic"}, {"account_id": "DU0001"}, {"service_name": "other-paper"},
-])
+]
+
+
+@pytest.mark.parametrize("changes", PAPER_GUARD_MISMATCHES)
 def test_paper_guard_and_approval_binding(cycle, changes):
     runtime = replace(cycle.runtime, guard=replace(CONFIG, **changes))
     receipt = run_pilot_rehearsal(signal_date=NOW.date(), runtime=runtime)
@@ -256,11 +259,14 @@ def test_existing_live_guard_still_refuses_paper():
     assert "DU_ACCOUNT_NOT_ALLOWED_IN_PILOT_LIVE" in validate_v2_pre_submit_guard_config(guard)
 
 
-@pytest.mark.parametrize("changes", [
+PAPER_IDENTITY_MISMATCHES = [
     {"namespace": LIVE}, {"gateway_mode": "live"}, {"permission_source": "live"},
     {"live_credentials": True}, {"live_write_access": True},
     {"account_key": "other-key"}, {"target_id": "other-target"},
-])
+]
+
+
+@pytest.mark.parametrize("changes", PAPER_IDENTITY_MISMATCHES)
 def test_observed_adapter_must_match(cycle, changes):
     cycle.ib.identity = replace(cycle.ib.identity, **changes)
     receipt = run_pilot_rehearsal(signal_date=NOW.date(), runtime=cycle.runtime)
