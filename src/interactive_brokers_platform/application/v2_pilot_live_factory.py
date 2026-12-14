@@ -14,14 +14,14 @@ from typing import Any
 from ib_insync import Stock
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common.execution_state import (
-    AccountSubmissionGrant, AccountSubmissionSession, ExecutionMarkerStore,
+    AccountSubmissionSession, ExecutionMarkerStore,
     build_execution_marker_key, claim_account_owner, submission_binding_digest, submission_intent_digest,
     submission_release_digest,
 )
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import (
-    PilotOrderEvidence, PilotReservationGuard,
+    PilotOrderEvidence,
 )
 from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
@@ -40,11 +40,11 @@ from quant_platform_kit.risk.v2_policy import load_v2_policy
 
 from .ibkr_flex_source import FlexReport
 from .order_settlement import SettlementStore, track_submission
+from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_facts import OrderKeys, PilotBaseline, PilotSnapshot, collect_pilot_facts
-from .v2_pilot_live_outcomes import (
-    _REVIEW, _identity, _OrderBook, _reconcile_pilot_orders, _WorkingAttempt, _WorkingAttempts,
-)
+from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity, _OrderBook, _WorkingAttempt, _WorkingAttempts
+from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
 from .v2_pilot_market import BrokerQuote, read_pilot_market
 from .v2_pilot_rehearsal import (
     PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotNamespace,
@@ -120,31 +120,6 @@ def _require(ok: bool, reason: str = "PILOT_APPROVAL_INVALID") -> None:
         raise SessionGuardRejected(reason)
 
 
-class _BoundGuard(PilotReservationGuard):
-    """Retain the grant for the second binding check inside this synchronous dispatch."""
-    grant: AccountSubmissionGrant
-    reservation_id: str
-    working: _WorkingAttempts
-
-    def _merge(self, state, facts, fills, journal, reconciliation, amounts, bound_attempt):
-        # QPK reconstructs gross from a float average. Supply the original
-        # decimal total for those observations that cannot round-trip exactly.
-        for item in state.pending:
-            owner = self.working.get(item.attempt_id)
-            key = item.order.order_key
-            if owner and owner.derived_total and key in amounts:
-                attempt = journal["attempts"][item.attempt_id]
-                amounts[key] = owner.gross(
-                    exact_decimal(attempt["filled_quantity"], "filled"),
-                    exact_decimal(attempt["observation"]["average_fill_price"], "price"),
-                )
-        return super()._merge(state, facts, fills, journal, reconciliation, amounts, bound_attempt)
-
-    def bind_submission(self, *, reservation_id: str, grant: AccountSubmissionGrant) -> None:
-        super().bind_submission(reservation_id=reservation_id, grant=grant)
-        self.grant, self.reservation_id = grant, reservation_id
-
-
 def _require_pilot_wiring(r: PilotRuntime, ns: PilotNamespace, guard) -> None:
     _require(not validate_v2_pre_submit_guard_config(guard))
     _require(isinstance(r.fuse, PilotFuseSource) and isinstance(r.baseline, PilotBaseline)
@@ -201,6 +176,7 @@ class _PilotCycle:
         self.batch: PilotControlPermit | None = None
         self.orders: list[PilotOrderResult] = []
         self.reconciliation = PilotReconciliation()
+        self.released = False
         self.checked_at: datetime | None = None
         self.planned = 0
         self.submitted = 0
@@ -270,6 +246,7 @@ class _PilotCycle:
         guard = _BoundGuard(
             session=session, limits=self.limits, load_record=lambda: r.read_document("pilot-live-cap.v1"),
             state_store=self.cap, max_observation_gap=r.max_observation_gap, now=r.now,
+            initialized_store=GcsPilotCapStateStore(r.namespace.capital_state + ".initialized"),
         )
         guard.working = r._working
         return guard
@@ -286,6 +263,8 @@ class _PilotCycle:
         self.reconciliation = _reconcile_pilot_orders(
             self.risk, self.current.risk, self.r._working, self.book,
         )
+        # A cycle that released a reservation is settle-only: it never requests a grant.
+        self.released = self.released or self.reconciliation.orders == "settled"
 
     def _wire(self, signal_date: date, plan: PilotPlan) -> None:
         r = self.r
@@ -354,7 +333,8 @@ class _PilotCycle:
 
     def _prepare(self, order: OrderIntent) -> OrderIntent:
         self._check_order(order, bound=False)
-        _require(self.reconciliation.orders == "matched", _REVIEW)
+        status = self.reconciliation.orders
+        _require(status == "matched", _OPEN if status == "open" else _REVIEW)
         price = exact_decimal(order.limit_price, "price")
         _require(price == Decimal(str(float(price))), "ORDER_INVALID")
         order = replace(order, account_id=self.config.account_id, quantity=int(order.quantity), limit_price=float(price))
@@ -483,6 +463,8 @@ class _PilotCycle:
         # Observation uses the account journal without creating an order intent or grant.
         self.risk = self._guard(submission_binding_digest({"observe": r.approval_id, "day": self.day.isoformat()}))
         self._observe()
+        if self.released:
+            return PilotCycleResult("completed", (), self._evidence(()))
         self.scaling = r.read_scaling()
         _require(isinstance(self.scaling, CapitalScalingDecision) and self.scaling.lambda_eff is not None,
                  "OD12_NO_NEW_RISK")
@@ -497,11 +479,13 @@ class _PilotCycle:
             raise PilotCapRejected(*targets.reasons)
         self._wire(signal_date, plan)
         if not plan.orders:
-            _require(self.reconciliation.orders == "matched", _REVIEW)
+            _require(self.reconciliation.orders != "unresolved", _REVIEW)
         for index, order in enumerate(plan.orders):
             if index:
                 self.control()
                 self._observe()
+                if self.released:
+                    return PilotCycleResult("completed", (), self._evidence(()))
             order = self._prepare(order)
             if not index:
                 self._claim(signal_date)
@@ -513,6 +497,8 @@ class _PilotCycle:
 
     def _dispatch(self, order: OrderIntent) -> PilotCycleResult | None:
         """Submit one order; return a blocking result for a refusal or unknown outcome, else None."""
+        # The only grant request of the pilot cycle (inside port.submit_order) sits behind this gate.
+        _grant_gate(self.risk, released=self.released, orders=self.reconciliation.orders)
         before = self.submitted
         try:
             report = self.port.submit_order(order)
@@ -538,9 +524,9 @@ class _PilotCycle:
         reasons = exc.__cause__.reasons if isinstance(exc.__cause__, PilotCapRejected) else (exc.reason,)
         grant = self.risk.grant
         try:
-            self.risk.reconcile_submission(
-                reservation_id=self.risk.reservation_id, facts=self.current.risk,
-                outcome=PilotOrderEvidence(grant.attempt_id, None, f"{grant.intent_id}/{grant.order_sha256}"),
+            _release_refused(
+                self.risk, self.current.risk, self.risk.reservation_id,
+                PilotOrderEvidence(grant.attempt_id, None, f"{grant.intent_id}/{grant.order_sha256}"),
             )
         except PilotCapRejected as refusal:
             reasons = tuple(dict.fromkeys((*reasons, *refusal.reasons)))

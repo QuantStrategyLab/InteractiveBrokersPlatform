@@ -213,6 +213,7 @@ class Harness:
         )
         self.risk = PilotReservationGuard(
             session=session, limits=cycle.limits, load_record=lambda: CAP, state_store=cycle.cap,
+            initialized_store=GcsPilotCapStateStore(self.ns.capital_state + ".initialized"),
             max_observation_gap=self.runtime.max_observation_gap, now=self.runtime.now,
         )
         result = self.risk.initialize(approval_id=cycle.limits.approval_id, facts=cycle.snapshot().risk)

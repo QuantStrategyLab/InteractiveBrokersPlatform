@@ -176,6 +176,7 @@ class FakeCycle:
         self.risk = PilotReservationGuard(
             session=session, limits=APPROVAL.limits, load_record=lambda: RECORD,
             state_store=self.store, now=lambda: ib.now, max_observation_gap=timedelta(minutes=2),
+            initialized_store=FilePilotCapStateStore(root / (PAPER.capital_state + ".initialized")),
         )
         if initialize:
             decision = self.risk.initialize(approval_id=APPROVAL.limits.approval_id, facts=snapshot(ib.now))

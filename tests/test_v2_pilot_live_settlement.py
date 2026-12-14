@@ -219,8 +219,7 @@ def test_terminal_requires_matching_gross_fills(live, reported, actual):
         assert receipt.status == "completed" and not state.review_required and not state.pending
 
 
-@pytest.mark.parametrize("fault", ["none", "prepared", "working"])
-def test_orphan_recovery_requires_no_grant_and_no_broker_order(live, monkeypatch, fault):
+def _abandon_a_reservation(live, monkeypatch, fault):
     from unittest.mock import Mock
 
     with monkeypatch.context() as patch:
@@ -232,17 +231,39 @@ def test_orphan_recovery_requires_no_grant_and_no_broker_order(live, monkeypatch
             run_pilot_live(signal_date=DAY - timedelta(days=1), runtime=live.runtime)
     [item] = live.risk.read_state().pending
     assert not item.attempt_id and not live.ib.writes
+    return item
+
+
+def _assert_bind_failure_closed_as_unsubmitted(live):
+    # QPK closes a grant whose bind failed as a definite non-submission (terminal, unfilled, no broker
+    # order). That journal proof lets the abandoned reservation be released. The broker saw one order only.
+    old = live.risk.session.read_state()["attempts"]
+    closed = [a for a in old.values() if a["certainty"] == "TERMINAL"]
+    assert len(old) == 2 and len(closed) == 1 and not closed[0]["filled_quantity"]
+    assert not closed[0]["observation"]["broker_order_id"] and closed[0]["observation"]["status"] == "Rejected"
+
+
+@pytest.mark.parametrize("fault", ["none", "prepared", "working"])
+def test_orphan_recovery_requires_no_grant_and_no_broker_order(live, monkeypatch, fault):
+    item = _abandon_a_reservation(live, monkeypatch, fault)
     live.ib.now += timedelta(seconds=1)
     if fault == "working":
         _broker_book(live, 0)
     receipt = live.run()
-    if fault == "none":
-        assert receipt.status == "completed", receipt.reasons
-        [new] = live.risk.read_state().pending
-        assert new.attempt_id and new.reservation_id != item.reservation_id and len(live.ib.writes) == 1
-    else:
+    if fault == "working":
         assert receipt.status == "blocked" and not live.ib.writes
         assert live.risk.read_state().pending == (item,)
+        return
+    # Releasing the abandoned reservation is settle-only: no order and no grant in that cycle.
+    assert receipt.status == "completed", receipt.reasons
+    assert not live.risk.read_state().pending and not live.ib.writes
+    live.ib.now += timedelta(seconds=1)
+    receipt = live.run()
+    assert receipt.status == "completed", receipt.reasons
+    [new] = live.risk.read_state().pending
+    assert new.attempt_id and new.reservation_id != item.reservation_id and len(live.ib.writes) == 1
+    if fault == "prepared":
+        _assert_bind_failure_closed_as_unsubmitted(live)
 
 
 @pytest.mark.parametrize("point", ["post_cap", "final_bound"])

@@ -401,6 +401,7 @@ def make_guard(tmp_path, now):
     return PilotReservationGuard(
         session=session, limits=limits, load_record=lambda: CAP,
         state_store=FilePilotCapStateStore(tmp_path / "cap"), now=now,
+        initialized_store=FilePilotCapStateStore(tmp_path / "initialized"),
         max_observation_gap=timedelta(minutes=2),
     )
 
