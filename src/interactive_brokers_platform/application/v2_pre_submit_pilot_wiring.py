@@ -22,6 +22,7 @@ from quant_platform_kit.common.pilot_cap_guarded_execution_port import (
 from quant_platform_kit.common.pilot_cap_state_store import FilePilotCapStateStore
 from quant_platform_kit.common.ports import ExecutionPort
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
+from quant_platform_kit.risk.v2_policy import load_v2_policy
 
 if TYPE_CHECKING:
     from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, PilotRiskFacts
@@ -63,6 +64,13 @@ def build_pilot_cap_state_store(
 class StrictPilotWiring:
     guard: PilotReservationGuard
     load_facts: Callable[[OrderIntent], PilotRiskFacts]
+
+    def require_frozen_defensive(self, symbols: frozenset[str]) -> None:
+        """The PAUSE_NEW_MONEY exception may admit only the frozen new-money destination."""
+
+        row = load_v2_policy().spec["drawdown_action_table"]["two_thirds"]
+        if symbols != frozenset({row["new_money_destination"]}):
+            raise ValueError("DEFENSIVE_SYMBOLS_NOT_FROZEN_CASH_PROXY")
 
 
 @dataclass(frozen=True)
