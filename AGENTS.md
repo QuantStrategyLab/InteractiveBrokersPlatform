@@ -45,8 +45,8 @@ Organization documentation rules run in CI via `QuantStrategyLab/.github/.github
 
 ## Naming and documentation
 
-- English is default; `.zh-CN.md` siblings exist only when needed. Use lowercase kebab-case filenames (`README.md`, `AGENTS.md`, `CLAUDE.md`, `PROPOSAL.md` keep standard casing) and update links on rename.
-- Update `README.md` / `README.zh-CN.md` only when user-visible behavior, CLI, or configuration changes; never append PR narration (`this PR`, `remains unchanged`), phase headings, or sections after `## License`.
+- QuantStrategyLab is English-only: docs, UI, notifications, code and comments. Do not add Chinese text or zh-CN sibling files. Use lowercase kebab-case filenames (`README.md`, `AGENTS.md`, `CLAUDE.md`, `PROPOSAL.md` keep standard casing) and update links on rename.
+- Update `README.md` only when user-visible behavior, CLI, or configuration changes; never append PR narration (`this PR`, `remains unchanged`), phase headings, or sections after `## License`.
 - Keep working plans, handoffs, and internal audits out of Git; version sanitized research baselines, financial/PIT evidence, and ADRs under approved docs paths; keep runtime records in protected storage.
 
 <!-- repository-files:begin -->
