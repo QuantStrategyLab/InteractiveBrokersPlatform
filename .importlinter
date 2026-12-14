@@ -9,3 +9,7 @@ source_modules =
 forbidden_modules =
     interactive_brokers_platform.entrypoints
     interactive_brokers_platform.http_routes
+
+# The wiring modules must not reach unguarded submit paths. The forbidden
+# names are checked by tests/test_v2_pilot_wiring.py (module granularity here
+# would also forbid the halt reader and port constants they may import).
