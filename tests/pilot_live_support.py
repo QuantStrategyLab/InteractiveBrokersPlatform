@@ -57,6 +57,9 @@ class Objects(dict):
     def list(self, prefix):
         return [key for key in self if key.startswith(prefix)]
 
+    def exists(self, key):
+        return key in self
+
     def read_text(self, key):
         return self[key]
 
@@ -69,6 +72,7 @@ class Objects(dict):
 
 class TradingIB(FakeIB):
     RequestTimeout = 3
+    client = SimpleNamespace(clientId=1)
     now = NOW
     skew = 0
     qualified = 0
@@ -97,8 +101,16 @@ class TradingIB(FakeIB):
 
     def placeOrder(self, contract, order):
         self.writes.append((contract, order))
+        order.clientId = self.client.clientId
         order.orderId = 7
         return SimpleNamespace(order=order, orderStatus=SimpleNamespace(status="Submitted", filled=0))
+
+    def reqCompletedOrders(self, apiOnly):
+        assert not apiOnly and self.RaiseRequestErrors
+        return []
+
+    def trades(self):
+        return []
 
 
 class Harness:

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import astuple, dataclass, replace
+from dataclasses import astuple, dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import math
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +20,9 @@ from quant_platform_kit.common.execution_state import (
 )
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
-from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
+from quant_platform_kit.common.pilot_reservations import (
+    PilotOrderEvidence, PilotReservationGuard,
+)
 from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
 )
@@ -39,6 +42,9 @@ from .ibkr_flex_source import FlexReport
 from .order_settlement import SettlementStore, track_submission
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_facts import OrderKeys, PilotBaseline, PilotSnapshot, collect_pilot_facts
+from .v2_pilot_live_outcomes import (
+    _REVIEW, _identity, _OrderBook, _reconcile_pilot_orders, _WorkingAttempt, _WorkingAttempts,
+)
 from .v2_pilot_market import BrokerQuote, read_pilot_market
 from .v2_pilot_rehearsal import (
     PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotNamespace,
@@ -90,6 +96,7 @@ class PilotRuntime:
     paper_permit: Callable[[], PilotControlPermit] | None = None
     paper_approval: PaperApproval | None = None
     live_namespace: PilotNamespace | None = None
+    _working: _WorkingAttempts = field(default_factory=dict, compare=False, repr=False)
 
     def approved(self) -> PilotRuntimeConfig:
         return load_pilot_config(
@@ -108,6 +115,21 @@ class _BoundGuard(PilotReservationGuard):
     """Retain the grant for the second binding check inside this synchronous dispatch."""
     grant: AccountSubmissionGrant
     reservation_id: str
+    working: _WorkingAttempts
+
+    def _merge(self, state, facts, fills, journal, reconciliation, amounts, bound_attempt):
+        # QPK reconstructs gross from a float average. Supply the original
+        # decimal total for those observations that cannot round-trip exactly.
+        for item in state.pending:
+            owner = self.working.get(item.attempt_id)
+            key = item.order.order_key
+            if owner and owner.derived_total and key in amounts:
+                attempt = journal["attempts"][item.attempt_id]
+                amounts[key] = owner.gross(
+                    exact_decimal(attempt["filled_quantity"], "filled"),
+                    exact_decimal(attempt["observation"]["average_fill_price"], "price"),
+                )
+        return super()._merge(state, facts, fills, journal, reconciliation, amounts, bound_attempt)
 
     def bind_submission(self, *, reservation_id: str, grant: AccountSubmissionGrant) -> None:
         super().bind_submission(reservation_id=reservation_id, grant=grant)
@@ -165,9 +187,15 @@ class _PilotCycle:
         self.day = runtime.baseline.trade_date
         self.release_id = submission_release_digest(runtime.release)
         self.store = ExecutionMarkerStore(local_dir=None, cloud_prefix_uri=runtime.namespace.execution_marker)
+        self.settlement = SettlementStore(self.store, account_id=config.account_id, profile=runtime.binding.strategy_id)
         self.cap = GcsPilotCapStateStore(runtime.namespace.capital_state)
         self.batch: PilotControlPermit | None = None
         self.orders: list[PilotOrderResult] = []
+        self.reconciliation = PilotReconciliation()
+        self.checked_at: datetime | None = None
+        self.planned = 0
+        self.submitted = 0
+        self.acknowledged_ids: frozenset[str] = frozenset()
 
     def read_identity(self) -> PaperIdentity:
         r = self.r
@@ -218,9 +246,10 @@ class _PilotCycle:
         if market.reason:
             raise SessionGuardRejected(market.reason)
         self.market = market
+        self.book = _OrderBook(r.ib, dict(r.read_order_keys()), self.settlement)
         return collect_pilot_facts(
-            ib=r.ib, config=self.config, baseline=r.baseline, quotes=market.quotes,
-            flex_report=r.read_flex(), order_keys=r.read_order_keys(), now=r.now(),
+            ib=self.book, config=self.config, baseline=r.baseline, quotes=market.quotes,
+            flex_report=r.read_flex(), order_keys=self.book.keys, now=r.now(),
         )
 
     def _guard(self, intent_id: str) -> _BoundGuard:
@@ -229,16 +258,25 @@ class _PilotCycle:
             self.store, broker="ibkr", account_id=self.config.account_id, owner_id=profile, profile=profile,
             intent_id=intent_id, release_id=self.release_id, clock=r.now,
         )
-        return _BoundGuard(
+        guard = _BoundGuard(
             session=session, limits=self.limits, load_record=lambda: r.read_document("pilot-live-cap.v1"),
             state_store=self.cap, max_observation_gap=r.max_observation_gap, now=r.now,
         )
+        guard.working = r._working
+        return guard
 
     def _observe(self) -> None:
-        self.current = self.snapshot()
-        observation = self.risk.observe_pilot_risk(facts=self.current.risk)
-        if observation.reasons:
-            raise PilotCapRejected(*observation.reasons)
+        try:
+            self.current = self.snapshot()
+        except SessionGuardRejected:
+            raise
+        except Exception as exc:
+            self.risk.record_observation_gap()
+            raise PilotCapRejected("PILOT_FACTS_INCOMPLETE", _REVIEW) from exc
+        self.reconciliation = PilotReconciliation(orders="unresolved", fills="unresolved")
+        self.reconciliation = _reconcile_pilot_orders(
+            self.risk, self.current.risk, self.r._working, self.book,
+        )
 
     def _wire(self, signal_date: date, plan: PilotPlan) -> None:
         r = self.r
@@ -307,6 +345,7 @@ class _PilotCycle:
 
     def _prepare(self, order: OrderIntent) -> OrderIntent:
         self._check_order(order, bound=False)
+        _require(self.reconciliation.orders == "matched", _REVIEW)
         price = exact_decimal(order.limit_price, "price")
         _require(price == Decimal(str(float(price))), "ORDER_INVALID")
         order = replace(order, account_id=self.config.account_id, quantity=int(order.quantity), limit_price=float(price))
@@ -324,7 +363,6 @@ class _PilotCycle:
         _require(r.approved() == self.config)
         self.current = self.snapshot()
         facts = self.current.risk
-        # TODO(PR-7b): carry definitive pre-place refusals through settlement and reconcile the reservation.
         self.risk.require_bound(reservation_id=self.risk.reservation_id, grant=self.risk.grant, facts=facts)
         self._check_order(order, bound=True)
         scaling = r.read_scaling()
@@ -354,16 +392,70 @@ class _PilotCycle:
             _require(candidate is contract and contract.symbol == order.symbol, "PILOT_CONTRACT_INVALID")
             return [contract]
 
-        return track_submission(
-            r.ib, order, store=SettlementStore(self.store, account_id=self.config.account_id,
-                                              profile=r.binding.strategy_id),
-            attempt_id=self.risk.grant.attempt_id, source_run_id=self.risk.session.intent_id, clock=r.now,
-            submit=lambda ib: submit_order_intent(
+        def pre_place() -> None:
+            try:
+                self._final(order)
+            except SessionGuardRejected:
+                raise
+            except PilotCapRejected as exc:
+                raise SessionGuardRejected(exc.reasons[0]) from exc
+            except (PilotControlRejected, PilotFuseRejected) as exc:
+                raise SessionGuardRejected(exc.reason) from exc
+            except V2PreSubmitBlocked as exc:
+                raise SessionGuardRejected(exc.reason_codes[0]) from exc
+            except Exception as exc:
+                raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
+
+        def place(contract, broker_order):
+            attempt_id = self.risk.grant.attempt_id
+            broker_order.orderRef = attempt_id
+            self.submitted += 1
+            trade = None
+            try:
+                trade = r.ib.placeOrder(contract, broker_order)
+            finally:
+                # Persist before report normalization or order binding can fail.
+                # Even a timeout has an explicit empty receipt. A missing write
+                # must never be mistaken for one on restart.
+                submitted = trade.order if trade is not None else broker_order
+                executions = [f.execution for f in getattr(trade, "fills", ())]
+                self.acknowledged_ids = frozenset(ex.execId for ex in executions)
+                self.settlement._create(attempt_id, "pilot_ack", {
+                    "account": submitted.account, "order_ref": submitted.orderRef,
+                    "identities": [list(_identity(row)) for row in
+                                   (submitted, getattr(trade, "orderStatus", None), *executions)],
+                    "execution_ids": sorted(self.acknowledged_ids),
+                })
+            if trade is None or getattr(trade.orderStatus, "filled", None) is None:
+                raise ValueError(_REVIEW)
+            return trade
+
+        def submit(ib: Any) -> ExecutionReport:
+            report = submit_order_intent(
                 SimpleNamespace(qualifyContracts=qualified, placeOrder=ib.placeOrder), order,
-                account_id=self.config.account_id, stock_factory=lambda *_: contract,
-                pre_place_check=lambda: self._final(order),
-            ),
-        )
+                account_id=self.config.account_id, stock_factory=lambda *_: contract, pre_place_check=pre_place,
+            )
+            if report.average_fill_price is not None and not math.isfinite(report.average_fill_price):
+                return replace(report, average_fill_price=None)
+            return report
+
+        before = self.submitted
+        try:
+            report = track_submission(
+                SimpleNamespace(client=r.ib.client, placeOrder=place), order, store=self.settlement,
+                attempt_id=self.risk.grant.attempt_id, source_run_id=self.risk.session.intent_id, clock=r.now,
+                submit=submit,
+            )
+            # SettlementStore uses IB's numeric ID. The account journal needs
+            # the client scope too, since IB can reuse the number across clients.
+            if report.broker_order_id:
+                report = replace(report, broker_order_id=f"{r.ib.client.clientId}:{report.broker_order_id}")
+            return report
+        except SessionGuardRejected as exc:
+            if self.submitted != before:
+                # Dispatch treats this exception type as proof of non-submission.
+                raise RuntimeError(_REVIEW) from exc
+            raise
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
         r = self.r
@@ -375,6 +467,7 @@ class _PilotCycle:
         _require(isinstance(self.scaling, CapitalScalingDecision) and self.scaling.lambda_eff is not None,
                  "OD12_NO_NEW_RISK")
         plan = r.plan(signal_date, self.current, self.limits, self.scaling)
+        self.planned = len(plan.orders)
         targets = evaluate_pilot_targets(
             targets=plan.targets, frozen_targets=plan.frozen_targets, is_valid=plan.is_valid,
             reason_codes=plan.reason_codes, target_id=r.target_id, risk_tier=r.risk_tier,
@@ -383,6 +476,8 @@ class _PilotCycle:
         if not targets.allowed:
             raise PilotCapRejected(*targets.reasons)
         self._wire(signal_date, plan)
+        if not plan.orders:
+            _require(self.reconciliation.orders == "matched", _REVIEW)
         for index, order in enumerate(plan.orders):
             if index:
                 self.control()
@@ -390,22 +485,77 @@ class _PilotCycle:
             order = self._prepare(order)
             if not index:
                 self._claim(signal_date)
+            self.checked_at = None
+            failure = self._dispatch(order)
+            if failure is not None:
+                return failure
+        return PilotCycleResult("completed", (), self._evidence(()))
+
+    def _dispatch(self, order: OrderIntent) -> PilotCycleResult | None:
+        """Submit one order; return a blocking result for a refusal or unknown outcome, else None."""
+        before = self.submitted
+        try:
             report = self.port.submit_order(order)
-            self.orders.append(PilotOrderResult(
-                (("risk", "allowed"),), str(self.cap.load()[1]), self.risk.reservation_id,
-                self.risk.grant.attempt_id, str(self.permit.stop_revision), self.checked_at, report.status,
-            ))
-            if report.status not in ("Submitted", "PreSubmitted", "Filled", "PartiallyFilled"):
-                return PilotCycleResult("unknown", ("PILOT_RECONCILIATION_REQUIRED",), None)
+        except SessionGuardRejected as exc:
+            return self._refused(exc)
+        except Exception:
+            if self.submitted == before:
+                raise
+            report = None
+        if report and report.status in (
+            "PendingSubmit", "ApiPending", "ApiPendingSubmit", "Submitted", "PreSubmitted", "Partial", "PartiallyFilled",
+        ):
+            grant = self.risk.grant
+            self.r._working[grant.attempt_id] = _WorkingAttempt(self.risk.session, grant, self.acknowledged_ids)
+        if report is None or report.status not in ("Submitted", "PreSubmitted", "Filled", "PartiallyFilled"):
+            return self._failed_order("Unknown", (_REVIEW,))
+        self._record(report.status)
+        return None
+
+    def _refused(self, exc: SessionGuardRejected) -> PilotCycleResult:
+        reasons = exc.__cause__.reasons if isinstance(exc.__cause__, PilotCapRejected) else (exc.reason,)
+        grant = self.risk.grant
+        try:
+            self.risk.reconcile_submission(
+                reservation_id=self.risk.reservation_id, facts=self.current.risk,
+                outcome=PilotOrderEvidence(grant.attempt_id, None, f"{grant.intent_id}/{grant.order_sha256}"),
+            )
+        except PilotCapRejected as refusal:
+            reasons = tuple(dict.fromkeys((*reasons, *refusal.reasons)))
+        return self._failed_order("Rejected", reasons)
+
+    def _failed_order(self, outcome: str, reasons: tuple[str, ...]) -> PilotCycleResult:
+        try:
+            self._record(outcome)
+            evidence = self._evidence(reasons)
+        except PilotCapRejected as exc:
+            reasons = tuple(dict.fromkeys((*reasons, *exc.reasons)))
+            evidence = None
+        return PilotCycleResult("unknown" if outcome == "Unknown" else "blocked", reasons, evidence)
+
+    def _record(self, status: str) -> None:
+        try:
+            version = self.cap.load()[1]
+        except Exception as exc:
+            raise PilotCapRejected("STATE_UNAVAILABLE") from exc
+        self.orders.append(PilotOrderResult(
+            (("risk", "rejected" if status == "Rejected" else "allowed"),),
+            str(version), self.risk.reservation_id, self.risk.grant.attempt_id,
+            str(self.permit.stop_revision) if self.checked_at else None, self.checked_at, status,
+        ))
+
+    def _evidence(self, alerts: tuple[str, ...]) -> PilotCycleEvidence:
         facts, offset = self.current.risk, self.market.clock_offset
-        evidence = PilotCycleEvidence(
-            self.risk.session.intent_id, self.day, len(plan.orders), len(self.orders), len(self.orders), 0,
+        checked = self.checked_at
+        unresolved = len(self.risk.read_state().pending)
+        return PilotCycleEvidence(
+            self.risk.session.intent_id, self.day, self.planned, len(self.orders), self.submitted,
+            sum(o.outcome == "Rejected" for o in self.orders),
             facts.continuous_since, facts.account.observed_at,
-            max((self.checked_at - q.as_of).total_seconds() for q in self.market.quotes.values()) if self.orders else None,
-            offset.total_seconds() if offset is not None else None, self.fuse.generated_at if self.orders else None,
-            tuple(self.orders), len(self.risk.read_state().pending), PilotReconciliation(), (),
+            max((checked - q.as_of).total_seconds() for q in self.market.quotes.values()) if checked else None,
+            offset.total_seconds() if offset is not None else None, self.fuse.generated_at if checked else None,
+            tuple(self.orders), unresolved, self.reconciliation, alerts,
         )
-        return PilotCycleResult("completed", (), evidence)
 
     def run(self, *, signal_date: date, approval: PaperApproval, guard: V2PreSubmitGuardConfig) -> PilotCycleResult:
         _require(guard == self.r.guard and approval == self.r.paper_approval)
@@ -415,7 +565,11 @@ class _PilotCycle:
         try:
             return self._execute(signal_date)
         except PilotCapRejected as exc:
-            return PilotCycleResult("blocked", exc.reasons, None)
+            try:
+                evidence = self._evidence(exc.reasons) if self.reconciliation.orders == "unresolved" else None
+            except PilotCapRejected as unavailable:
+                return PilotCycleResult("blocked", tuple(dict.fromkeys((*exc.reasons, *unavailable.reasons))), None)
+            return PilotCycleResult("blocked", exc.reasons, evidence)
         except V2PreSubmitBlocked as exc:
             return PilotCycleResult("blocked", exc.reason_codes, None)
         except (PilotControlRejected, PilotFuseRejected, SessionGuardRejected) as exc:
