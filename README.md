@@ -17,7 +17,9 @@ This repository provides the `interactive_brokers_platform` package under `src/i
 - Must keep credentials in GitHub Secrets, cloud secret stores, or the broker-specific secret system, never in Git.
 - Should start with dry-run or paper mode before any live order path is enabled.
 
-## Daily V2 paper cycle
+## Legacy V2 PAPER automated execution
+
+This schedule is used only for existing strategy execution evidence. Before Stage A acceptance, pause it and confirm no run is in flight. Stage A uses a new dedicated paper account and the pilot entrypoint, not this schedule.
 
 Send an authenticated `POST /v2-paper-autonomous` with JSON `{}` to the private paper service on weekdays at the New York open. Closed sessions are skipped. Under the frozen V2 Bucket A rule, only the first NYSE session after a month-end close can trade that close's signal. Other sessions check the halt, heartbeats, refreshed positions, working orders, cash and risk state, then record zero orders without changing the regime. Limit orders require real-time two-sided quotes (type 1). Buys recheck USD SettledCash through submission. The service waits up to ten seconds per order for acknowledgement. Rejection or timeout leaves the claim in flight. Verify fills separately.
 
@@ -25,7 +27,7 @@ Set `IBKR_V2_PAPER_AUTONOMOUS_ENABLED=true`, disable `IBKR_V2_PAPER_EXECUTE_ENAB
 
 Dry-run is the default. Only `IBKR_DRY_RUN_ONLY=false` permits simulated orders. A dry run writes no checkpoints. Missing prior completion, an interrupted claim or a failed submission requires reconciliation before continuing. Never delete a claim to retry. The separate operations job `python -m scripts.v2_paper_marker_heartbeat` can refresh only a fresh, unhalted, expiring marker with actor `owner-v2-paper-schedule`. It preserves the expiry and uses a generation precondition. The execution service needs read access only to the marker.
 
-Pause scheduling and wait for running requests to finish before recovery. Reconcile open orders, executions, positions, settled cash and risk checkpoints. When the existing risk values can be carried forward, run `python -m scripts.v2_paper_resolve --signal-date <YYYY-MM-DD> --orders-placed <count> --confirm-reconciled` with the same state settings. Use the preceding session's signal date for each blocked run, oldest first. Use zero for a missing claim. Add `--bootstrap` only for a failed first run with an approved frozen baseline. The tool conditionally aligns HWM and scaling dates and writes `resolved_by_owner` last. Inspect all three objects after a conflict. Resume on the next session and restart the clean evidence period.
+Pause scheduling and wait for running requests to finish before recovery. Reconcile open orders, executions, positions, settled cash and risk checkpoints. When the existing risk values can be carried forward, run `python -m scripts.v2_paper_resolve --signal-date <YYYY-MM-DD> --orders-placed <count> --confirm-reconciled` with the same state settings. Use the preceding session's signal date for each blocked run, oldest first. Use zero for a missing claim. Add `--bootstrap` only for a failed first run with an approved frozen baseline. The tool conditionally aligns HWM and scaling dates and writes `resolved_by_owner` last. Inspect all three objects after a conflict. This recovery procedure applies only to the legacy V2 PAPER route. Pilot recovery follows the separate reservation, loss-lock, reconciliation and approval contract, and after any change to the funding path, complete acceptance evidence is collected again.
 
 ## Read-only quote sampling
 
@@ -70,8 +72,9 @@ missing. This reporting state does not alter the separate execution gate.
 `scripts/publish_account_facts_from_report.py` and `scripts/publish_ibkr_flex_period_return.py`
 support an opt-in revision-independent binding mode via `IBKR_ACCOUNT_FACTS_STABLE_BINDING=true`.
 In `publish_account_facts_from_report.py`, omitting `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION`
-still fails closed unless either `IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION=true` or the
-explicit second opt-in `IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true` is set. When
+still fails closed unless stable binding is enabled together with either
+`IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION=true` or the explicit second opt-in
+`IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true`. When
 `IBKR_ACCOUNT_FACTS_STABLE_BINDING=true` and `IBKR_ACCOUNT_FACTS_ALLOW_UNPINNED_REVISION=true`
 are both set with `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION` unset/empty (and
 `IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION` off), reports are accepted for any valid
@@ -89,7 +92,7 @@ required `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION` pin unchanged.
 2. Run the workflow or service in dry-run mode.
 3. Review generated orders, logs, notifications, and reconciliation output.
 4. Confirm rollback steps and artifact versions.
-5. Enable scheduled or live execution only after the above checks are clear.
+5. Enable scheduled or live execution only after the above checks are clear. Stage A has additional limits: enable it only after architecture remediation, independent PAPER acceptance and Owner G8/G9 sign-off, and check the first day with a one-share smoke order.
 
 ## Repository layout
 

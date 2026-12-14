@@ -23,7 +23,9 @@ InteractiveBrokersPlatform 是 QuantStrategyLab 的 Interactive Brokers 多市�
 
 该入口仅限 paper：配置的 IB Gateway 模式和 runtime target 的 execution mode 都必须是 `paper`，实际 Gateway 端口必须是配置的 paper 端口（`4002` 或 `7497`；`4001`、`7496` 等 live 端口会被拒绝），且 `RUNTIME_TARGET_ENABLED` 不能解析为 true。`IBKR_DRY_RUN_ONLY` 不能解析为 false；当它和 `QSL_IBKR_DRY_RUN_ONLY` 都未设置时默认为 true（dry-run），与 `resolve_dry_run_env` 一致。否则该入口返回 403/409 拒绝。
 
-## V2 每日模拟盘调仓
+## 旧 V2 PAPER 自动执行
+
+本调度仅用于既有策略执行证据。Stage A 验收前须暂停该调度并确认在途任务结束；Stage A 使用新专用模拟账户和试点入口，不使用本调度。
 
 工作日美东开盘时向私有模拟盘服务发送带身份验证的 `POST /v2-paper-autonomous`，请求体固定为 `{}`。休市跳过。按冻结的 V2 桶 A 规则，只有月末收盘后的首个 NYSE 交易日可按该信号调仓。其余交易日检查停机标记、心跳、持仓刷新、挂单、现金和风控状态，记录零单并保留原市场状态。限价单要求实时双边报价（类型 1），买入前持续复核美元已结算现金。每笔最多等待十秒确认，拒单或超时保留未决记录。实际成交另行核对。
 
@@ -31,7 +33,7 @@ InteractiveBrokersPlatform 是 QuantStrategyLab 的 Interactive Brokers 多市�
 
 默认 dry-run，不写检查点。仅 `IBKR_DRY_RUN_ONLY=false` 时允许提交模拟订单。上个交易日缺少完成记录、执行中断或提交失败时，先对账再恢复，禁止删除执行记录重试。独立运维任务 `python -m scripts.v2_paper_marker_heartbeat` 只更新仍有效、未暂停、有到期时间且 actor 为 `owner-v2-paper-schedule` 的标记，写入时检查对象版本并保留原到期时间。执行服务只需读取标记。
 
-恢复前暂停调度，等待在途请求结束，核对挂单、成交、持仓、已结算现金与风险检查点。确认可以沿用现有风险数值后，用同一存储配置执行 `python -m scripts.v2_paper_resolve --signal-date <YYYY-MM-DD> --orders-placed <count> --confirm-reconciled`。按时间先后逐日处理，填写每个阻塞日的上一交易日日期。缺失记录时笔数填零。仅首次执行失败且已批准冻结基线时加 `--bootstrap`。工具按对象版本对齐高水位与资金缩放日期，最后写入 `resolved_by_owner`。冲突时先核查三个对象。下一交易日恢复，重新累计连续无故障天数。
+恢复前暂停调度，等待在途请求结束，核对挂单、成交、持仓、已结算现金与风险检查点。确认可以沿用现有风险数值后，用同一存储配置执行 `python -m scripts.v2_paper_resolve --signal-date <YYYY-MM-DD> --orders-placed <count> --confirm-reconciled`。按时间先后逐日处理，填写每个阻塞日的上一交易日日期。缺失记录时笔数填零。仅首次执行失败且已批准冻结基线时加 `--bootstrap`。工具按对象版本对齐高水位与资金缩放日期，最后写入 `resolved_by_owner`。冲突时先核查三个对象。本恢复流程仅适用于旧 V2 PAPER。试点恢复按独立预留、亏损锁、对账与审批契约执行，资金路径变更后重新收集完整验收证据。
 
 ## 普通 profile 与 snapshot-backed profile
 
@@ -55,7 +57,7 @@ InteractiveBrokersPlatform 是 QuantStrategyLab 的 Interactive Brokers 多市�
 2. 先以 dry-run 模式运行 workflow 或服务。
 3. 检查生成订单、日志、通知和 reconciliation 输出。
 4. 确认回滚步骤和 artifact 版本。
-5. 上述检查清楚后，再启用定时任务或 live 执行。
+5. 上述检查清楚后，再启用定时任务或 live 执行。Stage A 另有限制：完成架构整改、独立 PAPER 验收及 Owner G8/G9 签批后才可授权启用，首日按一股冒烟单流程核验。
 
 ## 仓库结构
 
