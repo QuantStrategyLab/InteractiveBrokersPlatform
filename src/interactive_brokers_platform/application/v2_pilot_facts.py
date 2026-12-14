@@ -59,6 +59,8 @@ class PilotSnapshot:
     # Deduct any uncovered local reservations before sizing a new buy.
     available_settled_cash_usd: Decimal
     cash_event_reason: str | None
+    # Executions still lacking a commission report; the caller may wait and read again before using the facts.
+    unreported: tuple[str, ...] = ()
 
 
 def _require(ok: bool) -> None:
@@ -254,6 +256,22 @@ def _check_window(ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline, 
     return day_start
 
 
+def _confirm_book(read_book: Any, book: Any) -> tuple[Any, bool]:
+    """Read the book a second time. Any difference except a commission report is no usable snapshot. A failed
+    second read, or one differing only in commission fields, keeps the first book and reports it as unstable, so
+    the trusted NAV and P&L already read still reach the loss checks; the facts are then unreconciled and nothing
+    settles on them."""
+    try:
+        again = read_book()
+    except Exception:  # a timeout or an incomplete second response must not discard the account values
+        return book, False
+    if again == book:
+        return book, True
+    strip = lambda b: (b[0], b[1], {eid: row[:4] for eid, row in b[2].items()})  # noqa: E731
+    _require(strip(again) == strip(book))
+    return book, False
+
+
 def _read_account(
     ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline, now: datetime,
     quotes: Mapping[str, PilotQuote], order_keys: OrderKeys, day_start: datetime,
@@ -271,10 +289,10 @@ def _read_account(
         ib.RaiseRequestErrors = True
         book = read_book()
         values, nav_consistent = _account_values(ib, config.account_id, now)
-        _require(read_book() == book)
+        book, stable = _confirm_book(read_book, book)
     finally:
         ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
-    return book, values, nav_consistent
+    return book, values, nav_consistent and stable
 
 
 def _interval_fills(executions: Mapping[str, Any], baseline: PilotBaseline) -> list[CashEventFill]:
@@ -390,4 +408,5 @@ def collect_pilot_facts(
     )
     pending_costs = limits.fee_buffer_usd * len(working)
     available = settled - buys - limits.cash_reserve_usd - pending_costs - limits.fee_buffer_usd
-    return PilotSnapshot(risk, cash, settled, available, events.reason)
+    unreported = tuple(eid for eid, row in executions.items() if row[4] is None)
+    return PilotSnapshot(risk, cash, settled, available, events.reason, unreported)
