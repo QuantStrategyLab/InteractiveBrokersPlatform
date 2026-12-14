@@ -1,0 +1,260 @@
+"""Read-only market admission for one US equity pilot cycle."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Context, Decimal, Inexact, localcontext
+from importlib.metadata import version
+import time
+from types import MappingProxyType
+from typing import Any
+
+from quant_platform_kit.markets.sessions import MarketSessionWindow, resolve_market_session
+from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError, PilotQuote
+from quant_platform_kit.risk.pilot_live_cap import exact_decimal
+
+
+@dataclass(frozen=True)
+class BrokerQuote:
+    """One qualified IB subscription's live bid/ask and reference trade.
+
+    The reader must bind both events to the same contract and confirmed
+    market data type. Preserve the broker timestamps from the callbacks.
+    ib_insync's ticker.time and tickByTicks[].time are local receipt times.
+    """
+
+    symbol: str
+    currency: str
+    security_type: str
+    source: str
+    market_data_type: int
+    bid: Decimal | float
+    ask: Decimal | float | None
+    event_time: datetime
+    trade_price: Decimal | float
+    trade_time: datetime
+
+
+@dataclass(frozen=True)
+class PilotMarketDecision:
+    reason: str | None
+    quotes: Mapping[str, PilotQuote] = field(default_factory=dict)
+    clock_offset: timedelta | None = None
+
+    @property
+    def allowed(self) -> bool:
+        return self.reason is None
+
+
+def _utc(instant: datetime) -> datetime:
+    if instant.utcoffset() is None:
+        raise ValueError("missing timezone")
+    return instant.astimezone(timezone.utc)
+
+
+def _seconds(duration: timedelta) -> Decimal:
+    return Decimal(duration // timedelta(microseconds=1)) / 1_000_000
+
+
+def _check_elapsed(wall: timedelta, elapsed: Decimal) -> None:
+    # Allow 50 ms for scheduling between the two clock reads.
+    if wall < timedelta(0) or elapsed < 0 or abs(_seconds(wall) - elapsed) > Decimal("0.05"):
+        raise ValueError("inconsistent clocks")
+
+
+@dataclass(frozen=True)
+class _ClockSample:
+    local: datetime
+    tick: float
+    earliest: datetime
+    latest: datetime
+    offset: timedelta  # Request midpoint estimate for diagnostics only.
+
+    def exceeds_skew(self, limits: PilotExecutionLimits) -> bool:
+        worst = max(abs(self.earliest - self.local), abs(self.latest - self.local))
+        return _seconds(worst) > limits.max_clock_skew_seconds
+
+    def in_session(self, window: MarketSessionWindow) -> bool:
+        return all(window.is_open_at(t) for t in (self.local, self.earliest, self.latest))
+
+    def advance(self, local: datetime, tick: float) -> _ClockSample:
+        wall = local - self.local
+        elapsed = exact_decimal(tick - self.tick, "elapsed")
+        _check_elapsed(wall, elapsed)
+        # Even within tolerance, keep the full range of plausible times.
+        duration = timedelta(seconds=float(elapsed))
+        return _ClockSample(
+            local, tick, self.earliest + min(wall, duration),
+            self.latest + max(wall, duration), self.offset,
+        )
+
+
+def _measure_clock(
+    ib: Any,
+    limits: PilotExecutionLimits,
+    utc_now: Callable[[], datetime],
+    monotonic: Callable[[], float],
+) -> _ClockSample:
+    before = _utc(utc_now())
+    start = monotonic()
+    server = _utc(ib.reqCurrentTime())
+    end = monotonic()
+    after = _utc(utc_now())
+    elapsed = exact_decimal(end - start, "elapsed")
+    wall = after - before
+    _check_elapsed(wall, elapsed)
+    if max(elapsed, _seconds(wall)) * 1000 > limits.max_clock_rtt_ms:
+        raise ValueError("invalid round trip")
+    # IB reports a whole second sampled anywhere between request and reply.
+    # At receipt the broker may already be a full round trip past that second.
+    latest = server + timedelta(seconds=1) + max(wall, timedelta(seconds=end - start))
+    return _ClockSample(after, end, server, latest, server - (before + wall / 2))
+
+
+def _quote(
+    symbol: str,
+    event: BrokerQuote,
+    limits: PilotExecutionLimits,
+    window: MarketSessionWindow,
+    clock: _ClockSample,
+) -> PilotQuote:
+    if event.symbol != symbol or event.currency != "USD" or event.security_type != "STK":
+        raise PilotLimitError("PILOT_QUOTE_CONTRACT")
+    if type(event.market_data_type) is not int or event.market_data_type != 1:
+        raise PilotLimitError("PILOT_QUOTE_NOT_LIVE")
+    if not event.source or event.source not in limits.allowed_quote_sources:
+        raise PilotLimitError("PILOT_QUOTE_SOURCE")
+
+    as_of = _utc(event.event_time)
+    for instant in (as_of, _utc(event.trade_time)):
+        age = _seconds(clock.latest - instant)
+        if not window.is_open_at(instant) or instant > clock.earliest or age > limits.max_quote_age_seconds:
+            raise PilotLimitError("PILOT_QUOTE_TIME")
+
+    bid = exact_decimal(event.bid, "bid")
+    ask = exact_decimal(event.ask, "ask")
+    trade = exact_decimal(event.trade_price, "trade_price")
+    if not 0 < bid <= ask or trade <= 0:
+        raise PilotLimitError("PILOT_QUOTE_PRICE")
+    # QPK expresses the approved cap in half-spread bps. The pilot compares
+    # the full width with the current trade, never with a midpoint or close.
+    with localcontext(Context(prec=60)) as ctx:
+        ctx.traps[Inexact] = True
+        if (ask - bid) * 10_000 > trade * 2 * limits.max_half_spread_bps:
+            raise PilotLimitError("PILOT_QUOTE_SPREAD")
+    return PilotQuote(symbol, bid, ask, event.currency, event.source, as_of)
+
+
+def _limits_valid(limits: PilotExecutionLimits) -> bool:
+    try:
+        return bool(
+            limits.allowed_symbols
+            and limits.allowed_quote_sources
+            and 0 < limits.max_quote_age_seconds <= 10
+            and 0 <= limits.max_half_spread_bps <= 10
+            and 0 <= limits.max_clock_skew_seconds <= 2
+            and limits.max_clock_rtt_ms > 0
+        )
+    except Exception:
+        return False
+
+
+def _initial_clock(
+    ib: Any,
+    limits: PilotExecutionLimits,
+    utc_now: Callable[[], datetime],
+    monotonic: Callable[[], float],
+) -> tuple[Any, PilotMarketDecision | None]:
+    try:
+        clock = _measure_clock(ib, limits, utc_now, monotonic)
+        if clock.exceeds_skew(limits):
+            return clock, PilotMarketDecision("PILOT_CLOCK_SKEW", clock_offset=clock.offset)
+    except Exception:
+        return None, PilotMarketDecision("PILOT_CLOCK_INVALID")
+    return clock, None
+
+
+def _session_window(
+    limits: PilotExecutionLimits, clock: Any
+) -> tuple[Any, PilotMarketDecision | None]:
+    try:
+        if limits.calendar_version != version("pandas_market_calendars"):
+            return None, PilotMarketDecision("PILOT_CALENDAR_INVALID")
+        window, error = resolve_market_session(
+            calendar_name="NYSE", timezone_name="America/New_York", now=clock.local
+        )
+        if error is not None:
+            return None, PilotMarketDecision("PILOT_CALENDAR_INVALID")
+        if window is None or not clock.in_session(window):
+            return None, PilotMarketDecision("FUSE_SESSION_BLOCKED", clock_offset=clock.offset)
+    except Exception:
+        return None, PilotMarketDecision("PILOT_CALENDAR_INVALID")
+    return window, None
+
+
+def _advance_clock(
+    clock: Any,
+    limits: PilotExecutionLimits,
+    window: Any,
+    offset: Any,
+    utc_now: Callable[[], datetime],
+    monotonic: Callable[[], float],
+) -> tuple[Any, PilotMarketDecision | None]:
+    try:
+        clock = clock.advance(_utc(utc_now()), monotonic())
+        if clock.exceeds_skew(limits):
+            return clock, PilotMarketDecision("PILOT_CLOCK_SKEW", clock_offset=offset)
+        if not clock.in_session(window):
+            return clock, PilotMarketDecision("FUSE_SESSION_BLOCKED", clock_offset=offset)
+    except Exception:
+        return None, PilotMarketDecision("PILOT_CLOCK_INVALID")
+    return clock, None
+
+
+def read_pilot_market(
+    ib: Any,
+    *,
+    limits: PilotExecutionLimits,
+    read_quote: Callable[[str], BrokerQuote],
+    utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    monotonic: Callable[[], float] = time.monotonic,
+) -> PilotMarketDecision:
+    """Apply the protected limits to the entire whitelist or return no prices.
+
+    The caller supplies a read-only broker client with a bounded request
+    timeout and the qualified event reader. No execution authority is granted.
+    """
+    if not _limits_valid(limits):
+        return PilotMarketDecision("PILOT_APPROVAL_INVALID")
+
+    clock, decision = _initial_clock(ib, limits, utc_now, monotonic)
+    if decision is not None:
+        return decision
+    offset = clock.offset
+
+    window, decision = _session_window(limits, clock)
+    if decision is not None:
+        return decision
+
+    try:
+        events = {symbol: read_quote(symbol) for symbol in sorted(limits.allowed_symbols)}
+    except Exception:
+        return PilotMarketDecision("PILOT_QUOTE_UNAVAILABLE", clock_offset=offset)
+
+    # Evaluate all events against the same interval after blocking reads.
+    clock, decision = _advance_clock(clock, limits, window, offset, utc_now, monotonic)
+    if decision is not None:
+        return decision
+
+    try:
+        quotes = {
+            symbol: _quote(symbol, event, limits, window, clock)
+            for symbol, event in events.items()
+        }
+    except PilotLimitError as exc:
+        return PilotMarketDecision(exc.code, clock_offset=offset)
+    except Exception:
+        return PilotMarketDecision("PILOT_QUOTE_INVALID", clock_offset=offset)
+    return PilotMarketDecision(None, MappingProxyType(quotes), offset)
