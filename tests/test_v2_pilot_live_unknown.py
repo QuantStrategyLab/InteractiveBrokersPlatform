@@ -188,13 +188,13 @@ def test_unknown_does_not_offer_resolution_with_conflicting_open_order(live, mon
     resolutions = []
     observe = PilotReservationGuard.observe_pilot_risk
 
-    def capture(guard, *, facts, resolution=None):
+    def capture(guard, *, facts, resolution=None, **kwargs):
         resolutions.append(resolution)
-        return observe(guard, facts=facts, resolution=resolution)
+        return observe(guard, facts=facts, resolution=resolution, **kwargs)
 
     monkeypatch.setattr(PilotReservationGuard, "observe_pilot_risk", capture)
     _assert_unknown_blocks_new_signal(live, item, 0)
-    assert resolutions == [None]
+    assert resolutions == []
 
 
 def test_missing_first_receipt_cannot_be_treated_as_empty(live, monkeypatch):

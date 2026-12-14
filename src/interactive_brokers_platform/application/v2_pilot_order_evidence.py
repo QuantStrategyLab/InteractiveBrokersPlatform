@@ -1,0 +1,231 @@
+"""Order identity and terminal-evidence verdicts for strict pilot settlement."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
+from typing import TYPE_CHECKING, Any
+
+from quant_platform_kit.common.pilot_reservations import (
+    PilotOrderReservation, PilotRiskFacts, PilotUnknownResolution,
+)
+from quant_platform_kit.risk.pilot_live_cap import exact_decimal
+
+from .order_settlement import SettlementStore
+from .v2_pilot_facts import OrderKeys
+
+if TYPE_CHECKING:
+    from .v2_pilot_live_outcomes import _OrderBook
+
+
+class _Verdict(Enum):
+    """Settlement outcome. Every journal move and reservation release consumes this one result."""
+
+    VERIFIED = "VERIFIED"
+    INSUFFICIENT = "INSUFFICIENT"  # evidence incomplete: keep the full reservation and wait, no review stop
+    CONFLICT = "CONFLICT"  # contradicting evidence: block outright, never fall back to a weaker proof
+
+
+@dataclass(frozen=True)
+class _Settlement:
+    verdict: _Verdict
+    resolution: PilotUnknownResolution | None = None  # terminal proof for QPK to settle from
+    advance: str | None = None  # partial-fill status to journal through the original session
+
+
+_WAIT = _Settlement(_Verdict.INSUFFICIENT)
+_CONFLICT = _Settlement(_Verdict.CONFLICT)
+_NOOP = _Settlement(_Verdict.VERIFIED)
+
+
+def _identity(row: Any) -> tuple[int, int, int, str]:
+    return (getattr(row, "permId", 0), getattr(row, "clientId", 0),
+            getattr(row, "orderId", 0), getattr(row, "orderRef", ""))
+
+
+def _callbacks_conflict(
+    ib, expected: tuple[int, int, int, str], account: str, order, filled: Decimal, gross: Decimal,
+) -> bool:
+    """Any related SDK callback must agree with the account, identity, quantities and amount."""
+    perm, client, number, _ = expected
+    for trade in ib.trades():
+        if not _matches_expected(trade, expected):
+            continue
+        callback = trade.orderStatus
+        if (trade.order.account != account or not _consistent(_identity(trade.order), expected)
+                or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
+                or callback.filled != filled or callback.remaining != order.quantity - filled
+                or (filled and filled * exact_decimal(callback.avgFillPrice, "price") != gross)):
+            return True
+    return False
+
+
+def _related(identity, expected):
+    p, c, n, ref = identity
+    perm, client, number, attempt_id = expected
+    return p == perm or (c, n) == (client, number) or ref == attempt_id
+
+
+def _consistent(identity, expected):
+    p, c, n, ref = identity
+    perm, client, number, attempt_id = expected
+    return (p in (0, perm) and (c, n) in ((0, 0), (client, 0), (client, number))
+            and ref in ("", attempt_id))
+
+
+def _unique_identity(keys: OrderKeys, order_key) -> tuple[int, int, int] | None:
+    identities = [identity for identity, key in keys.items() if key == order_key]
+    if len(identities) != 1:
+        return None
+    perm, client, number = identities[0]
+    if perm <= 0 or client < 0 or number <= 0 or any(
+        other != identities[0] and (other[0] == perm or other[1:] == (client, number)) for other in keys
+    ):
+        return None
+    return identities[0]
+
+
+def _journal_conflict(
+    store: SettlementStore, item: PilotOrderReservation, attempt: dict, expected: tuple[int, int, int, str],
+    receipts: tuple[dict | None, dict | None, dict | None],
+) -> bool:
+    perm, client, number, attempt_id = expected
+    pending, broker, permanent = receipts
+    order = item.order
+    return (not pending or pending["attempt_id"] != attempt_id or pending["client_id"] != client
+            or (pending["symbol"], pending["side"], pending["quantity"]) != (order.symbol, order.side, order.quantity)
+            or store._read(attempt_id, "not_submitted") is not None
+            or (broker is not None and broker["order_id"] != str(number))
+            or (permanent is not None and permanent["permanent_id"] != perm)
+            or attempt["observation"]["broker_order_id"] not in (None, f"{client}:{number}"))
+
+
+def _ack_conflict(
+    book: _OrderBook, account: str, expected: tuple[int, int, int, str], ack: dict | None, ids: set[str],
+    open_order: bool = False,
+) -> bool:
+    # A still-working order is legitimately open, but its references must be ours. A terminal one is not open.
+    active = [identity for identity in book.active if _related(identity, expected)]
+    return (not ack or not set(ack["execution_ids"]) <= ids
+            or ack["account"] != account or ack["order_ref"] != expected[3]
+            or not all(_consistent(identity, expected) for identity in ack["identities"])
+            or (bool(active) and (not open_order or not all(_consistent(i, expected) for i in active)
+                                  # An open order must carry exactly our reference; an empty one is not ours.
+                                  or any(i[3] != expected[3] for i in book.active_orders if _related(i, expected)))))
+
+
+def _execution_conflict(book: _OrderBook, expected: tuple[int, int, int, str], ids: set[str], order) -> bool:
+    for eid, identity, symbol, side in book.executions:
+        if _related(identity, expected) or eid in ids:
+            if (identity != expected or eid not in ids
+                    or symbol != order.symbol or side != ("BOT" if order.side == "buy" else "SLD")):
+                return True
+    return False
+
+
+def _verified_identity(
+    book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
+    *, open_order: bool = False,
+) -> tuple[int, int, int, str] | None:
+    """Require the submission, first receipt and native fills to identify one order."""
+    store = book.settlement
+    account = facts.exposure.account_id
+    order = item.order
+    identity = _unique_identity(book.keys, order.order_key)
+    if identity is None:
+        return None
+    expected = (*identity, attempt_id)
+    pending = store._read(attempt_id, "pending")
+    broker = store._read(attempt_id, "broker")
+    permanent = store._read(attempt_id, "permanent")
+    ids = {f.execution_id for f in facts.fills if f.order_key == order.order_key}
+    ack = store._read(attempt_id, "pilot_ack")
+    if (_journal_conflict(store, item, attempt, expected, (pending, broker, permanent))
+            or _ack_conflict(book, account, expected, ack, ids, open_order)
+            or _execution_conflict(book, expected, ids, order)):
+        return None
+    return expected
+
+
+def _identity_verdict(
+    book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
+    *, open_order: bool,
+):
+    """The verified native identity, or INSUFFICIENT (no broker mapping yet) or CONFLICT."""
+    if not any(key == item.order.order_key for key in book.keys.values()):
+        return _Verdict.INSUFFICIENT
+    expected = _verified_identity(book, facts, attempt_id, item, attempt, open_order=open_order)
+    return _Verdict.CONFLICT if expected is None else expected
+
+
+def _matches_expected(trade, expected: tuple[int, int, int, str]) -> bool:
+    return _related(_identity(trade.order), expected) or _related(_identity(trade.orderStatus), expected)
+
+
+def _completed_orders(ib, expected: tuple[int, int, int, str]) -> list:
+    previous = ib.RaiseRequestErrors
+    try:
+        ib.RaiseRequestErrors = True
+        return [t for t in ib.reqCompletedOrders(apiOnly=False) if _matches_expected(t, expected)]
+    finally:
+        ib.RaiseRequestErrors = previous
+
+
+def _terminal_conflict(trade, expected: tuple[int, int, int, str], account: str, order) -> bool:
+    perm, _, _, attempt_id = expected
+    terminal, contract, status = trade.order, trade.contract, trade.orderStatus.status
+    return (terminal.account != account or terminal.permId != perm or terminal.orderRef != attempt_id
+            or not _consistent(_identity(terminal), expected) or not _consistent(_identity(trade.orderStatus), expected)
+            or (contract.symbol, contract.secType, contract.currency) != (order.symbol, "STK", "USD")
+            or terminal.action.lower() != order.side or terminal.totalQuantity != order.quantity
+            or terminal.orderType != "LMT" or exact_decimal(terminal.lmtPrice, "limit") != order.limit_price
+            or status not in ("Filled", "Cancelled", "ApiCancelled", "Rejected", "rejected"))
+
+
+def _callback_gross(
+    ib, trade, expected: tuple[int, int, int, str], account: str, filled: Decimal, order,
+) -> Decimal | _Verdict:
+    """Gross filled amount from the one independent callback, else INSUFFICIENT (absent) or CONFLICT."""
+    perm, client, number, _ = expected
+    status = trade.orderStatus.status
+    callbacks = [t for t in ib.trades() if _matches_expected(t, expected) and t is not trade]
+    if not (filled or callbacks):
+        return Decimal(0)
+    if not callbacks:
+        return _Verdict.INSUFFICIENT
+    if len(callbacks) != 1:
+        return _Verdict.CONFLICT
+    callback = callbacks[0].orderStatus
+    if (callbacks[0].order.account != account or not _consistent(_identity(callbacks[0].order), expected)
+            or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
+            or callback.status != status or callback.filled != filled
+            or callback.remaining != order.quantity - filled):
+        return _Verdict.CONFLICT
+    return filled * exact_decimal(callback.avgFillPrice, "price")
+
+
+def _completed_verdict(
+    book: _OrderBook, facts: PilotRiskFacts, item: PilotOrderReservation, expected: tuple[int, int, int, str],
+) -> _Settlement | None:
+    """Terminal proof from the broker's unique completed order; None when it has no record yet."""
+    ib, account, order = book.ib, facts.exposure.account_id, item.order
+    try:
+        completed = _completed_orders(ib, expected)
+    except Exception:
+        return _WAIT
+    if not completed:
+        return None
+    if len(completed) != 1 or _terminal_conflict(completed[0], expected, account, order):
+        return _CONFLICT
+    trade = completed[0]
+    # ib_insync gives completed orders a default zero OrderStatus. Take the
+    # explicit quantity and use only an independent orderStatus average.
+    filled = exact_decimal(trade.order.filledQuantity, "filled")
+    gross = _callback_gross(ib, trade, expected, account, filled, order)
+    if isinstance(gross, _Verdict):
+        return _Settlement(gross)
+    _, client, number, attempt_id = expected
+    return _Settlement(_Verdict.VERIFIED, PilotUnknownResolution(
+        account, attempt_id, f"{client}:{number}", trade.orderStatus.status, filled, gross, trade.order.orderRef,
+    ))

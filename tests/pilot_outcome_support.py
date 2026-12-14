@@ -34,6 +34,7 @@ def _broker_book(live, quantity, price: float = 50, *, prices=None):
     if quantity < total:
         working = trade("BUY")
         working.order.account, working.order.totalQuantity = PILOT_ACCOUNT, total
+        working.order.orderRef = item.attempt_id
         working.order.lmtPrice = float(item.order.limit_price)
         working.orderStatus.filled, working.orderStatus.remaining = quantity, total - quantity
         ib.active = [working]

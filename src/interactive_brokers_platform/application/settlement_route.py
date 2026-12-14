@@ -7,7 +7,7 @@ from flask import request
 from google.auth.transport.requests import Request
 from google.oauth2 import id_token
 
-from interactive_brokers_platform.application.order_settlement import SettlementStore, settle_pending
+from interactive_brokers_platform.application.order_settlement import PilotScopeError, SettlementStore, settle_pending
 from interactive_brokers_platform.application.settlement_reporting import (
     settlement_enabled, publish_settlement_notices, settlement_candidate,
 )
@@ -49,6 +49,11 @@ def handle_settle(main):
         if request.get_data():
             return {'error': 'settlement_body_not_allowed'}, 400
         store = runtime_settlement_store(main)
+        try:
+            store.legacy_records()
+        except PilotScopeError:
+            # Pilot reservations settle only through the unified pilot reconciler.
+            return {'error': 'settlement_pilot_scope'}, 409
         # No user-provided identity, account, order or broker parameters.
         ib = main.connect_ib(read_only=True, validate_trading_permissions=False)
         ib.RequestTimeout = 2.0
