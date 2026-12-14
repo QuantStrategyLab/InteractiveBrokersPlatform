@@ -14,6 +14,16 @@ from scripts import publish_account_facts_from_report as publisher
 from scripts.console_config import console_base_url
 
 
+def _source_binding_id(expected):
+    """Revision-independent id when the stable-binding flag is on, else the legacy revision-bound id."""
+    stable = publisher._stable_binding_enabled()
+    fields = ["project_id", "service_name", "account_scope", "account_selector", "deployment_selector"]
+    if not stable:
+        fields.insert(2, "runtime_revision")
+    build = publisher._stable_bound_source_id if stable else publisher._bound_source_id
+    return build(**{name: expected["expected_" + name] for name in fields})
+
+
 def publish_once(*, expected, target_key, account_key, business_date, observed_at, token, origin):
     if not all(isinstance(v, str) and v and not any(c.isspace() for c in v)
                for v in (target_key, account_key, token, origin)):
@@ -25,8 +35,7 @@ def publish_once(*, expected, target_key, account_key, business_date, observed_a
     # Validate target and day before accessing the archive.
     daily.project_ibkr_runtime_daily([], expected=expected, target_key=target_key,
                                      business_date=business_date, observed_at=observed_at)
-    source_id = publisher._bound_source_id(**{name: expected["expected_" + name] for name in (
-        "project_id", "service_name", "runtime_revision", "account_scope", "account_selector", "deployment_selector")})
+    source_id = _source_binding_id(expected)
     projection = daily.project_ibkr_runtime_daily_from_archive(expected=expected, target_key=target_key,
                                                                 business_date=business_date, observed_at=observed_at)
     payload = json.dumps(projection, ensure_ascii=True, separators=(",", ":")).encode()
