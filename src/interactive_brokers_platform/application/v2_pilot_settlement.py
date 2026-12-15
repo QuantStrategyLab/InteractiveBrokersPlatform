@@ -8,6 +8,7 @@ from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapR
 from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED
 from quant_platform_kit.common.pilot_reservations import (
     PilotOrderEvidence, PilotRecovery, PilotReservationGuard, PilotRiskFacts, PilotUnknownResolution,
+    blocking, reducing_sell,
 )
 
 from .v2_pilot_facts import OrderKeys
@@ -50,12 +51,17 @@ def _lock_reasons(state) -> tuple[str, ...]:
     return tuple(reason for reason, on in flags if on)
 
 
-def _grant_gate(guard: PilotReservationGuard, *, released: bool, orders: str | None) -> None:
-    """Checked at the one place a grant is requested: nothing released this cycle, nothing open, no lock."""
+def _grant_gate(
+    guard: PilotReservationGuard, *, released: bool, orders: str | None, order, facts: PilotRiskFacts,
+) -> None:
+    """Checked at the one place a grant is requested: nothing released this cycle, nothing open, no lock.
+
+    Only a sell that QPK classifies as reducing ignores the two loss locks; every other reason still refuses.
+    """
     state = guard.read_state()
     if released or orders != "matched" or state.pending:
         raise PilotCapRejected(_OPEN if state.pending or orders == "open" else _REVIEW)
-    if locks := _lock_reasons(state):
+    if locks := blocking(_lock_reasons(state), reducing_sell(order, facts, state.pending)):
         raise PilotCapRejected(*locks)
 
 
@@ -150,9 +156,10 @@ def _unbound_cycle(guard: PilotReservationGuard, facts: PilotRiskFacts, keys: Or
         ids = tuple(p.reservation_id for p in state.pending)
         _settle_cycle(guard, _Plan(facts, _Step("recover", recover_ids=ids)), {})
     else:
-        decision = guard.observe_pilot_risk(facts=facts)
-        if decision.reasons:
-            raise PilotCapRejected(*decision.reasons)
+        # The two loss locks alone do not end the cycle here: every order still meets _grant_gate, which refuses
+        # all but a reducing sell. Any other reason (evidence, review, observation gap) still raises.
+        if reasons := blocking(guard.observe_pilot_risk(facts=facts).reasons, True):
+            raise PilotCapRejected(*reasons)
     if abandoned and guard.read_state().pending:
         return PilotReconciliation(orders="unresolved")
     # Releasing an abandoned reservation is settle-only, like any other release.

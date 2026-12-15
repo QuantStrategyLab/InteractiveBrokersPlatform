@@ -492,7 +492,8 @@ class _PilotCycle:
         self._wire(signal_date, plan)
         if not plan.orders:
             _require(self.reconciliation.orders != "unresolved", _REVIEW)
-        for index, order in enumerate(plan.orders):
+        # Sells first: a loss lock refuses buys and ends the cycle, so reducing sells must already be done.
+        for index, order in enumerate(sorted(plan.orders, key=lambda item: item.side != "sell")):
             if index:
                 self.control()
                 self._observe()
@@ -510,7 +511,9 @@ class _PilotCycle:
     def _dispatch(self, order: OrderIntent) -> PilotCycleResult | None:
         """Submit one order; return a blocking result for a refusal or unknown outcome, else None."""
         # The only grant request of the pilot cycle (inside port.submit_order) sits behind this gate.
-        _grant_gate(self.risk, released=self.released, orders=self.reconciliation.orders)
+        _grant_gate(
+            self.risk, released=self.released, orders=self.reconciliation.orders, order=order, facts=self.current.risk,
+        )
         before = self.submitted
         try:
             report = self.port.submit_order(order)
