@@ -105,7 +105,9 @@ def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAtt
         raise PilotCapRejected(*_locks(guard, plan), _REVIEW)
     step = plan.step
     # The loss observation is written before anything that can fail, so a failed journal write cannot hide a breach.
-    locks = _locks(guard, plan)
+    # Settling an order that was already submitted adds no risk, so the two loss locks alone do not stop it
+    # (QPK applies the same rule). Evidence, review, marker and every other reason still do.
+    locks = blocking(_locks(guard, plan), True)
     if locks and step is not None:
         raise PilotCapRejected(*locks)
     try:
@@ -121,7 +123,7 @@ def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAtt
     pending = guard.read_state().pending
     for attempt_id in plan.bound - {p.attempt_id for p in pending}:
         owners.pop(attempt_id, None)
-    if reasons:
+    if reasons := blocking(reasons, True):
         raise PilotCapRejected(*reasons)
     return len(pending) < start
 

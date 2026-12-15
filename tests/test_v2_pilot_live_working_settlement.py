@@ -488,8 +488,8 @@ def test_loss_observed_while_waiting_stays_latched_after_nav_recovers(live, monk
         live.run()
     state = live.risk.read_state()
     assert state.daily_latched_at and state.max_loss_latched_at
-    # A lock in force means nothing is released, even with a complete proof: the reservation stays.
-    assert len(state.pending) == 1 and _attempt(live, item)["certainty"] == "KNOWN_PENDING"
+    # A loss lock does not stop the settlement of an order already submitted: it releases, the lock stays.
+    assert not state.pending and _attempt(live, item)["certainty"] == "TERMINAL"
     assert not reserves and len(live.ib.writes) == 1
 
 

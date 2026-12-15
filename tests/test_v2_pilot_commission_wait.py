@@ -165,11 +165,12 @@ def test_a_loss_seen_before_the_commission_arrives_stays_latched_after_recovery(
     _sleeper(live, after=recovered)
     _tick(live, 30)
     receipt = live.run()
-    assert receipt.status == "blocked", receipt.reasons
+    # The historic breach stays latched; settling the already submitted order is allowed under a loss lock.
+    assert receipt.status == "completed", receipt.reasons
     state = live.risk.read_state()
     assert state.daily_latched_at and state.max_loss_latched_at
-    assert state.pending == (item,) and len(live.ib.writes) == 1
-    assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "KNOWN_PENDING"
+    assert not state.pending and len(live.ib.writes) == 1
+    assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "TERMINAL"
 
 
 @pytest.mark.parametrize("since_last,arrives_on", [(61, 2), (95, 1)])

@@ -130,3 +130,49 @@ def test_two_sells_cannot_oversell_after_loss_lock(live):
     assert _actions(live) == ["SELL"]
     [pending] = live.risk.read_state().pending
     assert pending.order.quantity == 2
+
+
+def _sell_book(live, item, filled):
+    """The broker's view after the lock-day sell filled (or was cancelled): positions, executions, completed order."""
+    from ib_insync import LimitOrder, OrderStatus, Trade
+
+    from tests.test_v2_pilot_facts import fill
+
+    live.runtime = replace(live.runtime, read_order_keys=lambda: {(21, 1, 7): item.order.order_key})
+    live.plan = replace(live.plan, orders=())
+    ib = live.ib
+    ib.executions = [fill(eid=f"sell-{i}", price=50, side="SLD", fee=0) for i in range(filled)]
+    for row in ib.executions:
+        row.execution.acctNumber, row.execution.orderRef = PILOT_ACCOUNT, item.attempt_id
+        row.execution.permId, row.execution.clientId = 21, 1
+    held = live.held - filled
+    ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), held, 50)] if held else []
+    cash = Decimal(int(ib.values["NetLiquidation"].value) - 50 * held)
+    ib.values["TotalCashValue"].value = str(cash)
+    ib.values["SettledCash"].value = str(cash - 10)
+    ib.active = []
+    status = "Filled" if filled == 2 else "Cancelled"
+    order = LimitOrder("SELL", 2, 50, account=PILOT_ACCOUNT, permId=21, orderRef=item.attempt_id,
+                       filledQuantity=filled, tif="DAY")
+    completed = Trade(Stock("QLD", "SMART", "USD"), order, OrderStatus(status=status))
+    callback = OrderStatus(orderId=7, clientId=1, permId=21, status=status, filled=filled,
+                           remaining=2 - filled, avgFillPrice=50 if filled else 0)
+    ib.reqCompletedOrders = lambda apiOnly: [completed]
+    contract, submitted = ib.writes[0]
+    ib.trades = lambda: [Trade(contract, submitted, callback)]
+
+
+@pytest.mark.parametrize("kind", LOCKS)
+@pytest.mark.parametrize("filled", [2, 0])
+def test_lock_day_sell_fills_settles_and_releases_its_reservation(live, kind, filled):
+    _hold(live, 3, _sell())
+    _lock(live, kind)
+    assert live.run().status == "completed"
+    [item] = live.risk.read_state().pending
+    _sell_book(live, item, filled)
+    receipt = live.run()
+    assert receipt.status == "completed", receipt.reasons
+    state = live.risk.read_state()
+    assert not state.pending and state.daily_latched_at and len(live.ib.writes) == 1
+    assert state.filled_turnover_usd == 50 * filled
+    assert bool(state.max_loss_latched_at) == (kind == "cumulative")
