@@ -20,9 +20,7 @@ from quant_platform_kit.common.execution_state import (
 )
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
-from quant_platform_kit.common.pilot_reservations import (
-    PilotOrderEvidence,
-)
+from quant_platform_kit.common.pilot_reservations import PilotOrderEvidence, reducing_sell
 from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
 )
@@ -492,7 +490,11 @@ class _PilotCycle:
         self._wire(signal_date, plan)
         if not plan.orders:
             _require(self.reconciliation.orders != "unresolved", _REVIEW)
-        for index, order in enumerate(plan.orders):
+        orders = plan.orders
+        state = self.risk.read_state()
+        if state.daily_latched_at or state.max_loss_latched_at:
+            orders = sorted(orders, key=lambda item: not reducing_sell(item, self.current.risk, state.pending))
+        for index, order in enumerate(orders):
             if index:
                 self.control()
                 self._observe()
@@ -510,7 +512,9 @@ class _PilotCycle:
     def _dispatch(self, order: OrderIntent) -> PilotCycleResult | None:
         """Submit one order; return a blocking result for a refusal or unknown outcome, else None."""
         # The only grant request of the pilot cycle (inside port.submit_order) sits behind this gate.
-        _grant_gate(self.risk, released=self.released, orders=self.reconciliation.orders)
+        _grant_gate(
+            self.risk, released=self.released, orders=self.reconciliation.orders, order=order, facts=self.current.risk,
+        )
         before = self.submitted
         try:
             report = self.port.submit_order(order)

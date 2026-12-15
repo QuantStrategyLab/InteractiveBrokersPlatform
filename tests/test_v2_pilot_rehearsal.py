@@ -9,6 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected, StrictPilotCapGuardedExecutionPort
+
 from interactive_brokers_platform.application.v2_pilot_rehearsal import RehearsalWindow
 from interactive_brokers_platform.application.v2_pre_submit_guard import validate_v2_pre_submit_guard_config
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
@@ -135,6 +137,20 @@ def test_06_loss_latched_after_restart_and_rebound(tmp_path, cycle, nav, reasons
     state = restarted.risk.read_state()
     assert state.daily_latched_at == NOW
     assert (state.max_loss_latched_at == NOW) == (nav == 950)
+
+
+@pytest.mark.parametrize("nav", [980, 950])
+def test_06_reducing_sell_is_accepted_after_loss_lock_and_buy_is_not(cycle, nav):
+    ib = cycle.ib
+    ib.facts, ib.approval = snapshot(NOW, nav=nav), APPROVAL
+    port = StrictPilotCapGuardedExecutionPort(
+        ib, delegate_account_id=CONFIG.account_id, guard=cycle.risk, load_facts=lambda _: ib.facts,
+    )
+    assert port.submit_order(replace(ORDER, side="sell")).status == "Submitted"
+    assert [order.side for order in ib.writes] == ["sell"]
+    with pytest.raises(PilotCapRejected) as refused:
+        port.submit_order(replace(ORDER, quantity=1))
+    assert "PILOT_DAILY_LOSS_LATCHED" in refused.value.reasons
 
 
 @pytest.mark.parametrize("changes", [

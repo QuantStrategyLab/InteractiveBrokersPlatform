@@ -140,8 +140,9 @@ def test_final_rejection_after_qualification(live, monkeypatch, fault, reason):
         assert receipt.evidence and receipt.evidence.submitted == 0 and receipt.evidence.rejected == 1
         assert receipt.evidence.orders[0].outcome == "Rejected"
         # Stale or disputed facts cannot settle even a definitive refusal.
-        # A lock in force at the fresh read keeps even a never-submitted reservation until a legal recovery.
-        assert len(state.pending) == (1 if fault in ("closed", "evidence", "loss") else 0)
+        # An evidence stop or a closed session keeps even a never-submitted reservation until a legal recovery.
+        # A loss lock alone does not: releasing a reservation whose order was never placed adds no risk.
+        assert len(state.pending) == (1 if fault in ("closed", "evidence") else 0)
     if fault == "loss":
         assert state.daily_latched_at
     if fault == "evidence":

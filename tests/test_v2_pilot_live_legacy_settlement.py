@@ -153,7 +153,7 @@ def test_unknown_proof_that_the_account_fills_do_not_back_is_no_proof(monkeypatc
     assert outcomes._unknown_resolution(None, facts, "a", item, {}) is good
 
 
-def test_abandoned_reservation_is_kept_while_a_loss_lock_is_in_force(live, monkeypatch):
+def test_abandoned_reservation_is_released_on_trusted_facts_under_a_loss_lock(live, monkeypatch):
     from tests.test_v2_pilot_live_settlement import _abandon_a_reservation
     from tests.test_v2_pilot_live_working_settlement import _breach, _tick
 
@@ -164,9 +164,13 @@ def test_abandoned_reservation_is_kept_while_a_loss_lock_is_in_force(live, monke
         _breach(live, nav, pnl)
         live.plan = plan
         _tick(live, 30)
-        assert live.run().status == "blocked"
+        # While the loss is in the facts the reservation is kept. Once recovered, trusted facts release it
+        # (a settle-only cycle, no new risk); the lock stays latched and nothing is ever submitted.
+        recovered = nav == "1000"
+        assert live.run().status == ("completed" if recovered else "blocked")
         state = live.risk.read_state()
-        assert state.pending == (item,) and state.daily_latched_at and not reserves and not live.ib.writes
+        assert state.pending == (() if recovered else (item,))
+        assert state.daily_latched_at and not reserves and not live.ib.writes
 
 
 def test_a_review_that_appears_after_the_observation_still_blocks_the_release(live, monkeypatch):
@@ -218,6 +222,6 @@ def test_a_failed_partial_fill_journal_write_still_latches_the_breach(live, monk
         _tick(live, 30)
         live.run()
     state = live.risk.read_state()
-    assert state.daily_latched_at and state.max_loss_latched_at and len(state.pending) == 1
-    assert _attempt(live, item)["certainty"] == "KNOWN_PENDING"
+    assert state.daily_latched_at and state.max_loss_latched_at and not state.pending
+    assert _attempt(live, item)["certainty"] == "TERMINAL"
     assert not reserves and len(live.ib.writes) == 1
