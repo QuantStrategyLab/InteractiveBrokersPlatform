@@ -89,12 +89,12 @@ class PilotWiring:
 
     deployment: PilotDeployment
     read_object: Callable[[str], bytes] = read_gcs_object
-    broker: BrokerSession | None = None
+    broker_session: BrokerSession | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.deployment, PilotDeployment):
             raise PilotWiringError("deployment_config_required")
-        if self.broker is not None and _record(self.broker) is None:
+        if self.broker_session is not None and _record(self.broker_session) is None:
             raise PilotWiringError("broker_session_forged")
 
     @property
@@ -129,14 +129,22 @@ class PilotWiring:
     def read_halt(self) -> object | None:
         return load_halt_marker(self.deployment.halt_marker_uri)
 
-    def read_identity(self) -> PaperIdentity:
-        """Derived from the connection and the environment; configuration cannot self-report it."""
-        deployment, broker = self.deployment, self.broker
+    def _connection(self) -> _ConnectionRecord:
+        broker = self.broker_session
         if broker is None:
             raise PilotWiringError("broker_not_bound")
         record = _record(broker)
         if record is None:
             raise PilotWiringError("broker_session_forged")
+        return record
+
+    def broker(self) -> Any:
+        """Return the exact adapter measured by read_identity."""
+        return self._connection().ib
+
+    def read_identity(self) -> PaperIdentity:
+        """Derived from the connection and the environment; configuration cannot self-report it."""
+        deployment, record = self.deployment, self._connection()
         port = getattr(getattr(record.ib, "client", None), "port", None)
         if isinstance(port, bool) or not isinstance(port, int) or port != record.requested_port:
             raise PilotWiringError("identity_port_invalid")
@@ -154,5 +162,5 @@ class PilotWiring:
             raise PilotWiringError("identity_account_mismatch")
         return PaperIdentity(
             deployment.namespace, deployment.binding.account_key, deployment.target_id, measured,
-            deployment.mode, token, measured == "live" and record.readonly is False,
+            deployment.mode, token, measured == "live" and record.readonly is False, record.ib,
         )

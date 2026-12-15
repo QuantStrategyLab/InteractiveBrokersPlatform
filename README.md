@@ -17,6 +17,12 @@ This repository provides the `interactive_brokers_platform` package under `src/i
 - Must keep credentials in GitHub Secrets, cloud secret stores, or the broker-specific secret system, never in Git.
 - Should start with dry-run or paper mode before any live order path is enabled.
 
+## Strict V2 pilot writer configuration
+
+Set `IBKR_V2_PILOT_WRITER_NAMESPACE` and `IBKR_V2_PILOT_WRITER_GENERATION` in protected configuration. The namespace, pilot service name and generation must match the Owner-provisioned writer. Keep the namespace, service and execution marker prefix stable across revisions. A generation change requires an approved handover.
+
+Pin `IBKR_V2_PILOT_LEASE_STATE` to QPK's exact account lease URI under `IBKR_V2_PILOT_EXECUTION_MARKER` at `account_run_lease/<account-root>.json`. LIVE and PAPER each require a separate physical account and isolated storage. The pilot holds the lease from startup checks through settlement and submission. A held or unreadable lease blocks the entry. Leases never expire. Stale release requires Owner approval after the old revision has been deleted, all its instances have stopped and the account has been reconciled.
+
 ## Legacy V2 PAPER automated execution
 
 This schedule is used only for existing strategy execution evidence. Before Stage A acceptance, pause it and confirm no run is in flight. Stage A uses a new dedicated paper account and the pilot entrypoint, not this schedule.

@@ -7,13 +7,20 @@ from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .v2_pilot_live_outcomes import _WorkingAttempts
+from .v2_pilot_run_lease import PilotSession
 
 
 class _BoundGuard(PilotReservationGuard):
     """Retain the grant for the second binding check inside this synchronous dispatch."""
+    session: PilotSession
     grant: AccountSubmissionGrant
     reservation_id: str
     working: _WorkingAttempts
+
+    def _save(self, state, version, *, confirm: bool = False) -> bool:
+        # Observation-only CAS checks the lease in QPK but also needs M6 ownership.
+        self.session.require_writer_authority()
+        return super()._save(state, version, confirm=confirm)
 
     def _merge(self, state, facts, fills, journal, reconciliation, amounts, bound_attempt):
         # QPK reconstructs gross from a float average. Supply the original

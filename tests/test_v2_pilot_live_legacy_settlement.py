@@ -42,7 +42,8 @@ def _legacy_two_attempts(live):
         outcome=PilotOrderEvidence(grant_a.attempt_id, "1:7", bound_a.order.order_key))
     session_b = AccountSubmissionSession(
         cycle.store, broker="ibkr", account_id=live.ns.account_id, owner_id=BINDING.strategy_id,
-        profile=BINDING.strategy_id, intent_id="b" * 64, release_id=cycle.release_id)
+        profile=BINDING.strategy_id, intent_id="b" * 64, release_id=cycle.release_id,
+        writer_identity=live.runtime.writer_identity)
     risk_b = PilotReservationGuard(
         session=session_b, limits=cycle.limits, load_record=lambda: CAP, state_store=cycle.cap,
         initialized_store=live.risk._initialized, max_observation_gap=live.runtime.max_observation_gap,
@@ -84,7 +85,8 @@ def test_two_attempts_with_a_proven_first_order_is_an_anomaly_review_stop(live, 
     facts = cycle.snapshot().risk
     session_b = AccountSubmissionSession(
         cycle.store, broker="ibkr", account_id=live.ns.account_id, owner_id=BINDING.strategy_id,
-        profile=BINDING.strategy_id, intent_id="b" * 64, release_id=cycle.release_id)
+        profile=BINDING.strategy_id, intent_id="b" * 64, release_id=cycle.release_id,
+        writer_identity=live.runtime.writer_identity)
     risk_b = PilotReservationGuard(
         session=session_b, limits=cycle.limits, load_record=lambda: CAP, state_store=cycle.cap,
         initialized_store=live.risk._initialized, max_observation_gap=live.runtime.max_observation_gap,
@@ -135,22 +137,22 @@ def test_second_order_in_a_batch_is_never_granted_after_the_first_settles(live, 
 
 @pytest.mark.parametrize("claimed,gross", [(1, Decimal(50)), (0, Decimal(1))])
 def test_unknown_proof_that_the_account_fills_do_not_back_is_no_proof(monkeypatch, claimed, gross):
-    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
 
     from quant_platform_kit.common.pilot_reservations import PilotUnknownResolution
     from interactive_brokers_platform.application import v2_pilot_live_outcomes as outcomes
 
-    fills = (NS(order_key="k", quantity=Decimal(1), notional_usd=Decimal(49)),)
-    facts, item = NS(fills=fills), NS(order=NS(order_key="k"))
+    fills = (SimpleNamespace(order_key="k", quantity=Decimal(1), notional_usd=Decimal(49)),)
+    facts, item = Mock(fills=fills), Mock(order=SimpleNamespace(order_key="k"))
     proof = PilotUnknownResolution("acct", "a", "1:7", "Cancelled", Decimal(claimed), gross, "a")
     monkeypatch.setattr(outcomes, "_verified_identity", lambda *a: ("expected",))
     monkeypatch.setattr(outcomes, "_completed_verdict", lambda *a: outcomes._Settlement(
         outcomes._Verdict.VERIFIED, proof))
-    assert outcomes._unknown_resolution(None, facts, "a", item, {}) is None
+    assert outcomes._unknown_resolution(Mock(), facts, "a", item, {}) is None
     good = replace(proof, filled_quantity=Decimal(1), filled_notional_usd=Decimal(49))
     monkeypatch.setattr(outcomes, "_completed_verdict", lambda *a: outcomes._Settlement(
         outcomes._Verdict.VERIFIED, good))
-    assert outcomes._unknown_resolution(None, facts, "a", item, {}) is good
+    assert outcomes._unknown_resolution(Mock(), facts, "a", item, {}) is good
 
 
 def test_abandoned_reservation_is_released_on_trusted_facts_under_a_loss_lock(live, monkeypatch):

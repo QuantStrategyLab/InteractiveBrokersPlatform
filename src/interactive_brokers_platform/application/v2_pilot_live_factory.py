@@ -13,8 +13,9 @@ from typing import Any
 
 from ib_insync import Stock
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
+from quant_platform_kit.common._account_run_lease import Lease
 from quant_platform_kit.common.execution_state import (
-    AccountSubmissionSession, ExecutionMarkerStore,
+    AccountSubmissionError, ExecutionMarkerStore,
     build_execution_marker_key, claim_account_owner, submission_binding_digest, submission_intent_digest,
     submission_release_digest,
 )
@@ -49,6 +50,7 @@ from .v2_pilot_rehearsal import (
     PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotNamespace,
     PilotOrderResult, PilotReconciliation,
 )
+from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_runtime import (
     PilotPlan as PilotPlan, PilotRuntime as PilotRuntime, _require, _require_pilot_mode, _require_pilot_wiring,
 )
@@ -65,7 +67,8 @@ _REFUSED = ("Rejected", "rejected", "Cancelled", "ApiCancelled")
 _MAX_ACK_TIMEOUT_SECONDS = 30.0
 
 
-def build_pilot_cycle(runtime: PilotRuntime) -> _PilotCycle:
+def build_pilot_cycle(runtime: PilotRuntime, *, run_lease: Lease | None = None) -> _PilotCycle:
+    """Without an entry lease the cycle can only be inspected, never executed."""
     r, ns, guard = runtime, runtime.namespace, runtime.guard
     _require_pilot_wiring(r, ns, guard)
     config = r.approved()
@@ -73,20 +76,32 @@ def build_pilot_cycle(runtime: PilotRuntime) -> _PilotCycle:
     _require(config.account_id == ns.account_id == guard.account_id == r.baseline.account_id)
     _require(ns.execution_marker.startswith("gs://") and bool(ns.execution_marker[5:].split("/")[0])
              and ns.capital_state != ns.execution_marker)
-    cycle = _PilotCycle(r, config)
+    cycle = _PilotCycle(r, config, run_lease)
     cycle.read_identity()
     cycle.batch = cycle.control()
     cycle.read_fuse()
     return cycle
 
 
+class _PilotSettlementStore(SettlementStore):
+    """The IB receipts are outside QPK's journal write checks."""
+    session: PilotSession | None = None
+
+    def _create(self, attempt, suffix, data):
+        if self.session is None:
+            raise SessionGuardRejected("PILOT_RUN_LEASE_REQUIRED")
+        self.session.require_writer_authority()
+        return super()._create(attempt, suffix, data)
+
+
 class _PilotCycle:
-    def __init__(self, runtime: PilotRuntime, config: PilotRuntimeConfig):
+    def __init__(self, runtime: PilotRuntime, config: PilotRuntimeConfig, run_lease: Lease | None):
+        self.run_lease = run_lease
         self.r, self.config, self.limits = runtime, config, config.limits
         self.day = runtime.baseline.trade_date
         self.release_id = submission_release_digest(runtime.release)
         self.store = ExecutionMarkerStore(local_dir=None, cloud_prefix_uri=runtime.namespace.execution_marker)
-        self.settlement = SettlementStore(self.store, account_id=config.account_id, profile=runtime.binding.strategy_id)
+        self.settlement = _PilotSettlementStore(self.store, account_id=config.account_id, profile=runtime.binding.strategy_id)
         self.cap = GcsPilotCapStateStore(runtime.namespace.capital_state)
         self.batch: PilotControlPermit | None = None
         self.orders: list[PilotOrderResult] = []
@@ -102,7 +117,7 @@ class _PilotCycle:
         observed = r.read_identity()
         live = r.guard.mode == "pilot_live"
         mode = "live" if live else "paper"
-        _require(observed.namespace == r.namespace and observed.account_key == r.binding.account_key
+        _require(observed.broker is r.ib and observed.namespace == r.namespace and observed.account_key == r.binding.account_key
                  and observed.target_id == r.target_id and observed.gateway_mode == mode
                  and observed.permission_source == mode and observed.live_credentials is live
                  and observed.live_write_access is live and tuple(r.ib.managedAccounts()) == (self.config.account_id,),
@@ -161,10 +176,15 @@ class _PilotCycle:
 
     def _guard(self, intent_id: str) -> _BoundGuard:
         r, profile = self.r, self.r.binding.strategy_id
-        session = AccountSubmissionSession(
+        if self.run_lease is None:
+            raise SessionGuardRejected("PILOT_RUN_LEASE_REQUIRED")
+        session = PilotSession(
             self.store, broker="ibkr", account_id=self.config.account_id, owner_id=profile, profile=profile,
             intent_id=intent_id, release_id=self.release_id, clock=r.now,
+            writer_identity=r.writer_identity, run_lease=self.run_lease,
         )
+        session.require_writer_authority()
+        self.settlement.session = session
         guard = _BoundGuard(
             session=session, limits=self.limits, load_record=lambda: r.read_document("pilot-live-cap.v1"),
             state_store=self.cap, max_observation_gap=r.max_observation_gap, now=r.now,
@@ -212,6 +232,7 @@ class _PilotCycle:
             execution_mode="live" if self.r.guard.mode == "pilot_live" else "paper",
             signal_date=signal_date, effective_date=self.day,
         )
+        self.risk.session.require_writer_authority()
         _require(owner.allowed and self.store.claim_marker(key), "PILOT_EXECUTION_CLAIM_DENIED")
 
     def _check_order(self, order: OrderIntent, *, bound: bool) -> None:
@@ -282,7 +303,12 @@ class _PilotCycle:
                  and scaling.new_money_to_risk == self.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
         self.fuse = self.read_fuse()
         self.permit = self.control()
-        now = self.port.require_final_health(order, self.session_port.require_open_now)
+
+        def require_open_and_authorized() -> None:
+            self.session_port.require_open_now()
+            self.risk.session.require_writer_authority()
+
+        now = self.port.require_final_health(order, require_open_and_authorized)
         require_pilot_fuse(evidence=self.fuse, trade_date=self.day, now=now)
         _require(abs(now - self.permit.as_of) <= timedelta(seconds=DEFAULT_TIMEOUT_SECONDS),
                  "PILOT_CONTROL_UNAVAILABLE")
@@ -316,7 +342,7 @@ class _PilotCycle:
         def pre_place() -> None:
             try:
                 self._final(order)
-            except SessionGuardRejected:
+            except (SessionGuardRejected, AccountSubmissionError):
                 raise
             except PilotCapRejected as exc:
                 raise SessionGuardRejected(exc.reasons[0]) from exc
@@ -506,6 +532,9 @@ class _PilotCycle:
             except PilotCapRejected as unavailable:
                 return PilotCycleResult("blocked", tuple(dict.fromkeys((*exc.reasons, *unavailable.reasons))), None)
             return PilotCycleResult("blocked", exc.reasons, evidence)
+        except AccountSubmissionError:
+            status = "unknown" if self.submitted else "blocked"
+            return PilotCycleResult(status, ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",), None)
         except V2PreSubmitBlocked as exc:
             return PilotCycleResult("blocked", exc.reason_codes, None)
         except (PilotControlRejected, PilotFuseRejected, SessionGuardRejected) as exc:
