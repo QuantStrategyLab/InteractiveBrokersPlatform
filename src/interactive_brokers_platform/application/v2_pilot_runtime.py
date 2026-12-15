@@ -1,0 +1,120 @@
+"""Pilot plans, runtime inputs and startup validation."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import astuple, dataclass, field
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+import time
+from typing import Any
+
+from quant_platform_kit.common.models import OrderIntent
+from quant_platform_kit.common.runtime_control_client import PilotControlPermit
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
+from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
+from quant_platform_kit.risk.fuse_readback_store import PilotFuseSource
+from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits
+from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
+from quant_platform_kit.risk.v2_policy import load_v2_policy
+
+from .ibkr_flex_source import FlexReport
+from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
+from .v2_pilot_facts import OrderKeys, PilotBaseline, PilotSnapshot
+from .v2_pilot_live_outcomes import _WorkingAttempts
+from .v2_pilot_market import BrokerQuote
+from .v2_pilot_rehearsal import PaperApproval, PaperIdentity, PilotNamespace
+from .v2_pre_submit_guard import V2PreSubmitGuardConfig, validate_v2_pre_submit_guard_config
+
+
+_ACK_TIMEOUT_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class PilotPlan:
+    """Output of the protected frozen planner, including its original validity."""
+    frozen_targets: Mapping[str, Decimal]
+    targets: Mapping[str, Decimal]
+    is_valid: bool
+    reason_codes: tuple[str, ...]
+    orders: tuple[OrderIntent, ...]
+
+
+@dataclass(frozen=True, repr=False)
+class PilotRuntime:
+    """Deployment inputs. Only the scheduler supplies the signal date."""
+    guard: V2PreSubmitGuardConfig
+    namespace: PilotNamespace
+    binding: PilotCapBinding
+    accounts_by_key: Mapping[str, str]
+    target_id: str
+    approval_id: str
+    risk_tier: str
+    release: Mapping[str, Any]
+    read_document: Callable[[str], str]
+    ib: Any
+    read_identity: Callable[[], PaperIdentity]
+    baseline: PilotBaseline
+    read_flex: Callable[[], FlexReport]
+    read_order_keys: Callable[[], OrderKeys]
+    read_quote: Callable[[str], BrokerQuote]
+    read_halt: Callable[[], object]
+    read_heartbeats: Callable[[], Sequence[object]]
+    read_scaling: Callable[[], CapitalScalingDecision]
+    plan: Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision], PilotPlan]
+    fuse: PilotFuseSource
+    max_observation_gap: timedelta
+    now: Callable[[], datetime]
+    monotonic: Callable[[], float] = time.monotonic
+    ack_timeout_seconds: float = _ACK_TIMEOUT_SECONDS
+    # Wait for commission reports of fills before building facts: at least 3 reads spread over this many seconds.
+    commission_wait_seconds: float = 60.0
+    commission_reads: int = 3
+    sleep: Callable[[float], None] = time.sleep
+    control_env: Mapping[str, str] | None = None
+    paper_permit: Callable[[], PilotControlPermit] | None = None
+    paper_approval: PaperApproval | None = None
+    live_namespace: PilotNamespace | None = None
+    _working: _WorkingAttempts = field(default_factory=dict, compare=False, repr=False)
+
+    def approved(self) -> PilotRuntimeConfig:
+        return load_pilot_config(
+            read_approved_document=self.read_document, binding=self.binding, accounts_by_key=self.accounts_by_key,
+            ib_gateway_mode=self.read_identity().gateway_mode, target_id=self.target_id, risk_tier=self.risk_tier,
+            approval_id=self.approval_id, spec=load_v2_policy(), now=self.now(),
+        )
+
+
+def _require(ok: bool, reason: str = "PILOT_APPROVAL_INVALID") -> None:
+    if not ok:
+        raise SessionGuardRejected(reason)
+
+
+def _require_pilot_wiring(r: PilotRuntime, ns: PilotNamespace, guard) -> None:
+    _require(not validate_v2_pre_submit_guard_config(guard))
+    _require(isinstance(r.fuse, PilotFuseSource) and isinstance(r.baseline, PilotBaseline)
+             and isinstance(ns, PilotNamespace) and all(key and key == key.strip() for key in astuple(ns)))
+    _require(all(callable(fn) for fn in (
+        r.read_document, r.read_identity, r.read_flex, r.read_order_keys, r.read_quote, r.read_halt,
+        r.read_heartbeats, r.read_scaling, r.plan, r.now, r.monotonic, r.fuse.gcs_reader,
+    )))
+    _require(all(callable(getattr(r.ib, method, None)) for method in (
+        "managedAccounts", "reqCurrentTime", "reqPositions", "reqAllOpenOrders", "reqExecutions",
+        "fills", "reqAccountUpdates", "openTrades", "qualifyContracts", "placeOrder",
+    )))
+    event = getattr(r.ib, "accountValueEvent", None)
+    _require(callable(getattr(event, "connect", None)) and callable(getattr(event, "disconnect", None)))
+    _require(r.max_observation_gap > timedelta(0) and r.ib.RequestTimeout > 0)
+    _require({"ibkr_gateway", "market_data", "vps_probe"} <= set(guard.required_heartbeat_sources)
+             and not guard.allow_degraded_heartbeat)
+
+
+def _require_pilot_mode(r: PilotRuntime, ns: PilotNamespace, guard, config: PilotRuntimeConfig) -> None:
+    if guard.mode == "pilot_live":
+        _require(guard.pilot_live_enabled and r.control_env is not None and r.paper_permit is None)
+    else:
+        approval = r.paper_approval
+        _require(guard.paper_enabled and r.control_env is None and callable(r.paper_permit)
+                 and isinstance(approval, PaperApproval) and approval.service_name == guard.service_name
+                 and approval.namespace == ns and approval.limits == config.limits
+                 and r.live_namespace is not None and ns.isolated_from(r.live_namespace))
