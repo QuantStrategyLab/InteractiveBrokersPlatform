@@ -85,6 +85,7 @@ class PaperIdentity:
     permission_source: str
     live_credentials: bool
     live_write_access: bool
+    broker: object | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

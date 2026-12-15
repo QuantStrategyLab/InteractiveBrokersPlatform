@@ -9,6 +9,7 @@ from decimal import Decimal
 import time
 from typing import Any
 
+from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity
 from quant_platform_kit.common.models import OrderIntent
 from quant_platform_kit.common.runtime_control_client import PilotControlPermit
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
@@ -45,6 +46,8 @@ class PilotRuntime:
     """Deployment inputs. Only the scheduler supplies the signal date."""
     guard: V2PreSubmitGuardConfig
     namespace: PilotNamespace
+    writer_identity: DeploymentWriterIdentity
+    lease_state: str
     binding: PilotCapBinding
     accounts_by_key: Mapping[str, str]
     target_id: str

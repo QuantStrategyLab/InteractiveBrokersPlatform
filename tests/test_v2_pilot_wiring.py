@@ -16,6 +16,7 @@ from interactive_brokers_platform.application.v2_pilot_wiring import BrokerSessi
 from interactive_brokers_platform.application.v2_pilot_wiring_config import (
     ENV_NAMES, PREFIX, PilotDeployment, PilotWiringError, load_deployment,
 )
+from quant_platform_kit.common.execution_state import submission_binding_digest
 from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
 from tests.test_v2_pilot_config import ACCOUNT, BINDING, CAP, LIMITS, NOW
 from tests.test_v2_pilot_facts import FakeIB
@@ -27,9 +28,15 @@ PEER = dict(gateway_session="live-gw", account_id=LIVE_ACCOUNT, trading_switch="
             execution_marker=B + "live/marker", capital_state=B + "live/capital", stop_object="live-stop")
 
 
+def _lease(marker, account):
+    return marker + "/account_run_lease/v1/" + submission_binding_digest({"broker": "ibkr", "account_id": account}) + ".json"
+
+
 def env(**over):
     base = {
         "SERVICE_NAME": "pilot-paper", "STRATEGY_ID": BINDING.strategy_id, "SPEC_DIGEST": BINDING.spec_digest,
+        "WRITER_NAMESPACE": "paper-writer", "WRITER_GENERATION": "gen-1",
+        "LEASE_STATE": _lease(B + "paper/marker", ACCOUNT),
         "ACCOUNT_KEY": BINDING.account_key, "TARGET_ID": "test-target", "APPROVAL_ID": "approval-a",
         "RISK_TIER": "BALANCED_COMPOUNDING", "GATEWAY_SESSION": "paper-gw", "ACCOUNT_ID": ACCOUNT,
         "TRADING_SWITCH": "paper-switch", "EXECUTION_MARKER": B + "paper/marker",
@@ -61,7 +68,7 @@ def wire(environ=None, port=4002, readonly=False, accounts=(ACCOUNT,), objects=N
     return PilotWiring(
         load_deployment(env() if environ is None else environ),
         read_object=lambda uri: store[uri.rsplit("/", 1)[1]],
-        broker=connect_broker(connector, host="h", port=port, client_id=1, timeout=1, readonly=readonly),
+        broker_session=connect_broker(connector, host="h", port=port, client_id=1, timeout=1, readonly=readonly),
     )
 
 
@@ -69,6 +76,27 @@ def test_valid_deployment_and_pinned_config():
     wiring = wire()
     assert wiring.deployment.mode == "paper"
     assert wiring.load_config(NOW).account_id == ACCOUNT
+    assert wiring.deployment.writer_identity.as_dict() == dict(
+        account_namespace="paper-writer", service_name="pilot-paper", generation="gen-1",
+    )
+    assert wiring.deployment.lease_state == _lease(B + "paper/marker", ACCOUNT)
+    assert wiring.broker() is wiring.read_identity().broker
+
+
+def test_writer_and_lease_isolation():
+    for key in ("WRITER_NAMESPACE", "WRITER_GENERATION"):
+        assert reason(env(**{key: "a/b"})) == "malformed"
+        assert reason(env(**{key: "x" * 65})) == "malformed"
+        assert reason(env(**{key: "live-switch"})) == "namespace_overlap"
+    assert reason(env(LEASE_STATE=B + "paper/lease/")) == "malformed"
+    assert reason(env(LEASE_STATE=B + "other/lease")) == "lease_binding_mismatch"
+    assert reason(env(LEASE_STATE=_lease(B + "paper/marker", LIVE_ACCOUNT))) == "lease_binding_mismatch"
+    for path in ("paper/capital.initialized", "live/capital.initialized", "live/marker", "paper/approvals/a"):
+        assert reason(env(LEASE_STATE=B + path)) == "namespace_overlap"
+    assert reason(env(FUSE_URI=B + "paper/capital.initialized")) == "namespace_overlap"
+    assert reason(env(HALT_MARKER_URI=B + "live/capital.initialized")) == "namespace_overlap"
+    assert reason({**env(), "IBKR_V2_PAPER_STATE_GCS_URI": B + "paper/capital.initialized"}) == "legacy_namespace_overlap"
+    assert reason({**env(), "IBKR_V2_PAPER_STATE_GCS_URI": env()[PREFIX + "LEASE_STATE"]}) == "legacy_namespace_overlap"
 
 
 @pytest.mark.parametrize("name", sorted(ENV_NAMES - {PREFIX + "PAPER_ENABLED", PREFIX + "LIVE_ENABLED"}))
@@ -201,14 +229,17 @@ def test_identity_refusals(monkeypatch):
     wiring = wire()
     monkeypatch.setenv("RUNTIME_CONTROL_CONFIG_READ_TOKEN", "<synthetic>")
     assert refused(wiring) == "live_credential_mounted"
-    object.__setattr__(wiring, "broker", None)
+    object.__setattr__(wiring, "broker_session", None)
     assert refused(wiring) == "broker_not_bound"
+    with pytest.raises(PilotWiringError, match="broker_not_bound"):
+        wiring.broker()
 
 
 def live_env():
     peer = {**PEER, "account_id": ACCOUNT, "gateway_session": "paper-gw", "trading_switch": "paper-switch",
             "execution_marker": B + "paper/marker", "capital_state": B + "paper/capital", "stop_object": "paper-stop"}
     return env(SERVICE_NAME="pilot-live", GATEWAY_SESSION="live-gw", ACCOUNT_ID=LIVE_ACCOUNT, TRADING_SWITCH="live-switch",
+               WRITER_NAMESPACE="live-writer", LEASE_STATE=_lease(B + "live/marker", LIVE_ACCOUNT),
                EXECUTION_MARKER=B + "live/marker", CAPITAL_STATE=B + "live/capital", STOP_OBJECT="live-stop",
                APPROVAL_PREFIX=B + "live/approvals/", FUSE_URI=B + "live/fuse", HALT_MARKER_URI=B + "live/halt",
                PEER_NAMESPACE_JSON=json.dumps(peer))
@@ -243,7 +274,7 @@ def test_wiring_modules_never_reach_unguarded_submit_paths():
 
 
 def test_forged_broker_sessions_refused():
-    real = wire().broker
+    real = wire().broker_session
     assert real is not None
     fakes = {
         "direct": lambda: BrokerSession(object()),
@@ -256,13 +287,15 @@ def test_forged_broker_sessions_refused():
             forge()
     duck = SimpleNamespace(ib=FakeIB(), requested_port=4002, readonly=False)
     with pytest.raises(PilotWiringError) as caught:
-        PilotWiring(load_deployment(env()), broker=cast(Any, duck))
+        PilotWiring(load_deployment(env()), broker_session=cast(Any, duck))
     assert caught.value.reason == "broker_session_forged"
     wiring = wire()
-    object.__setattr__(wiring, "broker", duck)  # bypasses construction; read_identity must still refuse
+    object.__setattr__(wiring, "broker_session", duck)  # bypasses construction; read_identity must still refuse
     with pytest.raises(PilotWiringError) as caught:
         wiring.read_identity()
     assert caught.value.reason == "broker_session_forged"
+    with pytest.raises(PilotWiringError, match="broker_session_forged"):
+        wiring.broker()
 
 
 def test_malformed_names_the_failing_variable():
@@ -275,7 +308,7 @@ def test_malformed_names_the_failing_variable():
 
 def test_connection_facts_cannot_be_mutated_in_place():
     wiring = wire(readonly=True, port=4002)
-    broker = wiring.broker
+    broker = wiring.broker_session
     assert broker is not None
     before = wiring.read_identity()
     other = FakeIB()
@@ -297,7 +330,7 @@ def test_live_readonly_record_cannot_be_rewritten():
     from interactive_brokers_platform.application import v2_pilot_wiring as module
 
     wiring = wire(live_env(), port=4001, readonly=True, accounts=(LIVE_ACCOUNT,))
-    broker = wiring.broker
+    broker = wiring.broker_session
     assert broker is not None
     record = module._record(broker)
     assert record is not None and not hasattr(record, "__dict__")
@@ -310,5 +343,5 @@ def test_live_readonly_record_cannot_be_rewritten():
                 assign(record, field, value)
     assert module._record(broker) is record
     assert wiring.read_identity().live_write_access is False
-    rebuilt = PilotWiring(wiring.deployment, read_object=lambda uri: DOCS[uri.rsplit("/", 1)[1]], broker=broker)
+    rebuilt = PilotWiring(wiring.deployment, read_object=lambda uri: DOCS[uri.rsplit("/", 1)[1]], broker_session=broker)
     assert rebuilt.read_identity().live_write_access is False

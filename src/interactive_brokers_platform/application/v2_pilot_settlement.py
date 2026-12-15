@@ -88,6 +88,8 @@ def _run(guard: PilotReservationGuard, facts: PilotRiskFacts, step: _Step) -> tu
         return guard.recover(facts=facts, recovery=PilotRecovery(
             state.approval_id, state.trade_date, state.watermark, unsubmitted_reservation_ids=step.recover_ids,
         ), strict=True).reasons
+    if step.reservation_id is None or step.outcome is None:
+        raise PilotCapRejected(_REVIEW)
     guard.reconcile_submission(
         reservation_id=step.reservation_id, facts=facts, outcome=step.outcome, strict=True)
     return ()
@@ -112,7 +114,7 @@ def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAtt
         raise PilotCapRejected(*locks)
     try:
         for item, attempt, owner in plan.advances:
-            _apply_advance(item, plan.facts, attempt, owner)
+            _apply_advance(guard.session, item, plan.facts, attempt, owner)
     except Exception as exc:
         # The reservation stays; the breach above is already latched and the next cycle decides again.
         raise PilotCapRejected(_REVIEW) from exc
