@@ -20,9 +20,7 @@ from quant_platform_kit.common.execution_state import (
 )
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
-from quant_platform_kit.common.pilot_reservations import (
-    PilotOrderEvidence,
-)
+from quant_platform_kit.common.pilot_reservations import PilotOrderEvidence, reducing_sell
 from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
 )
@@ -492,8 +490,11 @@ class _PilotCycle:
         self._wire(signal_date, plan)
         if not plan.orders:
             _require(self.reconciliation.orders != "unresolved", _REVIEW)
-        # Sells first: a loss lock refuses buys and ends the cycle, so reducing sells must already be done.
-        for index, order in enumerate(sorted(plan.orders, key=lambda item: item.side != "sell")):
+        orders = plan.orders
+        state = self.risk.read_state()
+        if state.daily_latched_at or state.max_loss_latched_at:
+            orders = sorted(orders, key=lambda item: not reducing_sell(item, self.current.risk, state.pending))
+        for index, order in enumerate(orders):
             if index:
                 self.control()
                 self._observe()

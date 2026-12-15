@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from decimal import Decimal
+import json
 
 import pytest
 from ib_insync import Position, Stock
@@ -79,6 +80,39 @@ def test_lock_day_with_sells_and_buys_executes_only_the_sells(live, kind, buy_fi
     receipt = live.run()
     assert _actions(live) == ["SELL"]
     assert receipt.status == "blocked" and LOCKS[kind][2] <= set(receipt.reasons)
+
+
+def test_unlocked_plan_submits_buy_first_and_stops_while_it_is_working(monkeypatch):
+    from ib_insync import OrderStatus, Trade
+
+    live = Harness(monkeypatch)
+    limits = json.loads(live.docs["pilot-execution-limits.v1"])
+    limits["allowed_symbols"].append("QQQ")
+    limits["max_position_usd_by_symbol"]["QQQ"] = "300"
+    limits["nominal_caps"]["QQQ"] = 0.3
+    limits["product_leverage_factors"]["QQQ"] = 1
+    limits["max_positions"] = 2
+    live.docs["pilot-execution-limits.v1"] = json.dumps(limits)
+    live.runtime = replace(live.runtime, read_quote=lambda symbol: replace(live.quote, symbol=symbol))
+    live.initialize()
+    live.runtime = replace(live.runtime, read_order_keys=lambda: {
+        (21, 1, 7): p.order.order_key for p in live.risk.read_state().pending})
+    _hold(live, 4, replace(live.order, symbol="QQQ", quantity=1), _sell())
+    weights = {"QLD": Decimal("0.11"), "QQQ": Decimal("0.06")}
+    live.plan = replace(live.plan, frozen_targets=weights, targets=weights)
+    place = live.ib.placeOrder
+
+    def working(contract, order):
+        placed = place(contract, order)
+        order.permId = 21
+        status = OrderStatus(status="Submitted", filled=0, remaining=order.totalQuantity)
+        live.ib.active = [Trade(contract, order, status)]
+        return placed
+
+    live.ib.placeOrder = working
+    receipt = live.run()
+    assert receipt.reasons == ("PILOT_WORKING_ORDER_OPEN",)
+    assert [(o.action, c.symbol, o.totalQuantity) for c, o in live.ib.writes] == [("BUY", "QQQ", 1)]
 
 
 @pytest.mark.parametrize("kind", LOCKS)
