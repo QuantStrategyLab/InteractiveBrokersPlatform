@@ -1,5 +1,3 @@
-English | [简体中文](account-cash-settings-readback.zh-CN.md)
-
 # Actual Serving Revision Cash Settings: Read-Only Diagnostic
 
 `scripts.diagnose_account_cash_settings` reads existing Cloud Run metadata to verify cash-configuration declarations on the revision actually serving positive traffic. It never calls service business endpoints, reads account reports, contacts the broker, resolves Secret payloads, inspects container images, publishes facts, mutates configuration, or clears circuit breakers.

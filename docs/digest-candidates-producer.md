@@ -1,5 +1,3 @@
-English | [简体中文](digest-candidates-producer.zh-CN.md)
-
 # IBKR DIGEST_CANDIDATES Producer
 
 Repository: `InteractiveBrokersPlatform`  
@@ -126,7 +124,7 @@ Cloud Run queries require explicit `CLOUD_RUN_REGION` (`us-central1` in platform
 
 ## Injecting into QRS (Manual)
 
-See `QuantRuntimeSettings` `docs/digest-candidates-wiring.zh-CN.md` (and its English counterpart).
+See `QuantRuntimeSettings` `docs/digest-candidates-wiring.md`.
 
 1. Generate candidate JSON from synthetic fixtures or an authorized `emit_digest_candidates` run.
 2. Verify the JSON has no raw account numbers or tokens, and `fill_count` / `order_count` are `null` rather than `0`.

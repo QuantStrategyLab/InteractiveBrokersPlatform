@@ -2,8 +2,6 @@
 
 InteractiveBrokersPlatform is QuantStrategyLab's Interactive Brokers multi-market execution runtime. It runs US and HK equity profiles through IBKR runtime services, under dry-run, paper, and live controls. It is an execution layer, not a strategy research repository: strategy logic comes from `UsEquityStrategies` / `HkEquityStrategies`, and snapshot or validation artifacts come from `UsEquitySnapshotPipelines` / `HkEquitySnapshotPipelines` when a profile requires them.
 
-[Chinese README](README.zh-CN.md)
-
 > Investing involves risk. This project does not provide investment advice and is for education, research, and engineering review only.
 
 ## What this repository is

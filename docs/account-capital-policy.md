@@ -1,5 +1,3 @@
-English | [简体中文](account-capital-policy.zh-CN.md)
-
 # Account Capital Scope, Cash Reserves, and Scheduled Contributions: General Design
 
 Status: offline cash-policy wiring for TQQQ/IBKR is implemented by reusing existing contracts; no accounts,
