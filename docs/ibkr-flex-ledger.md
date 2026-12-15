@@ -1,5 +1,3 @@
-English | [简体中文](ibkr-flex-ledger.zh-CN.md)
-
 # IBKR Activity Flex Local Ledger Parsing
 
 `interactive_brokers_platform.application.ibkr_flex_ledger` converts a fetched IBKR **XML Activity Flex

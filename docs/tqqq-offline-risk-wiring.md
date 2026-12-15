@@ -1,5 +1,3 @@
-English | [简体中文](tqqq-offline-risk-wiring.zh-CN.md)
-
 # TQQQ Risk Policy, Funding Contract, and State Journal Offline Wiring
 
 `interactive_brokers_platform.application.tqqq_offline_risk.run_tqqq_offline_risk` wires a synthetic TQQQ

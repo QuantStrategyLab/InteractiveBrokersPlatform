@@ -1,5 +1,3 @@
-English | [简体中文](notify-route-identity.zh-CN.md)
-
 # Serving Telegram Read-Only Identity Diagnostic
 
 Entry chain: `notify-route-check.yml` -> `notify-route-check-protected.yml` -> `scripts/notify_route_check.py`. Accepts manual `workflow_dispatch` on `main` only; never modifies production settings, secrets, IAM, Cloud Run, notification routes, trading, or budgets.
