@@ -1,0 +1,230 @@
+"""Read-only Stage A adapters for the frozen V2 weights and pilot day roll."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+import hashlib
+import json
+from types import MappingProxyType
+
+from quant_platform_kit.common.models import OrderIntent
+from quant_platform_kit.risk.capital_scaling import (
+    CapitalScalingDecision,
+    CapitalScalingState,
+    RiskAction,
+)
+from quant_platform_kit.risk.pilot_execution_limits import (
+    PilotExecutionLimits,
+    PilotExposureFacts,
+    PilotLimitError,
+    PilotQuote,
+    evaluate_pilot_targets,
+    order_notional_bound,
+)
+from quant_platform_kit.risk.pilot_live_cap import exact_decimal
+
+from .v2_pilot_facts import PilotSnapshot
+from .v2_pilot_runtime import PilotPlan
+
+_ZERO = Decimal(0)
+_TABLE = MappingProxyType({
+    "QQQ": "QNDX", "GLD": "GLDM", "SPY": "SPYM",
+    "QLD": "QLD", "SCHD": "SCHD", "XLK": "XLK", "IEF": "IEF", "SHY": "SHY",
+})
+_ALTERNATIVE = MappingProxyType({**_TABLE, "QQQ": "QQQM"})
+
+
+def substitution_digest(table: Mapping[str, str]) -> str:
+    """SHA-256 of the complete, sorted, compact JSON signal-to-execution map."""
+    encoded = json.dumps(dict(table), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+SUBSTITUTION_DIGEST = substitution_digest(_TABLE)
+QQQM_SUBSTITUTION_DIGEST = substitution_digest(_ALTERNATIVE)
+
+
+@dataclass(frozen=True)
+class V2Weights:
+    """Original V2 validity and already scaled allocations on signal symbols."""
+
+    full_target_weights: Mapping[str, Decimal | float]
+    effective_target_weights: Mapping[str, Decimal | float]
+    is_valid: bool
+    reason_codes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PilotScalingState:
+    """OD-12 results persisted together by the pilot's last day roll."""
+
+    state: CapitalScalingState
+    action: RiskAction
+    nav_s: float
+    dd_eff_current: float
+    drawdown: float
+    within_budget: bool
+
+
+def build_scaling_reader(
+    read_state: Callable[[], PilotScalingState],
+) -> Callable[[], CapitalScalingDecision]:
+    """Build once per cycle, with no shared cache or day-roll transition."""
+    row = read_state()
+    if not isinstance(row, PilotScalingState) or not isinstance(row.state, CapitalScalingState):
+        raise ValueError("OD12_DECISION_UNAVAILABLE")
+    if not isinstance(row.action, RiskAction) or type(row.within_budget) is not bool:
+        raise ValueError("OD12_DECISION_UNAVAILABLE")
+    if not (
+        exact_decimal(row.nav_s, "nav_s") > 0
+        and 0 < exact_decimal(row.dd_eff_current, "dd_eff_current") <= 1
+        and 0 <= exact_decimal(row.drawdown, "drawdown") <= 1
+    ):
+        raise ValueError("OD12_DECISION_UNAVAILABLE")
+    decision = CapitalScalingDecision(
+        row.state, row.action, row.nav_s, row.dd_eff_current, row.drawdown, row.within_budget
+    )
+
+    def read_scaling() -> CapitalScalingDecision:
+        return decision
+
+    return read_scaling
+
+
+def _substitute(
+    weights: Mapping[str, Decimal | float], table: Mapping[str, str],
+) -> Mapping[str, Decimal]:
+    if not weights.keys() <= table.keys():
+        raise PilotLimitError("PILOT_SYMBOL_NOT_ALLOWED")
+    return MappingProxyType({
+        table[symbol]: exact_decimal(weight, "weight") for symbol, weight in weights.items()
+    })
+
+
+def _remaining(symbol: str, target: Decimal, exposure: PilotExposureFacts) -> Decimal:
+    held = exact_decimal(exposure.holdings.get(symbol, _ZERO), "held")
+    if held < 0 or held != held.to_integral_value():
+        raise PilotLimitError("PILOT_FACTS_INCOMPLETE")
+    delta = target - held
+    side = "buy" if delta > 0 else "sell"
+    remaining = abs(delta)
+    for item in exposure.working:
+        if item.symbol != symbol:
+            continue
+        if item.side != side or item.quantity <= 0 or item.quantity != item.quantity.to_integral_value():
+            raise PilotLimitError("PILOT_TARGET_MISMATCH")
+        remaining -= item.quantity
+    if remaining < 0:
+        raise PilotLimitError("PILOT_TARGET_MISMATCH")
+    return remaining if delta > 0 else -remaining
+
+
+def _order(
+    symbol: str, weight: Decimal, exposure: PilotExposureFacts, limits: PilotExecutionLimits,
+) -> OrderIntent | None:
+    quote = exposure.quotes.get(symbol)
+    if (
+        not isinstance(quote, PilotQuote) or quote.symbol != symbol or quote.currency != "USD"
+        or quote.source not in limits.allowed_quote_sources or quote.ask is None
+        or not 0 < quote.bid <= quote.ask or not quote.ask.is_finite()
+    ):
+        raise PilotLimitError("PILOT_QUOTE_INVALID")
+    nav, ask = exposure.nav_usd, quote.ask
+    target = nav * weight // ask
+    delta = _remaining(symbol, target, exposure)
+    if abs(delta) * ask * 10_000 <= nav * limits.no_trade_band_bps:
+        return None
+
+    side = "buy" if delta > 0 else "sell"
+    price = ask if delta > 0 else quote.bid
+    mid = (quote.bid + ask) / 2
+    if abs(price - mid) * 10_000 > mid * limits.max_limit_deviation_bps:
+        raise PilotLimitError("PILOT_LIMIT_DEVIATION")
+    if exact_decimal(float(price), "price") != price:
+        raise PilotLimitError("ORDER_INVALID")
+    return OrderIntent(symbol, side, int(abs(delta)), "limit", float(price), "DAY")
+
+
+def _buy_budget(snapshot: PilotSnapshot, limits: PilotExecutionLimits) -> Decimal:
+    # collect_pilot_facts already reserves working buys, their fees, the
+    # approved cash reserve and one new fee. Respect any tighter availability.
+    working = snapshot.risk.exposure.working
+    committed = sum((item.notional_bound for item in working if item.side == "buy"), _ZERO)
+    gross = snapshot.settled_cash_usd - committed - limits.cash_reserve_usd
+    after_fees = gross - (len(working) + 1) * limits.fee_buffer_usd
+    return min(after_fees, snapshot.available_settled_cash_usd)
+
+
+def _orders(
+    snapshot: PilotSnapshot, limits: PilotExecutionLimits, targets: Mapping[str, Decimal],
+    table: Mapping[str, str],
+) -> tuple[OrderIntent, ...]:
+    exposure = snapshot.risk.exposure
+    symbols = targets.keys() | exposure.holdings.keys() | {item.symbol for item in exposure.working}
+    if not symbols <= limits.allowed_symbols or not symbols <= set(table.values()):
+        raise PilotLimitError("PILOT_SYMBOL_NOT_ALLOWED")
+    if exposure.nav_usd <= 0 or not exposure.reconciled:
+        raise PilotLimitError("PILOT_FACTS_INCOMPLETE")
+    controls = (limits.cash_reserve_usd, limits.fee_buffer_usd, limits.no_trade_band_bps)
+    if not all(isinstance(v, Decimal) and v.is_finite() and v >= 0 for v in controls):
+        raise PilotLimitError("PILOT_APPROVAL_INVALID")
+
+    candidates = []
+    for symbol in sorted(symbols):
+        order = _order(symbol, targets.get(symbol, _ZERO), exposure, limits)
+        if order is not None:
+            candidates.append(order)
+
+    budget = _buy_budget(snapshot, limits)
+    result = []
+    for order in sorted(candidates, key=lambda item: item.side == "buy"):
+        # Never spend sale proceeds or clip an order to fit. The live factory
+        # requires the entire remaining delta, including on its final recheck.
+        if order.side == "buy":
+            cost = order_notional_bound(order, quote=exposure.quotes[order.symbol])
+            if cost > budget:
+                continue
+            budget -= cost
+        result.append(order)
+        budget -= limits.fee_buffer_usd
+    return tuple(result)
+
+
+def build_pilot_planner(
+    read_weights: Callable[[date, CapitalScalingDecision], V2Weights], *, approved_digest: str,
+) -> Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision], PilotPlan]:
+    """Select a static table from the verified approval before reading signals."""
+    if approved_digest == SUBSTITUTION_DIGEST:
+        table = _TABLE
+    elif approved_digest == QQQM_SUBSTITUTION_DIGEST:
+        table = _ALTERNATIVE
+    else:
+        raise PilotLimitError("PILOT_APPROVAL_INVALID")
+
+    def plan(
+        trade_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
+        scaling: CapitalScalingDecision,
+    ) -> PilotPlan:
+        if scaling.state.hold or scaling.lambda_eff is None:
+            return PilotPlan({}, {}, False, ("OD12_NO_NEW_RISK",), ())
+        inputs = read_weights(trade_date, scaling)
+        frozen = _substitute(inputs.full_target_weights, table)
+        targets = _substitute(inputs.effective_target_weights, table)
+        if inputs.is_valid is not True or inputs.reason_codes:
+            return PilotPlan(frozen, targets, inputs.is_valid, inputs.reason_codes, ())
+        if not any(targets.values()):
+            return PilotPlan(frozen, targets, False, ("PILOT_ALL_ZERO_TARGETS",), ())
+        decision = evaluate_pilot_targets(
+            targets=targets, frozen_targets=frozen, is_valid=inputs.is_valid,
+            reason_codes=inputs.reason_codes, target_id=limits.target_id,
+            risk_tier=limits.risk_tier, limits=limits, now=snapshot.risk.exposure.observed_at,
+        )
+        if not decision.allowed:
+            return PilotPlan(frozen, targets, False, decision.reasons, ())
+        orders = _orders(snapshot, limits, targets, table)
+        return PilotPlan(frozen, targets, True, (), orders)
+
+    return plan
