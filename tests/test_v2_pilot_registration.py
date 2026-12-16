@@ -13,13 +13,13 @@ from interactive_brokers_platform.application.v2_pilot_baseline import REVIEW, B
 from interactive_brokers_platform.application.v2_pilot_registration import capture, register
 from interactive_brokers_platform.application.v2_pilot_run_lease import _manager
 from interactive_brokers_platform.application.v2_pilot_wiring_config import REGISTRATION
-from tests.pilot_live_support import Harness
+from tests.pilot_live_support import Harness, initial_signal
 from tests.test_v2_pilot_facts import fill, report, trade
 from tests.test_v2_pilot_wiring import B, env, reason, wire
 
 
 def approve(pilot):
-    text = capture(pilot.runtime)
+    text = capture(pilot.runtime, initial_signal())
     pilot.docs[REGISTRATION] = text
     pilot.runtime = replace(pilot.runtime, registration_sha256=sha256(text.encode()).hexdigest())
     return text
@@ -104,7 +104,7 @@ def test_crash_after_baseline_only_exact_approval_can_resume(monkeypatch):
     saved = load(pilot.ns.baseline_state)
     assert saved[1] == 1 and _cap(pilot) == (None, 0)
     with pytest.raises(ValueError):
-        capture(pilot.runtime)
+        capture(pilot.runtime, initial_signal())
     other = text.replace('"measured_nav_usd":"1000"', '"measured_nav_usd":"999.99"')
     pilot.docs[REGISTRATION] = other
     assert register(replace(pilot.runtime, registration_sha256=sha256(other.encode()).hexdigest())).reasons == (REVIEW,)
@@ -136,7 +136,7 @@ def test_orphan_cap_blocks_before_new_measurement(monkeypatch):
     monkeypatch.setattr(pilot.ib, "reqPositions", read)
     assert register(pilot.runtime).reasons == (REVIEW,)
     with pytest.raises(ValueError):
-        capture(pilot.runtime)
+        capture(pilot.runtime, initial_signal())
     read.assert_not_called()
     assert load(pilot.ns.baseline_state) == (None, 0)
 

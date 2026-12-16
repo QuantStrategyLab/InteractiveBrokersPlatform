@@ -25,7 +25,8 @@ B = "gs://example-synthetic-test/"
 LIVE_ACCOUNT = "U" + "1" * 7
 DOCS = {"pilot-live-cap.v1": CAP.encode(), "pilot-execution-limits.v1": json.dumps(LIMITS).encode()}
 PEER = dict(gateway_session="live-gw", account_id=LIVE_ACCOUNT, trading_switch="live-switch",
-            execution_marker=B + "live/marker", capital_state=B + "live/capital", baseline_state=B + "live/baseline", stop_object="live-stop")
+            execution_marker=B + "live/marker", capital_state=B + "live/capital", baseline_state=B + "live/baseline",
+            signal_state=B + "live/signals", stop_object="live-stop")
 
 
 def _lease(marker, account):
@@ -37,7 +38,8 @@ def env(**over):
         "SERVICE_NAME": "pilot-paper", "STRATEGY_ID": BINDING.strategy_id, "SPEC_DIGEST": BINDING.spec_digest,
         "WRITER_NAMESPACE": "paper-writer", "WRITER_GENERATION": "gen-1",
         "LEASE_STATE": _lease(B + "paper/marker", ACCOUNT),
-        "BASELINE_STATE": B + "paper/baseline", "ACCOUNT_TYPE": "cash", "MAX_OBSERVATION_GAP_SECONDS": "120",
+        "BASELINE_STATE": B + "paper/baseline", "SIGNAL_STATE": B + "paper/signals",
+        "ACCOUNT_TYPE": "cash", "MAX_OBSERVATION_GAP_SECONDS": "120",
         "ACCOUNT_KEY": BINDING.account_key, "TARGET_ID": "test-target", "APPROVAL_ID": "approval-a",
         "RISK_TIER": "BALANCED_COMPOUNDING", "GATEWAY_SESSION": "paper-gw", "ACCOUNT_ID": ACCOUNT,
         "TRADING_SWITCH": "paper-switch", "EXECUTION_MARKER": B + "paper/marker",
@@ -239,9 +241,10 @@ def test_identity_refusals(monkeypatch):
 def live_env():
     peer = {**PEER, "account_id": ACCOUNT, "gateway_session": "paper-gw", "trading_switch": "paper-switch",
             "execution_marker": B + "paper/marker", "capital_state": B + "paper/capital",
-            "baseline_state": B + "paper/baseline", "stop_object": B + "paper/stop"}
+            "baseline_state": B + "paper/baseline", "signal_state": B + "paper/signals", "stop_object": B + "paper/stop"}
     return env(SERVICE_NAME="pilot-live", GATEWAY_SESSION="live-gw", ACCOUNT_ID=LIVE_ACCOUNT, TRADING_SWITCH="live-switch",
-               BASELINE_STATE=B + "live/baseline", WRITER_NAMESPACE="live-writer", LEASE_STATE=_lease(B + "live/marker", LIVE_ACCOUNT),
+               BASELINE_STATE=B + "live/baseline", SIGNAL_STATE=B + "live/signals",
+               WRITER_NAMESPACE="live-writer", LEASE_STATE=_lease(B + "live/marker", LIVE_ACCOUNT),
                EXECUTION_MARKER=B + "live/marker", CAPITAL_STATE=B + "live/capital", STOP_OBJECT="live-stop",
                APPROVAL_PREFIX=B + "live/approvals/", FUSE_URI=B + "live/fuse", HALT_MARKER_URI=B + "live/halt",
                PEER_NAMESPACE_JSON=json.dumps(peer))

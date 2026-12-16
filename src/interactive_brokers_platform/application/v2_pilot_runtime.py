@@ -14,6 +14,8 @@ from quant_platform_kit.common._execution_state_writer_identity import Deploymen
 from quant_platform_kit.common.models import OrderIntent
 from quant_platform_kit.common.runtime_control_client import PilotControlPermit
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
+from quant_platform_kit.risk.broker_heartbeat import evaluate_broker_heartbeat
+from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseSource
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits
@@ -24,10 +26,10 @@ from .ibkr_flex_source import FlexReport
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_coverage import TradeConfirmations
 from .v2_pilot_facts import OrderKeys, PilotSnapshot
-from .v2_pilot_live_outcomes import _WorkingAttempts
+from .v2_pilot_live_outcomes import _REVIEW, _WorkingAttempts
 from .v2_pilot_market import BrokerQuote
 from .v2_pilot_quotes import build_quote_reader
-from .v2_pilot_rehearsal import PaperApproval, PaperIdentity, PilotNamespace
+from .v2_pilot_rehearsal import PaperApproval, PaperIdentity, PilotNamespace, PilotReconciliation
 from .v2_pre_submit_guard import V2PreSubmitGuardConfig, validate_v2_pre_submit_guard_config
 
 
@@ -42,6 +44,7 @@ class PilotPlan:
     is_valid: bool
     reason_codes: tuple[str, ...]
     orders: tuple[OrderIntent, ...]
+    rebalance: bool = True
 
 
 @dataclass(frozen=True, repr=False)
@@ -105,7 +108,8 @@ def _require(ok: bool, reason: str = "PILOT_APPROVAL_INVALID") -> None:
 def _require_pilot_wiring(r: PilotRuntime, ns: PilotNamespace, guard) -> None:
     _require(not validate_v2_pre_submit_guard_config(guard))
     _require(isinstance(r.fuse, PilotFuseSource) and isinstance(ns, PilotNamespace)
-             and ns.baseline_state.startswith("gs://") and all(key and key == key.strip() for key in astuple(ns)))
+             and ns.baseline_state.startswith("gs://") and ns.signal_state.startswith("gs://")
+             and all(key and key == key.strip() for key in astuple(ns)))
     _require(isinstance(r.quote_source, str) and bool(r.quote_source.strip()))
     _require(all(callable(fn) for fn in (
         r.read_document, r.read_identity, r.read_flex, r.read_order_keys, r.read_halt,
@@ -132,3 +136,20 @@ def _require_pilot_mode(r: PilotRuntime, ns: PilotNamespace, guard, config: Pilo
                  and isinstance(approval, PaperApproval) and approval.service_name == guard.service_name
                  and approval.namespace == ns and approval.limits == config.limits
                  and r.live_namespace is not None and ns.isolated_from(r.live_namespace))
+
+
+def require_zero_order_day(r: PilotRuntime, plan: PilotPlan, reconciliation: PilotReconciliation) -> None:
+    cfg = r.guard
+    _require(plan.is_valid and not plan.reason_codes and not plan.targets and not plan.frozen_targets
+             and not plan.orders and reconciliation.orders == "matched", _REVIEW)
+    try:
+        halt = evaluate_central_halt(r.read_halt(), now=r.now(), max_age=cfg.halt_max_age,
+                                     clock_skew=cfg.halt_clock_skew)
+        heartbeat = evaluate_broker_heartbeat(
+            r.read_heartbeats(), required_sources=cfg.required_heartbeat_sources, now=r.now(),
+            max_age=cfg.heartbeat_max_age, max_latency_ms=cfg.heartbeat_max_latency_ms,
+        )
+    except Exception:
+        raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from None
+    _require(not halt.halted, "central_halt")
+    _require(heartbeat.healthy, "broker_heartbeat_failed")
