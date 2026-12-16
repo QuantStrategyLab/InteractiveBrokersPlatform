@@ -13,6 +13,9 @@ import json
 import os
 import re
 
+from quant_platform_kit.common._account_run_lease import lease_uri
+from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity
+from quant_platform_kit.common.execution_state import ExecutionMarkerStore, submission_binding_digest
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 
 from .v2_pilot_rehearsal import PilotNamespace
@@ -28,6 +31,7 @@ SERVICE_MODES = {"pilot-paper": "paper", "pilot-live": "live"}
 APPROVED_DOCUMENTS = ("pilot-live-cap.v1", "pilot-execution-limits.v1")
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
+_WRITER_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 # No empty or dot segments, so one object path has one spelling. The storage
 # consumers strip slashes from the object prefix (QPK _parse_cloud_uri).
@@ -40,6 +44,8 @@ _NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution
 # (field, environment suffix, pattern). Order is the order of reading only.
 _FIELDS = (
     ("service_name", "SERVICE_NAME", _ID), ("strategy_id", "STRATEGY_ID", _ID),
+    ("writer_namespace", "WRITER_NAMESPACE", _WRITER_PART), ("writer_generation", "WRITER_GENERATION", _WRITER_PART),
+    ("lease_state", "LEASE_STATE", _GCS),
     ("spec_digest", "SPEC_DIGEST", _SHA256), ("account_key", "ACCOUNT_KEY", _ID),
     ("target_id", "TARGET_ID", _ID), ("approval_id", "APPROVAL_ID", _ID), ("risk_tier", "RISK_TIER", _ID),
     *((key, key.upper(), _GCS if key in _GCS_NAMESPACE_KEYS else _ID) for key in _NAMESPACE_KEYS),
@@ -79,6 +85,8 @@ class PilotDeployment:
     fuse_spec_digest: str
     fuse_producer_version: str
     halt_marker_uri: str
+    writer_identity: DeploymentWriterIdentity
+    lease_state: str
 
     def __post_init__(self) -> None:
         # Direct construction and dataclasses.replace() both land here and are refused.
@@ -162,6 +170,27 @@ def _check_isolation(env: Mapping[str, str], mode: str, own: list[str], peer: li
         raise PilotWiringError("legacy_namespace_overlap")
 
 
+def _resources(namespace: PilotNamespace) -> list[str]:
+    return [*(getattr(namespace, key) for key in _NAMESPACE_KEYS), namespace.capital_state + ".initialized"]
+
+
+def _check_resources(env: Mapping[str, str], raw: Mapping[str, str], mode: str,
+                     namespace: PilotNamespace, peer: PilotNamespace) -> None:
+    own = _resources(namespace) + [raw[key] for key in (
+        "approval_prefix", "fuse_uri", "halt_marker_uri", "writer_namespace", "writer_generation",
+    )]
+    other = _resources(peer)
+    _check_isolation(env, mode, own, other)
+    # QPK stores exactly one lease below the account journal prefix. Only this
+    # parent/child pair can overlap. A different object would split exclusion.
+    own.remove(namespace.execution_marker)
+    _check_isolation(env, mode, [*own, raw["lease_state"]], other)
+    store = ExecutionMarkerStore(local_dir=None, cloud_prefix_uri=namespace.execution_marker)
+    root = "v1/" + submission_binding_digest({"broker": "ibkr", "account_id": namespace.account_id})
+    if raw["lease_state"] != lease_uri(store, root):
+        raise PilotWiringError("lease_binding_mismatch", PREFIX + "LEASE_STATE")
+
+
 def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment:
     """Parse the whole wiring configuration or raise ``PilotWiringError``."""
     env = os.environ if environ is None else environ
@@ -177,11 +206,10 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
     prefix = raw["approval_prefix"]
     if not prefix.endswith("/"):
         raise PilotWiringError("malformed", PREFIX + "APPROVAL_PREFIX")
-    for suffix, key in (("FUSE_URI", "fuse_uri"), ("HALT_MARKER_URI", "halt_marker_uri")):
+    for suffix, key in (("FUSE_URI", "fuse_uri"), ("HALT_MARKER_URI", "halt_marker_uri"), ("LEASE_STATE", "lease_state")):
         if raw[key].endswith("/"):
             raise PilotWiringError("malformed", PREFIX + suffix)
-    own = [*(getattr(namespace, key) for key in _NAMESPACE_KEYS), prefix, raw["fuse_uri"], raw["halt_marker_uri"]]
-    _check_isolation(env, mode, own, [getattr(peer, key) for key in _NAMESPACE_KEYS])
+    _check_resources(env, raw, mode, namespace, peer)
     token = _BUILDING.set(True)
     try:
         return _build(raw, mode, namespace, peer)
@@ -196,4 +224,6 @@ def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: P
         raw["target_id"], raw["approval_id"], raw["risk_tier"], namespace, peer, prefix,
         tuple(zip(APPROVED_DOCUMENTS, (raw["cap_sha256"], raw["limits_sha256"]), strict=True)),
         raw["fuse_uri"], raw["fuse_spec_digest"], raw["fuse_producer_version"], raw["halt_marker_uri"],
+        DeploymentWriterIdentity(raw["writer_namespace"], raw["service_name"], raw["writer_generation"]),
+        raw["lease_state"],
     )

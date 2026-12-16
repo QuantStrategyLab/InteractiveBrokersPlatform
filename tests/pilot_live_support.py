@@ -7,10 +7,13 @@ from decimal import Decimal
 from functools import cache
 from importlib.metadata import version
 from io import BytesIO
+from threading import RLock
 from types import SimpleNamespace
 
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common import session_guarded_execution_port as sessions
+from quant_platform_kit.common._account_run_lease import lease_uri
+from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity, initialize_writer_ownership
 from quant_platform_kit.common.execution_state import (
     AccountSubmissionSession,
     ExecutionMarkerStore,
@@ -54,6 +57,23 @@ cached_session = cache(sessions.resolve_market_session)
 
 
 class Objects(dict):
+    def __init__(self):
+        super().__init__()
+        self.lock = RLock()
+        self.versions = {}
+
+    def read_text_versioned(self, key):
+        with self.lock:
+            return self[key], str(self.versions[key])
+
+    def write_text_if_version(self, key, value, version, content_type):
+        with self.lock:
+            if key not in self or str(self.versions[key]) != version:
+                return False
+            self[key] = value
+            self.versions[key] += 1
+            return True
+
     def list(self, prefix):
         return [key for key in self if key.startswith(prefix)]
 
@@ -64,10 +84,12 @@ class Objects(dict):
         return self[key]
 
     def create_text(self, key, value, content_type):
-        if key in self:
-            return False
-        self[key] = value
-        return True
+        with self.lock:
+            if key in self:
+                return False
+            self[key] = value
+            self.versions[key] = self.versions.get(key, 0) + 1
+            return True
 
 
 class TradingIB(FakeIB):
@@ -129,7 +151,10 @@ class Harness:
                                      PILOT_STATE_URI, mode + "-stop")
         self.target = "ibkr/synthetic"
         self.tier = LIMITS["risk_tier"]
-        self.identity = PaperIdentity(ns, BINDING.account_key, self.target, mode, mode, not paper, not paper)
+        self.identity = PaperIdentity(ns, BINDING.account_key, self.target, mode, mode, not paper, not paper, ib)
+        self._configure(paper, mode, account, ns, ib)
+
+    def _configure(self, paper, mode, account, ns, ib):
         calendar = version("pandas_market_calendars")
         fuse_uri = "gs://example-synthetic-test/" + mode + "/fuse"
         limits = LIMITS | dict(target_id=self.target, calendar_version=calendar, fuse_source=fuse_uri)
@@ -160,13 +185,21 @@ class Harness:
         weights = {"QLD": Decimal("0.1")}
         self.plan = PilotPlan(weights, weights, True, (), (self.order,))
         flex = report()
+        writer = DeploymentWriterIdentity(mode + "-writer", "pilot-" + mode, "gen-1")
+        store = ExecutionMarkerStore(local_dir=None, cloud_prefix_uri=ns.execution_marker)
+        setup = AccountSubmissionSession(
+            store, broker="ibkr", account_id=account, owner_id=BINDING.strategy_id, profile=BINDING.strategy_id,
+            intent_id="a" * 64, release_id="b" * 64, writer_identity=writer,
+        )
+        initialize_writer_ownership(setup)
         self.runtime = PilotRuntime(
+            writer_identity=writer, lease_state=lease_uri(store, setup.account_root),
             guard=V2PreSubmitGuardConfig("paper" if paper else "pilot_live", "pilot-" + mode, account,
                                          pilot_live_enabled=not paper, paper_enabled=paper),
             namespace=ns, binding=BINDING, accounts_by_key={BINDING.account_key: account},
             target_id=self.target, approval_id=LIMITS["approval_id"], risk_tier=self.tier,
             release=dict(attestation_state="self_attested", release_id="test", strategy_release={"version": "test"}),
-            read_document=self.docs.__getitem__, ib=ib, read_identity=lambda: self.identity,
+            read_document=self.docs.__getitem__, ib=ib, read_identity=lambda: replace(self.identity, broker=self.ib),
             baseline=replace(PRIOR, account_id=account),
             read_flex=lambda: replace(flex, content=flex.content.replace(ACCOUNT.encode(), account.encode())),
             read_order_keys=dict, read_quote=lambda _: self.quote, read_halt=lambda: self.halt,
@@ -209,7 +242,7 @@ class Harness:
         cycle = build_pilot_cycle(self.runtime)
         session = AccountSubmissionSession(
             cycle.store, broker="ibkr", account_id=self.ns.account_id, owner_id=BINDING.strategy_id,
-            profile=BINDING.strategy_id, intent_id="a" * 64, release_id=cycle.release_id,
+            profile=BINDING.strategy_id, intent_id="a" * 64, release_id=cycle.release_id, writer_identity=self.runtime.writer_identity,
         )
         self.risk = PilotReservationGuard(
             session=session, limits=cycle.limits, load_record=lambda: CAP, state_store=cycle.cap,
