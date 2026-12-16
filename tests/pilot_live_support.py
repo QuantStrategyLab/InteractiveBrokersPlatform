@@ -1,6 +1,7 @@
 """Shared synthetic harness for pilot live and rehearsal tests."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -130,7 +131,6 @@ class TradingIB(FakeIB):
 
     def qualifyContracts(self, contract):
         self.qualified += 1
-        contract.conId = 1
         self.confirmed_contract = contract
         self.on_qualify()
         return [contract]
@@ -150,8 +150,13 @@ class TradingIB(FakeIB):
 
 
 class Harness:
-    def __init__(self, monkeypatch, *, paper=False):
+    def __init__(self, monkeypatch, *, paper=False, streaming=False):
         self.objects = Objects()
+        if not streaming:
+            monkeypatch.setattr(
+                PilotRuntime, "open_quotes",
+                lambda runtime, limits: nullcontext(lambda symbol: replace(self.quote, symbol=symbol)),
+            )
         monkeypatch.setattr(sessions, "resolve_market_session", cached_session)
         monkeypatch.setattr("interactive_brokers_platform.application.v2_pilot_market.resolve_market_session",
                             cached_session)
@@ -216,8 +221,8 @@ class Harness:
             read_document=self.docs.__getitem__, ib=ib, read_identity=lambda: replace(self.identity, broker=self.ib),
             registration_sha256="c" * 64,
             read_flex=lambda: replace(flex, content=flex.content.replace(ACCOUNT.encode(), account.encode())),
-            read_trade_confirmations=ib.confirmations, read_order_keys=dict, read_quote=lambda _: self.quote, read_halt=lambda: self.halt,
-            read_heartbeats=lambda: self.heartbeats, read_scaling=_normal_decision, plan=lambda *_: self.plan,
+            read_trade_confirmations=ib.confirmations, read_order_keys=dict, quote_source="feed", read_halt=lambda: self.halt,
+            read_heartbeats=lambda: self.heartbeats, build_scaling_reader=lambda: _normal_decision, plan=lambda *_: self.plan,
             fuse=PilotFuseSource(fuse_uri, lambda *_: json.dumps(self.fuse).encode(), "test-spec",
                                  calendar, "test-producer", "regular", 120),
             max_observation_gap=timedelta(minutes=2), now=lambda: sessions.datetime.fromisoformat(ib.now.isoformat()), monotonic=lambda: ib.now.timestamp(),

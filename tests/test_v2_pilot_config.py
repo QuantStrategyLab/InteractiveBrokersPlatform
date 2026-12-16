@@ -6,7 +6,7 @@ from decimal import Decimal
 import json
 
 import pytest
-from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
+from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, substitution_digest
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding, parse_pilot_cap_record
 from quant_platform_kit.risk.v2_policy import load_v2_policy
 
@@ -24,7 +24,16 @@ CAP = json.dumps({
     **COMMON, "schema_version": "pilot-live-cap.v1", "signed_by": "owner",
     "steps": [{"step": 1, "max_capital": "1000", "max_loss": "50"}],
 })
+TABLE = {
+    "SHY": "SHY", "QLD": "QLD", "QQQ": "QNDX", "GLD": "GLDM",
+    "SPY": "SPYM", "IEF": "IEF", "XLK": "XLK", "SCHD": "SCHD",
+}
+PRODUCTS = {
+    "substitution_table": TABLE, "substitution_digest": substitution_digest(TABLE),
+    "execution_universe": {"QLD": {"signal_symbol": "QLD", "con_id": 123, "primary_exchange": "TEST"}},
+}
 LIMITS = {
+    **PRODUCTS,
     **COMMON, "schema_version": "pilot-execution-limits.v1", "stage": "A",
     "strategy_version": SPEC.spec["spec_version"], "target_id": "test-target",
     "approval_id": "approval-a", "cap_record_digest": parse_pilot_cap_record(CAP).digest,

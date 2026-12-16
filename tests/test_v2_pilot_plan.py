@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 from quant_platform_kit.risk.capital_scaling import RiskAction
 from quant_platform_kit.risk.pilot_execution_limits import (
-    PilotLimitError, PilotQuote, PilotReservation,
+    PilotLimitError, PilotQuote, PilotReservation, substitution_digest,
 )
 
 from interactive_brokers_platform.application.v2_pilot_plan import (
@@ -17,19 +17,14 @@ from interactive_brokers_platform.application.v2_pilot_plan import (
     V2Weights,
     build_pilot_planner,
     build_scaling_reader,
-    substitution_digest,
 )
 from tests.pilot_live_support import Harness
-from tests.test_v2_pilot_config import BINDING, NOW, config
+from tests.test_v2_pilot_config import BINDING, NOW, TABLE, config
 from tests.test_v2_pilot_facts import DAY, FakeIB, collect
 from tests.test_v2_pre_submit_guard import (
     _normal_decision, _no_new_risk_decision, _pause_decision, _yellow_decision,
 )
 
-TABLE = {
-    "SHY": "SHY", "QLD": "QLD", "QQQ": "QNDX", "GLD": "GLDM",
-    "SPY": "SPYM", "IEF": "IEF", "XLK": "XLK", "SCHD": "SCHD",
-}
 SYMBOLS = frozenset(TABLE.values())
 LIMITS = replace(config().limits, allowed_symbols=SYMBOLS)
 SCALING = _normal_decision()
@@ -53,7 +48,7 @@ def _snapshot(*, holdings=None, working=(), settled="990", available="987", quot
 
 def _plan(weights, *, frozen=None, limits=LIMITS, snapshot=None, scaling=SCALING):
     inputs = V2Weights(weights if frozen is None else frozen, weights, True, ())
-    planner = build_pilot_planner(lambda *_: inputs, approved_digest=SUBSTITUTION_DIGEST)
+    planner = build_pilot_planner(lambda *_: inputs)
     return planner(DAY, snapshot or _snapshot(), limits, scaling)
 
 
@@ -63,7 +58,7 @@ def test_multisymbol_substitution_exact_floor_sells_first_and_no_double_scaling(
     weights["QQQ"] = 0.1199
     port = Mock(return_value=V2Weights(frozen, weights, True, ()))
     snapshot = _snapshot(holdings={"QNDX": D(13), "XLK": D(7), "GLDM": D(2)})
-    planner = build_pilot_planner(port, approved_digest=SUBSTITUTION_DIGEST)
+    planner = build_pilot_planner(port)
     plan = planner(DAY, snapshot, LIMITS, SCALING)
     port.assert_called_once_with(DAY, SCALING)
     assert plan.is_valid and not plan.reason_codes
@@ -92,8 +87,8 @@ def test_real_factory_checks_exact_quantity_on_initial_and_final_pass(monkeypatc
     weights = V2Weights({"QLD": 0.12}, {"QLD": 0.1}, True, ())
     harness.runtime = replace(
         harness.runtime,
-        plan=build_pilot_planner(lambda *_: weights, approved_digest=SUBSTITUTION_DIGEST),
-        read_scaling=build_scaling_reader(lambda: _row(SCALING)),
+        plan=build_pilot_planner(lambda *_: weights),
+        build_scaling_reader=lambda: build_scaling_reader(lambda: _row(SCALING)),
     )
     receipt = harness.run()
     assert receipt.status == "completed", receipt.reasons
@@ -108,7 +103,19 @@ def test_entire_table_digest_is_stable_and_approval_is_required():
     assert QQQM_SUBSTITUTION_DIGEST != SUBSTITUTION_DIGEST
     for unapproved in ("", "a" * 64, substitution_digest(TABLE | {"GLD": "GLD"})):
         with pytest.raises(PilotLimitError, match="APPROVAL"):
-            build_pilot_planner(Mock(), approved_digest=unapproved)
+            build_pilot_planner(Mock())(DAY, _snapshot(), replace(LIMITS, substitution_digest=unapproved), SCALING)
+
+
+@pytest.mark.parametrize("change", [
+    {"substitution_digest": QQQM_SUBSTITUTION_DIGEST},
+    {"substitution_table": TABLE | {"QQQ": "QQQM"}},
+    {"substitution_table": {"QLD": "QLD"}},
+])
+def test_table_and_digest_must_both_match_before_signals(change):
+    signals = Mock()
+    with pytest.raises(PilotLimitError, match="APPROVAL"):
+        build_pilot_planner(signals)(DAY, _snapshot(), replace(LIMITS, **change), SCALING)
+    signals.assert_not_called()
 
 
 def test_qqqm_only_by_approval_and_never_by_price_or_symbol_availability():
@@ -116,8 +123,10 @@ def test_qqqm_only_by_approval_and_never_by_price_or_symbol_availability():
     limits = replace(LIMITS, allowed_symbols=frozenset({"QQQM"}))
     snapshot = _snapshot(quotes={"QQQM": quote})
     inputs = V2Weights({"QQQ": 0.1}, {"QQQ": 0.1}, True, ())
-    planner = build_pilot_planner(lambda *_: inputs, approved_digest=QQQM_SUBSTITUTION_DIGEST)
-    plan = planner(DAY, snapshot, limits, SCALING)
+    planner = build_pilot_planner(lambda *_: inputs)
+    approved = replace(limits, substitution_table=TABLE | {"QQQ": "QQQM"},
+                       substitution_digest=QQQM_SUBSTITUTION_DIGEST)
+    plan = planner(DAY, snapshot, approved, SCALING)
     assert plan.targets == {"QQQM": D("0.1")}
     assert [(o.symbol, o.quantity) for o in plan.orders] == [("QQQM", 4)]
     blocked = _plan({"QQQ": 0.1}, snapshot=snapshot, limits=limits)
@@ -147,7 +156,7 @@ def test_zero_is_no_trade_even_with_holdings(weights):
 
 def test_invalid_signal_preserves_original_reasons_and_never_proposes_orders():
     inputs = V2Weights({"SHY": 1}, {"SHY": 1}, False, ("SIGNAL_INVALID",))
-    plan = build_pilot_planner(Mock(return_value=inputs), approved_digest=SUBSTITUTION_DIGEST)
+    plan = build_pilot_planner(Mock(return_value=inputs))
     result = plan(DAY, _snapshot(), LIMITS, SCALING)
     assert not result.is_valid and not result.orders and result.reason_codes == inputs.reason_codes
 
@@ -270,3 +279,42 @@ def test_hold_or_no_lambda_never_produces_orders():
     for scaling in (_no_new_risk_decision(), replace(_no_new_risk_decision(), action=RiskAction.NORMAL)):
         plan = _plan({"QQQ": 0.1}, scaling=scaling)
         assert plan.reason_codes == ("OD12_NO_NEW_RISK",) and not plan.orders
+
+
+def test_factory_uses_one_scaling_reader_for_plan_guard_and_final(monkeypatch):
+    from interactive_brokers_platform.application import v2_pilot_live_factory as factory
+
+    harness = Harness(monkeypatch)
+    harness.initialize()
+    state = Mock(return_value=_row(SCALING))
+    readers = []
+    seen = []
+
+    def build():
+        read = build_scaling_reader(state)
+        readers.append(read)
+        return read
+
+    def plan(day, snapshot, limits, scaling):
+        seen.append(scaling)
+        return harness.plan
+
+    original = factory._PilotCycle._final
+
+    def final(cycle, order):
+        assert cycle.read_scaling is cycle.port._load_capital_scaling_decision is readers[1]
+        assert cycle.scaling is seen[1] is readers[1]()
+        original(cycle, order)
+
+    monkeypatch.setattr(factory._PilotCycle, "_final", final)
+    harness.runtime = replace(harness.runtime, build_scaling_reader=build, plan=plan)
+    order_plan = harness.plan
+    harness.plan = replace(order_plan, orders=())
+    assert harness.run().status == "completed" and not harness.ib.writes
+    state.assert_called_once_with()
+    assert len(readers) == 1 and seen[0] is readers[0]()
+    harness.plan = order_plan
+    assert harness.run().status == "completed" and len(harness.ib.writes) == 1
+    assert len(readers) == state.call_count == 2 and readers[1] is not readers[0]
+    assert harness.run().reasons == ("PILOT_RECONCILIATION_REQUIRED",)
+    assert len(readers) == state.call_count == 2

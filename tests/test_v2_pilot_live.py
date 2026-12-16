@@ -54,6 +54,7 @@ def test_single_bound_submission(live):
     assert live.ib.qualified == 1 and live.reads == 2
     [(contract, order)] = live.ib.writes
     assert contract is live.ib.confirmed_contract
+    assert (contract.conId, contract.primaryExchange) == (123, "TEST")
     assert type(order.totalQuantity) is int and type(order.lmtPrice) is float
     assert (contract.symbol, contract.secType, contract.currency) == ("QLD", "STK", "USD")
     assert (order.action, order.account, order.orderType, order.tif, order.totalQuantity, order.lmtPrice,
@@ -178,7 +179,7 @@ def test_clock_moves_during_control_read(live):
 
 
 @pytest.mark.parametrize("field", [
-    "read_quote", "read_heartbeats", "read_halt", "read_document", "read_flex", "plan", "read_scaling",
+    "quote_source", "read_heartbeats", "read_halt", "read_document", "read_flex", "plan", "build_scaling_reader",
     "read_order_keys", "read_identity", "control_env", "now", "ib", "fuse", "namespace", "release",
 ])
 def test_missing_component_cannot_build(live, field):
@@ -292,7 +293,7 @@ def test_sell_rechecks_the_reserved_ask_bound(live, move):
 def test_drawdown_stop_during_qualification(live):
     from tests.test_v2_pre_submit_guard import _no_new_risk_decision
 
-    live.runtime = replace(live.runtime, read_scaling=lambda: (
+    live.runtime = replace(live.runtime, build_scaling_reader=lambda: lambda: (
         _no_new_risk_decision() if live.ib.qualified else _normal_decision()
     ))
     assert live.run().reasons == ("OD12_NO_NEW_RISK",)
@@ -314,7 +315,7 @@ def test_loss_observed_before_planning_survives_rebound(live, fault):
 
     runtime, plan = live.runtime, live.plan
     if fault == "scaling":
-        live.runtime = replace(runtime, read_scaling=_no_new_risk_decision)
+        live.runtime = replace(runtime, build_scaling_reader=lambda: _no_new_risk_decision)
     else:
         live.plan = PilotPlan({}, {}, False, ("INVALID",), ())
     live.ib.values["NetLiquidation"].value = "940"
@@ -333,7 +334,7 @@ def test_loss_observed_before_planning_survives_rebound(live, fault):
 def test_disputed_evidence_persists_before_scaling(live):
     from tests.test_v2_pre_submit_guard import _no_new_risk_decision
 
-    live.runtime = replace(live.runtime, read_scaling=_no_new_risk_decision)
+    live.runtime = replace(live.runtime, build_scaling_reader=lambda: _no_new_risk_decision)
     live.ib.values["TotalCashValue"].value = "990"
     assert "PILOT_LOSS_EVIDENCE_STOP" in live.run().reasons
     assert live.risk.read_state().loss_evidence_stopped_at and not live.ib.writes
@@ -407,15 +408,22 @@ def test_final_calendar_delay_expires_health_without_reread(live, monkeypatch, r
     assert not live.ib.writes
 
 
-@pytest.mark.parametrize("fault", ["empty", "timeout", "wrong_symbol"])
+@pytest.mark.parametrize("fault", ["empty", "timeout", "wrong_symbol", "wrong_id", "exchange", "two", "currency", "type"])
 def test_failed_qualification_takes_no_reservation_or_grant(live, fault):
     def fail(contract):
         if fault == "timeout":
             raise TimeoutError()
-        if fault == "wrong_symbol":
-            contract.symbol, contract.conId = "SHY", 1
-            return [contract]
-        return []
+        if fault == "empty":
+            return []
+        if fault == "two":
+            return [contract, contract]
+        field, value = {
+            "wrong_symbol": ("symbol", "SHY"), "wrong_id": ("conId", 124),
+            "exchange": ("primaryExchange", "OTHER"), "currency": ("currency", "HKD"),
+            "type": ("secType", "OPT"),
+        }[fault]
+        setattr(contract, field, value)
+        return [contract]
 
     live.ib.qualifyContracts = fail
     assert live.run().reasons == ("PILOT_CONTRACT_INVALID",)
@@ -441,3 +449,28 @@ def test_limit_not_representable_by_adapter_is_rejected_before_claim(live):
     assert live.run().reasons == ("ORDER_INVALID",)
     assert not live.risk.read_state().pending and not live.risk.session.read_state()["attempts"]
     assert not live.ib.qualified and not live.ib.writes
+
+
+def test_pin_mutated_after_qualification_refuses_before_place(live):
+    def mutate():
+        if live.reads == 2:
+            live.ib.confirmed_contract.conId = 124
+
+    live.on_control = mutate
+    assert live.run().reasons == ("PILOT_CONTRACT_INVALID",)
+    assert not live.ib.writes
+
+
+def test_zero_reason_precedes_target_evaluation_and_claim(live, monkeypatch):
+    from interactive_brokers_platform.application import v2_pilot_live_factory as factory
+
+    reasons = ("OTHER", "PILOT_ALL_ZERO_TARGETS")
+    live.plan = replace(live.plan, reason_codes=reasons)
+    with monkeypatch.context() as patch:
+        patch.setattr(factory, "evaluate_pilot_targets", lambda **kw: pytest.fail("evaluated zero targets"))
+        receipt = live.run()
+    assert receipt.reasons == reasons and receipt.evidence.alerts == reasons
+    assert receipt.evidence.planned == receipt.evidence.reserved == receipt.evidence.submitted == 0
+    assert not live.ib.qualified and not live.ib.writes and not live.risk.session.read_state()["attempts"]
+    live.plan = replace(live.plan, reason_codes=())
+    assert live.run().status == "completed" and len(live.ib.writes) == 1

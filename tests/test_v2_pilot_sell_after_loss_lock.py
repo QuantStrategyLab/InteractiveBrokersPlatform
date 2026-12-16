@@ -86,18 +86,18 @@ def test_unlocked_plan_submits_buy_first_and_stops_while_it_is_working(monkeypat
 
     live = Harness(monkeypatch)
     limits = json.loads(live.docs["pilot-execution-limits.v1"])
-    limits["allowed_symbols"].append("QQQ")
-    limits["max_position_usd_by_symbol"]["QQQ"] = "300"
-    limits["nominal_caps"]["QQQ"] = 0.3
-    limits["product_leverage_factors"]["QQQ"] = 1
+    limits["allowed_symbols"].append("QNDX")
+    limits["max_position_usd_by_symbol"]["QNDX"] = "300"
+    limits["nominal_caps"]["QNDX"] = 0.3
+    limits["product_leverage_factors"]["QNDX"] = 1
+    limits["execution_universe"]["QNDX"] = dict(signal_symbol="QQQ", con_id=124, primary_exchange="TEST")
     limits["max_positions"] = 2
     live.docs["pilot-execution-limits.v1"] = json.dumps(limits)
-    live.runtime = replace(live.runtime, read_quote=lambda symbol: replace(live.quote, symbol=symbol))
     live.initialize()
     live.runtime = replace(live.runtime, read_order_keys=lambda: {
         (21, 1, 7): p.order.order_key for p in live.risk.read_state().pending})
-    _hold(live, 4, replace(live.order, symbol="QQQ", quantity=1), _sell())
-    weights = {"QLD": Decimal("0.11"), "QQQ": Decimal("0.06")}
+    _hold(live, 4, replace(live.order, symbol="QNDX", quantity=1), _sell())
+    weights = {"QLD": Decimal("0.11"), "QNDX": Decimal("0.06")}
     live.plan = replace(live.plan, frozen_targets=weights, targets=weights)
     place = live.ib.placeOrder
 
@@ -111,7 +111,7 @@ def test_unlocked_plan_submits_buy_first_and_stops_while_it_is_working(monkeypat
     live.ib.placeOrder = working
     receipt = live.run()
     assert receipt.reasons == ("PILOT_WORKING_ORDER_OPEN",)
-    assert [(o.action, c.symbol, o.totalQuantity) for c, o in live.ib.writes] == [("BUY", "QQQ", 1)]
+    assert [(o.action, c.symbol, o.totalQuantity) for c, o in live.ib.writes] == [("BUY", "QNDX", 1)]
 
 
 @pytest.mark.parametrize("kind", LOCKS)
