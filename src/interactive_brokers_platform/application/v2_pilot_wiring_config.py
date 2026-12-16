@@ -9,13 +9,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-import json
+from datetime import timedelta
 import os
 import re
 
+from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common._account_run_lease import lease_uri
 from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity
 from quant_platform_kit.common.execution_state import ExecutionMarkerStore, submission_binding_digest
+from quant_platform_kit.common.jsonio import strict_json_loads
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 
 from .v2_pilot_rehearsal import PilotNamespace
@@ -28,7 +30,8 @@ LEGACY_PAPER_URIS = (
     "IBKR_V2_PAPER_STATE_GCS_URI", "IBKR_V2_PAPER_CLAIM_GCS_PREFIX", "IBKR_V2_PAPER_HALT_MARKER_GCS_URI",
 )
 SERVICE_MODES = {"pilot-paper": "paper", "pilot-live": "live"}
-APPROVED_DOCUMENTS = ("pilot-live-cap.v1", "pilot-execution-limits.v1")
+REGISTRATION = "pilot-baseline-registration.v1"
+APPROVED_DOCUMENTS = ("pilot-live-cap.v1", "pilot-execution-limits.v1", REGISTRATION)
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _WRITER_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -38,14 +41,15 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _GS_SCHEME = "gs://"
 _GCS = re.compile(re.escape(_GS_SCHEME) + r"[a-z0-9][a-z0-9._-]*(?:/(?![.]{1,2}(?:/|$))[A-Za-z0-9._-]+)+/?")
 # Resources the storage consumers read as gs:// objects; the rest are opaque names.
-_GCS_NAMESPACE_KEYS = frozenset({"execution_marker", "capital_state"})
+_GCS_NAMESPACE_KEYS = frozenset({"execution_marker", "capital_state", "baseline_state"})
 _ACCOUNT = {"paper": re.compile(r"DU[0-9]+"), "live": re.compile(r"[UFI][0-9]+")}
-_NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution_marker", "capital_state", "stop_object")
+_NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution_marker", "capital_state", "stop_object", "baseline_state")
 # (field, environment suffix, pattern). Order is the order of reading only.
 _FIELDS = (
     ("service_name", "SERVICE_NAME", _ID), ("strategy_id", "STRATEGY_ID", _ID),
     ("writer_namespace", "WRITER_NAMESPACE", _WRITER_PART), ("writer_generation", "WRITER_GENERATION", _WRITER_PART),
-    ("lease_state", "LEASE_STATE", _GCS),
+    ("lease_state", "LEASE_STATE", _GCS), ("account_type", "ACCOUNT_TYPE", re.compile("cash")),
+    ("gap", "MAX_OBSERVATION_GAP_SECONDS", re.compile(r"[1-9][0-9]{0,12}")),
     ("spec_digest", "SPEC_DIGEST", _SHA256), ("account_key", "ACCOUNT_KEY", _ID),
     ("target_id", "TARGET_ID", _ID), ("approval_id", "APPROVAL_ID", _ID), ("risk_tier", "RISK_TIER", _ID),
     *((key, key.upper(), _GCS if key in _GCS_NAMESPACE_KEYS else _ID) for key in _NAMESPACE_KEYS),
@@ -54,7 +58,7 @@ _FIELDS = (
     ("fuse_spec_digest", "FUSE_SPEC_DIGEST", _ID), ("fuse_producer_version", "FUSE_PRODUCER_VERSION", _ID),
     ("halt_marker_uri", "HALT_MARKER_URI", _GCS), ("peer_namespace", "PEER_NAMESPACE_JSON", None),
 )
-ENV_NAMES = frozenset(PREFIX + suffix for _, suffix, _ in _FIELDS) | _ROUTE_SWITCHES
+ENV_NAMES = frozenset(PREFIX + suffix for _, suffix, _ in _FIELDS) | _ROUTE_SWITCHES | {PREFIX + "REGISTRATION_SHA256"}
 _BUILDING: ContextVar[bool] = ContextVar("pilot_deployment_building", default=False)
 
 
@@ -87,11 +91,21 @@ class PilotDeployment:
     halt_marker_uri: str
     writer_identity: DeploymentWriterIdentity
     lease_state: str
+    max_observation_gap: timedelta
+    registration_sha256: str | None
 
     def __post_init__(self) -> None:
         # Direct construction and dataclasses.replace() both land here and are refused.
         if not _BUILDING.get():
             raise PilotWiringError("deployment_config_required")
+
+
+def _valid_gcs(uri: str) -> bool:
+    try:
+        GcsPilotCapStateStore._parse_uri(uri.removesuffix("/"))
+    except ValueError:
+        return False
+    return bool(_GCS.fullmatch(uri))
 
 
 def _read(env: Mapping[str, str], suffix: str, pattern: re.Pattern[str] | None) -> str:
@@ -101,6 +115,8 @@ def _read(env: Mapping[str, str], suffix: str, pattern: re.Pattern[str] | None) 
         raise PilotWiringError("missing", name)
     if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
         raise PilotWiringError("blank", name)
+    if pattern is _GCS and not _valid_gcs(raw):
+        raise PilotWiringError("malformed", name)
     if pattern is not None and not pattern.fullmatch(raw):
         raise PilotWiringError("malformed", name)
     return raw
@@ -108,7 +124,7 @@ def _read(env: Mapping[str, str], suffix: str, pattern: re.Pattern[str] | None) 
 
 def _valid_namespace_value(key: str, value: object) -> bool:
     return (
-        isinstance(value, str) and bool((_GCS if key in _GCS_NAMESPACE_KEYS else _ID).fullmatch(value))
+        isinstance(value, str) and (_valid_gcs(value) if key in _GCS_NAMESPACE_KEYS else bool(_ID.fullmatch(value)))
         and "//" not in value.removeprefix("gs://") and not value.endswith("/")
     )
 
@@ -131,7 +147,7 @@ def _namespace(values: Mapping[str, str], mode: str, name: str | None = None) ->
 def _peer(text: str, mode: str) -> PilotNamespace:
     name = PREFIX + "PEER_NAMESPACE_JSON"
     try:
-        values = json.loads(text)
+        values = strict_json_loads(text)
     except ValueError:
         raise PilotWiringError("malformed", name) from None
     if not isinstance(values, dict):
@@ -198,6 +214,8 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
     if unexpected:
         raise PilotWiringError("unexpected_variable", unexpected[0])
     raw = {name: _read(env, suffix, pattern) for name, suffix, pattern in _FIELDS}
+    if PREFIX + "REGISTRATION_SHA256" in env:
+        raw["registration"] = _read(env, "REGISTRATION_SHA256", _SHA256)
     mode = SERVICE_MODES.get(raw["service_name"])
     if mode is None:
         raise PilotWiringError("service_name_invalid", PREFIX + "SERVICE_NAME")
@@ -219,11 +237,14 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
 
 def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: PilotNamespace) -> PilotDeployment:
     prefix = raw["approval_prefix"]
+    pins = [("pilot-live-cap.v1", raw["cap_sha256"]), ("pilot-execution-limits.v1", raw["limits_sha256"])]
+    if "registration" in raw:
+        pins.append((REGISTRATION, raw["registration"]))
     return PilotDeployment(
         mode, raw["service_name"], PilotCapBinding(raw["strategy_id"], raw["spec_digest"], "ibkr", raw["account_key"]),
         raw["target_id"], raw["approval_id"], raw["risk_tier"], namespace, peer, prefix,
-        tuple(zip(APPROVED_DOCUMENTS, (raw["cap_sha256"], raw["limits_sha256"]), strict=True)),
+        tuple(pins),
         raw["fuse_uri"], raw["fuse_spec_digest"], raw["fuse_producer_version"], raw["halt_marker_uri"],
         DeploymentWriterIdentity(raw["writer_namespace"], raw["service_name"], raw["writer_generation"]),
-        raw["lease_state"],
+        raw["lease_state"], timedelta(seconds=int(raw["gap"])), raw.get("registration"),
     )

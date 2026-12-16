@@ -33,8 +33,8 @@ from interactive_brokers_platform.application.v2_pilot_rehearsal import (
 from interactive_brokers_platform.application.v2_pre_submit_guard import V2PreSubmitGuardConfig
 
 NOW = datetime(2026, 12, 8, 15, tzinfo=timezone.utc)
-PAPER = PilotNamespace("paper-session", "DU0000", "paper-switch", "markers", "cap", "paper-stop")
-LIVE = PilotNamespace("other-session", "other-account", "other-switch", "other-marker", "other-cap", "other-stop")
+PAPER = PilotNamespace("paper-session", "DU0000", "paper-switch", "markers", "cap", "paper-stop", "paper-baseline")
+LIVE = PilotNamespace("other-session", "other-account", "other-switch", "other-marker", "other-cap", "other-stop", "other-baseline")
 CONFIG = V2PreSubmitGuardConfig("paper", "pilot-paper", PAPER.account_id, paper_enabled=True)
 ORDER = OrderIntent("QLD", "buy", 2, "limit", 50, "DAY", PAPER.account_id)
 SPEC = load_v2_policy()

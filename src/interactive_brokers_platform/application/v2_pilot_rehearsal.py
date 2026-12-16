@@ -26,6 +26,7 @@ class PilotNamespace:
     execution_marker: str
     capital_state: str
     stop_object: str
+    baseline_state: str
 
     def __post_init__(self) -> None:
         # Only the marker store strips slashes (like ``_parse_cloud_uri``), so
