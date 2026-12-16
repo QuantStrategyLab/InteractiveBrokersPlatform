@@ -1,0 +1,143 @@
+"""Private, account-bound Activity and execution-level Trade Confirmation reads."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
+import re
+from xml.etree.ElementTree import Element
+
+from . import ibkr_flex_source as flex
+from .ibkr_flex_executions import _correction, _day, _local_time, _number, _text
+from .v2_pilot_baseline import REVIEW, require
+from .v2_pilot_coverage import TradeConfirmation, TradeConfirmations
+from .v2_pilot_facts import _ET
+from .v2_pilot_wiring_config import PilotWiringError
+
+TOKEN = "IBKR_FLEX_TOKEN"
+ACTIVITY = "IBKR_FLEX_QUERY_ID"
+CONFIRMATIONS = "IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID"
+_ACTIVITY_EVIDENCE = {
+    "FlexStatement", "AccountInformation", "StmtFunds", "CashTransactions", "CorporateActions",
+    "Trades", "OpenPositions", "EquitySummaryInBase", "CashReport",
+}
+
+
+def _secret(env: Mapping[str, str], name: str) -> str:
+    value = env.get(name)
+    pattern = r"[!-~]+" if name == TOKEN else r"[0-9]+"
+    if not isinstance(value, str) or not re.fullmatch(pattern, value) or (name != TOKEN and not value.strip("0")):
+        raise PilotWiringError("flex_configuration_invalid", name)
+    return value
+
+
+def _date(value: str) -> date:
+    day = _day(value)
+    if day is None:
+        raise ValueError(REVIEW)
+    return date.fromisoformat(day)
+
+
+def _timestamp(value: str, booked: date) -> datetime:
+    stamp = _local_time(value, booked.isoformat(), us_overnight=True)
+    if stamp is None:
+        raise ValueError(REVIEW)
+    local = datetime.fromisoformat(stamp).replace(tzinfo=_ET)
+    require(local.utcoffset() == local.replace(fold=1).utcoffset())
+    return local
+
+
+def _decimal(value: str, *, fee: bool = False) -> Decimal:
+    require(_number(value, fee=fee) is not None)
+    return Decimal(value)
+
+
+def _row(row: Element, account: str) -> TradeConfirmation:
+    a = row.attrib
+    require(row.tag == "TradeConfirm" and not len(row) and a["accountId"] == account)
+    require(a["levelOfDetail"] == "EXECUTION" and a["assetCategory"] == "STK")
+    require(a["currency"] == a["commissionCurrency"] == "USD" and not _correction(row))
+    require(_text(a["execID"], 128) and _text(a["symbol"], 32))
+    booked = _date(a["tradeDate"])
+    stamp = _timestamp(a["dateTime"], booked)
+    side, qty, price = a["buySell"], _decimal(a["quantity"]), _decimal(a["price"])
+    require(side in ("BUY", "SELL") and qty != 0 and (qty > 0) == (side == "BUY") and price > 0)
+    return TradeConfirmation(a["execID"], account, a["symbol"], side, qty, price,
+                             _decimal(a["commission"], fee=True), stamp, booked)
+
+
+def _section(report: flex.FlexReport, account: str) -> tuple[Element, Element]:
+    root = flex._xml_root(report.content, endpoint="GetStatement")
+    statements, = root
+    statement, = statements
+    section, = statement
+    require(root.tag == "FlexQueryResponse" and root.get("type") == "TC")
+    require(set(root.attrib) <= {"type", "queryName"} and statements.tag == "FlexStatements")
+    require(set(statements.attrib) <= {"count"})
+    require(set(statement.attrib) <= {"accountId", "fromDate", "toDate", "period", "whenGenerated", "status"})
+    require(set(section.attrib) <= {"count"})
+    require(statements.get("count", "1") == "1" and statement.tag == "FlexStatement")
+    require(statement.get("accountId") == account and section.tag == "TradeConfirms")
+    # A successful GetStatement, dates or a generation timestamp alone do not prove finality.
+    require(statement.get("status") == "Final")
+    require(section.get("count", str(len(section))) == str(len(section)))
+    for node in root.iter():
+        require(node.get("status", "Final") == "Final" and node.get("accountId", account) == account)
+        require(not (node.text or "").strip() and not (node.tail or "").strip())
+        require(not {"partial", "pending", "truncated", "errorCode"} & node.attrib.keys())
+    return statement, section
+
+
+def _parse(report: flex.FlexReport, account: str, start: datetime, end: datetime) -> TradeConfirmations:
+    statement, section = _section(report, account)
+    first, last = (_date(statement.attrib[k]) for k in ("fromDate", "toDate"))
+    raw = statement.attrib["whenGenerated"]
+    generated = _timestamp(raw, _date(re.split("[;T]", raw)[0]))
+    # Dates select bookings. At 20:00 ET a fill can already belong to tomorrow.
+    lower = datetime.combine(first, time.min, _ET)
+    upper = min(datetime.combine(last, time(20), _ET), generated)
+    require(lower <= start < end <= upper)
+    rows = [_row(row, account) for row in section]
+    require(len({r.execution_id for r in rows}) == len(rows))
+    require(all(first <= r.trade_date <= last and r.execution_time <= generated for r in rows))
+    return TradeConfirmations(account, lower, upper, tuple(rows))
+
+
+def require_final_activity(report: flex.FlexReport) -> None:
+    root = flex._xml_root(report.content, endpoint="GetStatement")
+    require(root.get("type") == "AF")
+    for node in root.iter():
+        if node.tag in _ACTIVITY_EVIDENCE or "status" in node.attrib:
+            require(node.get("status") == "Final")
+        require(not {"partial", "pending", "provisional", "truncated", "errorCode"} & node.attrib.keys())
+
+
+def flex_readers(account: str, env: Mapping[str, str]) -> tuple[
+    Callable[[], flex.FlexReport], Callable[[datetime, datetime], TradeConfirmations],
+]:
+    token, activity, confirmations = (_secret(env, name) for name in (TOKEN, ACTIVITY, CONFIRMATIONS))
+    if activity.lstrip("0") == confirmations.lstrip("0"):
+        raise PilotWiringError("flex_query_overlap")
+
+    def read_flex() -> flex.FlexReport:
+        report = flex.fetch_activity_flex_xml(token=token, query_id=activity)
+        flex.verify_report_accounts(report, expected_account_ids=(account,))
+        require_final_activity(report)
+        return report
+
+    def read_trade_confirmations(start: datetime, end: datetime) -> TradeConfirmations:
+        require(start.utcoffset() is not None and end.utcoffset() is not None and start < end)
+        local_end = end.astimezone(_ET)
+        last = local_end.date() + timedelta(days=int(local_end.time() > time(20)))
+        request = flex.request_activity_flex_report(
+            token=token, query_id=confirmations,
+            from_date=start.astimezone(_ET).date().isoformat(), to_date=last.isoformat(),
+        )
+        report = flex.collect_activity_flex_xml(request)
+        try:
+            return _parse(report, account, start, end)
+        except (KeyError, ValueError, OverflowError):
+            raise ValueError(REVIEW) from None
+
+    return read_flex, read_trade_confirmations

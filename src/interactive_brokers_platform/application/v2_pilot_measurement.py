@@ -15,10 +15,11 @@ from .ibkr_flex_ledger import build_flex_ledger
 from .ibkr_flex_source import FlexReport
 from .v2_pilot_baseline import require
 from .v2_pilot_config import PilotRuntimeConfig
-from .v2_pilot_coverage import coverage_start
+from .v2_pilot_coverage import TradeConfirmation, execution_coverage
 from .v2_pilot_facts import (
     PilotBaseline, _ET, _LOSS_TAGS, _build_risk, _flows, _holdings_capital, _read_account,
 )
+from .v2_pilot_flex import require_final_activity
 from .v2_pilot_market import PilotMarketDecision, read_pilot_market
 from .v2_pilot_runtime import PilotRuntime
 
@@ -28,6 +29,7 @@ class Measurement:
     now: datetime
     sessions: dict[date, tuple[datetime, datetime]]
     coverage_start: datetime
+    confirmations: tuple[TradeConfirmation, ...]
     through: date
     market: PilotMarketDecision
     report: FlexReport
@@ -69,6 +71,7 @@ def _sessions(first: date, through: date, day: date) -> dict[date, tuple[datetim
 
 def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None) -> Measurement:
     report = r.read_flex()
+    require_final_activity(report)
     ledger = build_flex_ledger(report, expected_account_ids=[config.account_id])
     require(ledger["currency"] == "USD" and ledger["account_capabilities"] == "CASH")
     through = date.fromisoformat(ledger["period"]["to"])
@@ -86,7 +89,8 @@ def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBa
     positions, orders, executions = book
     require(stable and not orders and all(values[tag].is_finite() for tag in _LOSS_TAGS))
     requested = min(cutoff, old.observed_at) if old else cutoff
-    start = max(requested.replace(microsecond=0), coverage_start(r, cutoff, now))
+    gateway, confirmations = execution_coverage(r, cutoff, now)
+    start = max(requested.replace(microsecond=0), gateway)
     require(all(row[3] < cutoff for row in executions.values()))
     require(market.recheck is not None and market.recheck(r.now()) is None)
-    return Measurement(now, sessions, start, through, market, report, ledger, positions, executions, values)
+    return Measurement(now, sessions, start, confirmations, through, market, report, ledger, positions, executions, values)
