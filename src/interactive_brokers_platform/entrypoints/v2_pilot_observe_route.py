@@ -2,53 +2,21 @@
 
 from __future__ import annotations
 
-import json
 import os
-from uuid import uuid4
 
 from flask import request
-from google.auth.transport.requests import Request
-from google.cloud import storage
-from google.oauth2 import id_token
 from quant_platform_kit.ibkr.connection import connect_ib
 
 from .v2_pilot_observe import run_pilot_observe
-from ..application.v2_paper_execute_route import PAPER_PORTS, _utc_now
+from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_observe import build_observe_runtime
+from ..application.v2_pilot_route_auth import _publish, authenticate_scheduler, paper_service_bound
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
 from ..application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 
 
 def _enabled(main) -> bool:
-    return (
-        os.getenv(PREFIX + "OBSERVE_ENABLED") == "true"
-        and os.getenv(PREFIX + "SERVICE_NAME") == main.SERVICE_NAME == "pilot-paper"
-        and os.getenv("K_SERVICE", main.SERVICE_NAME) == "pilot-paper"
-        and main.RUNTIME_SETTINGS.ib_gateway_mode == "paper"
-        and main.RUNTIME_SETTINGS.runtime_target is not None
-        and main.RUNTIME_SETTINGS.runtime_target.execution_environment in ("paper", "dry_run")
-        and main.IB_PORT in PAPER_PORTS
-    )
-
-
-def authenticate_observe() -> bool:
-    audience = os.getenv(PREFIX + "OIDC_AUDIENCE")
-    subjects = {s.strip() for s in os.getenv(PREFIX + "CALLER_SUBJECTS", "").split(",") if s.strip()}
-    header = request.headers.get("Authorization", "")
-    if not audience or audience != audience.strip() or not subjects or not header.startswith("Bearer "):
-        return False
-    try:
-        claims = id_token.verify_oauth2_token(header[7:], Request(), audience=audience)
-        return (claims.get("iss") in {"accounts.google.com", "https://accounts.google.com"}
-                and claims.get("sub") in subjects)
-    except Exception:
-        return False
-
-
-def _publish(prefix: str, report: dict) -> None:
-    bucket, _, path = prefix.removeprefix("gs://").partition("/")
-    blob = storage.Client().bucket(bucket).blob(path + uuid4().hex + ".json")
-    blob.upload_from_string(json.dumps(report, allow_nan=False), content_type="application/json", if_generation_match=0)
+    return os.getenv(PREFIX + "OBSERVE_ENABLED") == "true" and paper_service_bound(main)
 
 
 def _observe(main, deployment):
@@ -69,7 +37,7 @@ def _observe(main, deployment):
 def handle_observe(main):
     if not _enabled(main):
         return {"error": "observe_disabled"}, 404
-    if not authenticate_observe():
+    if not authenticate_scheduler():
         return {"error": "observe_unauthorized"}, 403
     if request.args or request.get_json(silent=True) != {}:
         return {"error": "observe_empty_object_required"}, 400

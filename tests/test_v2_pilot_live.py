@@ -266,7 +266,9 @@ def test_second_order_cannot_ignore_new_pause(live):
             live.control.update(halted=True)
 
     live.on_control = pause
-    assert live.run().reasons == ("PILOT_STOP_ACTIVE",)
+    receipt = live.run()
+    assert receipt.status == "unknown"
+    assert receipt.reasons == ("PILOT_STOP_ACTIVE", "PILOT_RECONCILIATION_REQUIRED")
     assert len(live.ib.writes) == 1
 
 

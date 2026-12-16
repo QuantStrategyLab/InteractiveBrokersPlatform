@@ -98,7 +98,8 @@ def test_partial_is_working_in_receipt_and_account_log(live_with, script, status
 def test_confirmed_cancel_or_reject_keeps_terminal_status_and_stops(live_with, script, status):
     live = live_with(*script)
     receipt = live.run()
-    assert receipt.status == "blocked" and receipt.reasons == ("PILOT_BROKER_ORDER_TERMINAL",)
+    assert receipt.status == "unknown"
+    assert receipt.reasons == ("PILOT_BROKER_ORDER_TERMINAL", "PILOT_RECONCILIATION_REQUIRED")
     assert [o.outcome for o in receipt.evidence.orders] == [status]
     assert _certainty(live) == "TERMINAL" and not live.runtime._working
     assert len(live.ib.writes) == 1
@@ -165,8 +166,7 @@ def test_confirmed_first_order_lets_the_batch_continue(live_with):
 
     live.ib.waitOnUpdate = confirm_and_publish
     receipt = live.run()
-    # The synthetic book has no position change, so the second order stops at its own
-    # target guard. It must get that far: the first ack is working, not unknown.
-    assert receipt.status != "unknown" and "PILOT_RECONCILIATION_REQUIRED" not in receipt.reasons
-    assert receipt.reasons == ("PILOT_TARGET_MISMATCH",)
+    # The second order reaches its target guard after the first submission.
+    assert receipt.status == "unknown"
+    assert receipt.reasons == ("PILOT_TARGET_MISMATCH", "PILOT_RECONCILIATION_REQUIRED")
     assert len(live.ib.writes) == 1 and _certainty(live) == "KNOWN_PENDING"

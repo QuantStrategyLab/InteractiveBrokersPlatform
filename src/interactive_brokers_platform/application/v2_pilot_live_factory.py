@@ -431,19 +431,23 @@ class _PilotCycle:
 
     def execute(self, signal_date: date) -> PilotCycleResult:
         try:
-            return self._start(signal_date)
+            result = self._start(signal_date)
         except PilotLimitError as exc:
-            return PilotCycleResult("blocked", (exc.code,), None)
+            result = PilotCycleResult("blocked", (exc.code,), None)
         except PilotCapRejected as exc:
             try:
                 evidence = self._evidence(exc.reasons) if self.reconciliation.orders == "unresolved" else None
             except PilotCapRejected as unavailable:
-                return PilotCycleResult("blocked", tuple(dict.fromkeys((*exc.reasons, *unavailable.reasons))), None)
-            return PilotCycleResult("blocked", exc.reasons, evidence)
+                result = PilotCycleResult("blocked", tuple(dict.fromkeys((*exc.reasons, *unavailable.reasons))), None)
+            else:
+                result = PilotCycleResult("blocked", exc.reasons, evidence)
         except AccountSubmissionError:
             status = "unknown" if self.submitted else "blocked"
-            return PilotCycleResult(status, ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",), None)
+            result = PilotCycleResult(status, ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",), None)
         except V2PreSubmitBlocked as exc:
-            return PilotCycleResult("blocked", exc.reason_codes, None)
+            result = PilotCycleResult("blocked", exc.reason_codes, None)
         except (PilotControlRejected, PilotFuseRejected, SessionGuardRejected) as exc:
-            return PilotCycleResult("blocked", (exc.reason,), None)
+            result = PilotCycleResult("blocked", (exc.reason,), None)
+        if self.submitted > 0 and result.status == "blocked":
+            return replace(result, status="unknown", reasons=(*result.reasons, _REVIEW))
+        return result
