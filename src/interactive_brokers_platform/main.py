@@ -7,6 +7,7 @@ the owning implementation module.
 """
 from __future__ import annotations
 
+import os
 import sys
 import types
 
@@ -197,6 +198,11 @@ from interactive_brokers_platform.http_routes import (
     health,
 )
 
+if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
+    from interactive_brokers_platform.application.v2_pilot_fuse import handle_pilot_fuse
+
+    app.post("/v2-pilot-fuse")(handle_pilot_fuse)
+
 __all__ = [
     'EXPECTED_EXECUTION_GUARD_REASON_PREFIXES',
     'get_project_id',
@@ -386,6 +392,4 @@ class _InteractiveBrokersMainFacade(types.ModuleType):
 sys.modules[__name__].__class__ = _InteractiveBrokersMainFacade
 
 if __name__ == "__main__":
-    import os
-
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
