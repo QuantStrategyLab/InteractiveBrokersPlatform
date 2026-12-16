@@ -43,19 +43,43 @@ def publish_once(*, expected, target_key, account_key, business_date, observed_a
         "Authorization": "Bearer " + token, "Content-Type": "application/json",
         "X-QSL-Source-Binding-ID": source_id, "User-Agent": publisher.IBKR_ACCOUNT_FACTS_USER_AGENT,
     })
+    stage = "send"
     try:
         with build_opener(publisher._NoRedirect()).open(request, timeout=20) as response:
+            stage = "response"
             raw = response.read(publisher._HTTP_ERROR_BODY_LIMIT + 1)
             if not 200 <= response.status < 300 or len(raw) > publisher._HTTP_ERROR_BODY_LIMIT:
                 raise ValueError
             ack = json.loads(raw)
+        stage = "ack"
         expected_ack = {"ok": True, "stored": True, "platform": "ibkr", "account_key": account_key,
                         "target_key": target_key, "business_date": business_date, "observed_at": projection["observed_at"]}
         if not isinstance(ack, dict) or any(type(ack.get(k)) is not type(v) or ack[k] != v for k, v in expected_ack.items()):
             raise ValueError
-    except Exception:
-        return {"status": "unconfirmed", "reason": "daily_publish_outcome_unknown"}
+    except HTTPError as exc:
+        return _unconfirmed("http", exc.code, _error_code(exc))
+    except Exception as exc:
+        return _unconfirmed(stage, None, type(exc).__name__)
     return {"status": "published", "observed_at": projection["observed_at"], "completeness": "incomplete"}
+
+
+def _error_code(exc):
+    # Only the receiver's short machine-readable error code is kept; nothing else from the body.
+    try:
+        body = json.loads(exc.read(publisher._HTTP_ERROR_BODY_LIMIT))
+    except Exception:
+        return "unreadable_body"
+    code = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(code, str):
+        return "no_error_code"
+    return "".join(c if c.isalnum() or c in "_ -" else "_" for c in code)[:80]
+
+
+def _unconfirmed(stage, http_status, detail):
+    result = {"status": "unconfirmed", "reason": "daily_publish_outcome_unknown", "stage": stage, "detail": detail}
+    if http_status is not None:
+        result["http_status"] = http_status
+    return result
 
 
 def verify_receiver_token(*, token, origin):
