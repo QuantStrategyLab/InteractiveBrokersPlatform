@@ -32,6 +32,8 @@ from interactive_brokers_platform.application.v2_pilot_rehearsal import (
 )
 from interactive_brokers_platform.application.v2_pre_submit_guard import V2PreSubmitGuardConfig
 
+from tests.test_v2_pilot_config import PRODUCTS
+
 NOW = datetime(2026, 12, 8, 15, tzinfo=timezone.utc)
 PAPER = PilotNamespace("paper-session", "DU0000", "paper-switch", "markers", "cap", "paper-stop", "paper-baseline")
 LIVE = PilotNamespace("other-session", "other-account", "other-switch", "other-marker", "other-cap", "other-stop", "other-baseline")
@@ -53,7 +55,7 @@ def approval():
     })
     cap = parse_pilot_cap_record(record)
     raw = json.dumps({
-        **common, "schema_version": "pilot-execution-limits.v1", "stage": "A",
+        **common, **PRODUCTS, "schema_version": "pilot-execution-limits.v1", "stage": "A",
         "strategy_version": SPEC.spec["spec_version"], "target_id": "paper-target",
         "approval_id": "paper-approval", "cap_record_digest": cap.digest,
         "risk_tier": "BALANCED_COMPOUNDING", "lambda_ref": 0.65, "initial_nav_usd": "1000",

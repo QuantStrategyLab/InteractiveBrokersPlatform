@@ -31,7 +31,7 @@ from quant_platform_kit.risk.fuse_readback_store import (
     PilotFuseRejected, PilotFuseSource, load_pilot_fuse_readback, require_pilot_fuse,
 )
 from quant_platform_kit.risk.pilot_execution_limits import (
-    PilotExecutionLimits, evaluate_pilot_targets, evaluate_symbol_exposure,
+    PilotLimitError, evaluate_pilot_targets, evaluate_symbol_exposure,
 )
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding, exact_decimal
 from quant_platform_kit.risk.v2_policy import load_v2_policy
@@ -47,7 +47,8 @@ from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity, _OrderBook, _WorkingAttempt
 from .v2_pilot_status import session_state
 from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
-from .v2_pilot_market import BrokerQuote, read_pilot_market
+from .v2_pilot_market import read_pilot_market
+from .v2_pilot_quotes import check_contract, contract_pin, qualify_pinned
 from .v2_pilot_rehearsal import (
     PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotNamespace,
     PilotOrderResult, PilotReconciliation,
@@ -164,6 +165,11 @@ class _PilotCycle:
         )
 
     def snapshot(self) -> PilotSnapshot:
+        """One standalone observation, including any commission retries."""
+        with self.r.open_quotes(self.limits) as self.read_quote:
+            return self._snapshot()
+
+    def _snapshot(self) -> PilotSnapshot:
         r = self.r
         return read_with_commission_wait(
             self._snapshot_once, lambda seen: self.risk.hold_pilot_observation(facts=seen.risk), r.sleep,
@@ -173,7 +179,7 @@ class _PilotCycle:
     def _snapshot_once(self) -> PilotSnapshot:
         r = self.r
         self.read_identity()
-        market = read_pilot_market(r.ib, limits=self.limits, read_quote=r.read_quote, utc_now=r.now, monotonic=r.monotonic)
+        market = read_pilot_market(r.ib, limits=self.limits, read_quote=self.read_quote, utc_now=r.now, monotonic=r.monotonic)
         if market.reason:
             raise SessionGuardRejected(market.reason)
         self.market = market
@@ -217,7 +223,7 @@ class _PilotCycle:
 
     def _observe(self) -> None:
         try:
-            self.current = self.snapshot()
+            self.current = self._snapshot()
         except SessionGuardRejected:
             raise
         except Exception as exc:
@@ -238,7 +244,7 @@ class _PilotCycle:
         self.risk = self._guard(submission_intent_digest(metadata, r.binding.strategy_id))
         self.session_port = SessionGuardedExecutionPort(self, now=r.now)
         self.port = V2PreSubmitGuardedExecutionPort(
-            self.session_port, r.guard, r.read_halt, r.read_heartbeats, r.read_scaling,
+            self.session_port, r.guard, r.read_halt, r.read_heartbeats, self.read_scaling,
             load_paper_positions=lambda: PaperPositionSnapshot(
                 self.current.risk.account.observed_at, self.current.risk.account.sellable,
             ),
@@ -303,23 +309,21 @@ class _PilotCycle:
         price = exact_decimal(order.limit_price, "price")
         _require(price == Decimal(str(float(price))), "ORDER_INVALID")
         order = replace(order, account_id=self.config.account_id, quantity=int(order.quantity), limit_price=float(price))
+        self.pin = contract_pin(self.limits, order.symbol)
         try:
-            contract, = self.r.ib.qualifyContracts(Stock(order.symbol, "SMART", "USD"))
-        except Exception:
+            self.contract = qualify_pinned(self.r.ib, order.symbol, self.pin)
+        except PilotLimitError:
             raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
-        _require(isinstance(contract, Stock) and contract.conId > 0 and contract.symbol == order.symbol
-                 and contract.secType == "STK" and contract.currency == "USD", "PILOT_CONTRACT_INVALID")
-        self.contract = contract
         return order
 
     def _final(self, order: OrderIntent) -> None:
         r = self.r
         _require(r.approved() == self.config)
-        self.current = self.snapshot()
+        self.current = self._snapshot()
         facts = self.current.risk
         self.risk.require_bound(reservation_id=self.risk.reservation_id, grant=self.risk.grant, facts=facts)
         self._check_order(order, bound=True)
-        scaling = r.read_scaling()
+        scaling = self.read_scaling()
         _require(isinstance(scaling, CapitalScalingDecision) and not scaling.state.hold
                  and scaling.lambda_eff == self.scaling.lambda_eff and scaling.action == self.scaling.action
                  and scaling.new_money_to_risk == self.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
@@ -340,6 +344,16 @@ class _PilotCycle:
         reason = self.market.recheck(now) if self.market.recheck else "PILOT_CLOCK_INVALID"
         if reason:
             raise SessionGuardRejected(reason)
+        try:
+            check_contract(self.contract, order.symbol, self.pin)
+        except PilotLimitError:
+            raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
+        # Blocking reads can invalidate streams after the snapshot captured its prices.
+        try:
+            for symbol in self.limits.allowed_symbols:
+                self.read_quote(symbol)
+        except PilotLimitError as exc:
+            raise SessionGuardRejected(exc.code) from exc
         self.checked_at = now
 
     def _await_ack(self, trade: Any) -> None:
@@ -427,7 +441,7 @@ class _PilotCycle:
                 raise RuntimeError(_REVIEW) from exc
             raise
 
-    def _execute(self, signal_date: date) -> PilotCycleResult:
+    def _start(self, signal_date: date) -> PilotCycleResult:
         r = self.r
         _require(self.batch is not None)
         _require(type(signal_date) is date and signal_date <= self.day, "INVALID_SIGNAL_DATE")
@@ -435,13 +449,28 @@ class _PilotCycle:
         self.risk = self._guard(submission_binding_digest({"observe": r.approval_id, "day": self.day.isoformat()}))
         if result := prepare_day(r, self.config, self.risk, self.day):
             return result
+        result = None
+        try:
+            with r.open_quotes(self.limits) as self.read_quote:
+                result = self._execute(signal_date)
+        except Exception:
+            # A disconnect can also break cancellation after an unknown submission.
+            if result is None or result.status != "unknown":
+                raise
+        return result
+
+    def _execute(self, signal_date: date) -> PilotCycleResult:
+        r = self.r
         self._observe()
         if self.released:
             return PilotCycleResult("completed", (), self._evidence(()))
-        self.scaling = r.read_scaling()
+        self.read_scaling = r.build_scaling_reader()
+        self.scaling = self.read_scaling()
         _require(isinstance(self.scaling, CapitalScalingDecision) and self.scaling.lambda_eff is not None,
                  "OD12_NO_NEW_RISK")
         plan = r.plan(signal_date, self.current, self.limits, self.scaling)
+        if "PILOT_ALL_ZERO_TARGETS" in plan.reason_codes:
+            return PilotCycleResult("blocked", plan.reason_codes, self._evidence(plan.reason_codes))
         self.planned = len(plan.orders)
         targets = evaluate_pilot_targets(
             targets=plan.targets, frozen_targets=plan.frozen_targets, is_valid=plan.is_valid,
@@ -550,7 +579,9 @@ class _PilotCycle:
 
     def execute(self, signal_date: date) -> PilotCycleResult:
         try:
-            return self._execute(signal_date)
+            return self._start(signal_date)
+        except PilotLimitError as exc:
+            return PilotCycleResult("blocked", (exc.code,), None)
         except PilotCapRejected as exc:
             try:
                 evidence = self._evidence(exc.reasons) if self.reconciliation.orders == "unresolved" else None

@@ -6,8 +6,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-import hashlib
-import json
 from types import MappingProxyType
 
 from quant_platform_kit.common.models import OrderIntent
@@ -23,6 +21,7 @@ from quant_platform_kit.risk.pilot_execution_limits import (
     PilotQuote,
     evaluate_pilot_targets,
     order_notional_bound,
+    substitution_digest,
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
@@ -35,13 +34,6 @@ _TABLE = MappingProxyType({
     "QLD": "QLD", "SCHD": "SCHD", "XLK": "XLK", "IEF": "IEF", "SHY": "SHY",
 })
 _ALTERNATIVE = MappingProxyType({**_TABLE, "QQQ": "QQQM"})
-
-
-def substitution_digest(table: Mapping[str, str]) -> str:
-    """SHA-256 of the complete, sorted, compact JSON signal-to-execution map."""
-    encoded = json.dumps(dict(table), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
 
 SUBSTITUTION_DIGEST = substitution_digest(_TABLE)
 QQQM_SUBSTITUTION_DIGEST = substitution_digest(_ALTERNATIVE)
@@ -194,20 +186,21 @@ def _orders(
 
 
 def build_pilot_planner(
-    read_weights: Callable[[date, CapitalScalingDecision], V2Weights], *, approved_digest: str,
+    read_weights: Callable[[date, CapitalScalingDecision], V2Weights],
 ) -> Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision], PilotPlan]:
-    """Select a static table from the verified approval before reading signals."""
-    if approved_digest == SUBSTITUTION_DIGEST:
-        table = _TABLE
-    elif approved_digest == QQQM_SUBSTITUTION_DIGEST:
-        table = _ALTERNATIVE
-    else:
-        raise PilotLimitError("PILOT_APPROVAL_INVALID")
-
+    """Bind the adapter table to the cycle's verified limits before reading signals."""
     def plan(
         trade_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
         scaling: CapitalScalingDecision,
     ) -> PilotPlan:
+        if limits.substitution_digest == SUBSTITUTION_DIGEST:
+            table = _TABLE
+        elif limits.substitution_digest == QQQM_SUBSTITUTION_DIGEST:
+            table = _ALTERNATIVE
+        else:
+            raise PilotLimitError("PILOT_APPROVAL_INVALID")
+        if table != limits.substitution_table:
+            raise PilotLimitError("PILOT_APPROVAL_INVALID")
         if scaling.state.hold or scaling.lambda_eff is None:
             return PilotPlan({}, {}, False, ("OD12_NO_NEW_RISK",), ())
         inputs = read_weights(trade_date, scaling)
