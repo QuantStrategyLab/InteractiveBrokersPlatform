@@ -30,8 +30,23 @@ def _where(names):
             and (name != "observe_pilot_risk" or any(k.arg == "resolution" for k in node.keywords))]
 
 
+DAY_RECOVERY = ("v2_pilot_day_roll.py", "_recover_day", "recover")
+
+
 def test_only_the_settlement_executor_calls_the_qpk_settlement_and_release_apis():
-    assert {(m, f) for m, f, _ in _where(RELEASE_CALLS)} == {("v2_pilot_settlement.py", "_run")}
+    calls = _where(RELEASE_CALLS)
+    assert calls.count(DAY_RECOVERY) == 1
+    calls.remove(DAY_RECOVERY)
+    assert {(m, f) for m, f, _ in calls} == {("v2_pilot_settlement.py", "_run")}
+
+
+def test_day_recovery_cannot_supply_reservation_release_ids():
+    [proof] = [node for m, f, name, node in _calls() if (m, f, name) == (*DAY_RECOVERY[:2], "PilotRecovery")]
+    assert len(proof.args) == 3
+    assert {k.arg for k in proof.keywords} == {
+        "previous_close_nav_usd", "day_opened_on", "day_opened_at", "gap_reconciled",
+        "previous_review_version", "previous_stop_sequence", "reviewed_at",
+    }
 
 
 def test_the_executor_is_called_only_from_the_choke_point():
@@ -47,7 +62,7 @@ def test_only_the_gated_dispatch_site_requests_a_grant():
 
 def test_every_settlement_call_passes_the_literal_strict_true():
     names = RELEASE_CALLS - {"settle_pending"}
-    calls = [node for _, _, name, node in _calls() if name in names and (
+    calls = [node for m, f, name, node in _calls() if (m, f, name) != DAY_RECOVERY and name in names and (
         name != "observe_pilot_risk" or any(k.arg == "resolution" for k in node.keywords))]
     assert len(calls) == 3
     for node in calls:

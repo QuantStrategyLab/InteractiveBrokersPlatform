@@ -179,7 +179,7 @@ def test_clock_moves_during_control_read(live):
 
 @pytest.mark.parametrize("field", [
     "read_quote", "read_heartbeats", "read_halt", "read_document", "read_flex", "plan", "read_scaling",
-    "read_order_keys", "read_identity", "control_env", "now", "ib", "fuse", "baseline", "release",
+    "read_order_keys", "read_identity", "control_env", "now", "ib", "fuse", "namespace", "release",
 ])
 def test_missing_component_cannot_build(live, field):
     with pytest.raises((SessionGuardRejected, ValueError, RuntimeError, AttributeError)):
@@ -274,7 +274,7 @@ def test_sell_rechecks_the_reserved_ask_bound(live, move):
     from ib_insync import Position, Stock
 
     live.ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), 4, 50)]
-    live.runtime = replace(live.runtime, baseline=replace(live.runtime.baseline, positions={"QLD": 4}))
+    live.seed_baseline(positions={"QLD": 4})
     live.plan = replace(live.plan, orders=(replace(live.order, side="sell", limit_price=49.99),))
     if move:
         live.ib.on_qualify = lambda: setattr(live, "quote", replace(live.quote, bid=50., ask=50.01))
@@ -345,7 +345,7 @@ def test_order_must_match_whole_share_target(live, weight, held, side):
 
     if held:
         live.ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), held, 50)]
-        live.runtime = replace(live.runtime, baseline=replace(live.runtime.baseline, positions={"QLD": held}))
+        live.seed_baseline(positions={"QLD": held})
     live.plan = replace(live.plan, frozen_targets={"QLD": Decimal("0.15")}, targets={"QLD": Decimal(weight)},
                         orders=(replace(live.order, side=side),))
     assert live.run().reasons == ("PILOT_TARGET_MISMATCH",)
@@ -362,7 +362,7 @@ def test_unbound_reservation_cannot_reverse_next_order(live, monkeypatch, held, 
     from ib_insync import Position, Stock
 
     live.ib.positions = [Position(PILOT_ACCOUNT, Stock("QLD", "SMART", "USD"), held, 50)]
-    live.runtime = replace(live.runtime, baseline=replace(live.runtime.baseline, positions={"QLD": held}))
+    live.seed_baseline(positions={"QLD": held})
     weights = {"QLD": Decimal(first_weight)}
     live.plan = PilotPlan(weights, weights, True, (), (replace(live.order, side=first_side),))
     with monkeypatch.context() as patch:

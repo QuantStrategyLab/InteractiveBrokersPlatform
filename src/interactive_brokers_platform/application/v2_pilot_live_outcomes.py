@@ -21,6 +21,7 @@ from .v2_pilot_order_evidence import (
     _CONFLICT, _NOOP, _WAIT, _Settlement, _Verdict, _callbacks_conflict, _completed_verdict, _identity,
     _identity_verdict, _verified_identity,
 )
+from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_rehearsal import PilotReconciliation
 
 
@@ -28,7 +29,7 @@ from .v2_pilot_rehearsal import PilotReconciliation
 # grant. Losing this reference on restart never authorizes a replacement grant.
 @dataclass
 class _WorkingAttempt:
-    session: AccountSubmissionSession
+    session: PilotSession
     grant: AccountSubmissionGrant
     acknowledged_ids: frozenset[str]
     derived_total: tuple[Decimal, Decimal, Decimal] | None = None
@@ -86,12 +87,11 @@ def _working_status(order, facts: PilotRiskFacts, filled: Decimal) -> str | None
 
 
 def _record_working(
-    owner: _WorkingAttempt, order, prior: dict, fills: dict, filled: Decimal, status: str,
+    current: AccountSubmissionSession, owner: _WorkingAttempt, order, prior: dict, fills: dict, filled: Decimal, status: str,
 ) -> None:
     gross = sum((f.notional_usd for f in fills.values()), Decimal(0))
     average = float(gross / filled)
-    owner.session.require_writer_authority()
-    owner.session.record_observation(owner.grant, ExecutionReport(
+    owner.session.record_partial(current, owner.grant, ExecutionReport(
         order.symbol, order.side, float(order.quantity), status, float(filled), average,
         prior["observation"]["broker_order_id"],
     ))
@@ -100,12 +100,12 @@ def _record_working(
 
 
 def _apply_advance(
-    item: PilotOrderReservation, facts: PilotRiskFacts, prior: dict, owner: _WorkingAttempt,
+    current: AccountSubmissionSession, item: PilotOrderReservation, facts: PilotRiskFacts, prior: dict, owner: _WorkingAttempt,
 ) -> None:
     order = item.order
     fills = {f.execution_id: f for f in facts.fills if f.order_key == order.order_key}
     filled = sum((f.quantity for f in fills.values()), Decimal(0))
-    _record_working(owner, order, prior, fills, filled, "PartiallyFilled")
+    _record_working(current, owner, order, prior, fills, filled, "PartiallyFilled")
 
 
 def _prior_conflict(

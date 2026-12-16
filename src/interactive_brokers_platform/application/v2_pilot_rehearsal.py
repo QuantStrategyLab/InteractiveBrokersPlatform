@@ -26,6 +26,7 @@ class PilotNamespace:
     execution_marker: str
     capital_state: str
     stop_object: str
+    baseline_state: str
 
     def __post_init__(self) -> None:
         # Only the marker store strips slashes (like ``_parse_cloud_uri``), so
@@ -85,6 +86,7 @@ class PaperIdentity:
     permission_source: str
     live_credentials: bool
     live_write_access: bool
+    broker: object | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

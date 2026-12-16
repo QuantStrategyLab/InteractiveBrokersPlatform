@@ -9,6 +9,7 @@ from decimal import Decimal
 import time
 from typing import Any
 
+from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity
 from quant_platform_kit.common.models import OrderIntent
 from quant_platform_kit.common.runtime_control_client import PilotControlPermit
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
@@ -20,7 +21,8 @@ from quant_platform_kit.risk.v2_policy import load_v2_policy
 
 from .ibkr_flex_source import FlexReport
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
-from .v2_pilot_facts import OrderKeys, PilotBaseline, PilotSnapshot
+from .v2_pilot_coverage import TradeConfirmations
+from .v2_pilot_facts import OrderKeys, PilotSnapshot
 from .v2_pilot_live_outcomes import _WorkingAttempts
 from .v2_pilot_market import BrokerQuote
 from .v2_pilot_rehearsal import PaperApproval, PaperIdentity, PilotNamespace
@@ -45,6 +47,8 @@ class PilotRuntime:
     """Deployment inputs. Only the scheduler supplies the signal date."""
     guard: V2PreSubmitGuardConfig
     namespace: PilotNamespace
+    writer_identity: DeploymentWriterIdentity
+    lease_state: str
     binding: PilotCapBinding
     accounts_by_key: Mapping[str, str]
     target_id: str
@@ -54,7 +58,7 @@ class PilotRuntime:
     read_document: Callable[[str], str]
     ib: Any
     read_identity: Callable[[], PaperIdentity]
-    baseline: PilotBaseline
+    registration_sha256: str | None
     read_flex: Callable[[], FlexReport]
     read_order_keys: Callable[[], OrderKeys]
     read_quote: Callable[[str], BrokerQuote]
@@ -65,6 +69,9 @@ class PilotRuntime:
     fuse: PilotFuseSource
     max_observation_gap: timedelta
     now: Callable[[], datetime]
+    read_trade_confirmations: Callable[[datetime, datetime], TradeConfirmations] | None = None
+    # Attests to uninterrupted, account-wide execution delivery on this connection.
+    gateway_connected_since: Callable[[], datetime] | None = None
     monotonic: Callable[[], float] = time.monotonic
     ack_timeout_seconds: float = _ACK_TIMEOUT_SECONDS
     # Wait for commission reports of fills before building facts: at least 3 reads spread over this many seconds.
@@ -92,8 +99,8 @@ def _require(ok: bool, reason: str = "PILOT_APPROVAL_INVALID") -> None:
 
 def _require_pilot_wiring(r: PilotRuntime, ns: PilotNamespace, guard) -> None:
     _require(not validate_v2_pre_submit_guard_config(guard))
-    _require(isinstance(r.fuse, PilotFuseSource) and isinstance(r.baseline, PilotBaseline)
-             and isinstance(ns, PilotNamespace) and all(key and key == key.strip() for key in astuple(ns)))
+    _require(isinstance(r.fuse, PilotFuseSource) and isinstance(ns, PilotNamespace)
+             and ns.baseline_state.startswith("gs://") and all(key and key == key.strip() for key in astuple(ns)))
     _require(all(callable(fn) for fn in (
         r.read_document, r.read_identity, r.read_flex, r.read_order_keys, r.read_quote, r.read_halt,
         r.read_heartbeats, r.read_scaling, r.plan, r.now, r.monotonic, r.fuse.gcs_reader,
@@ -105,6 +112,7 @@ def _require_pilot_wiring(r: PilotRuntime, ns: PilotNamespace, guard) -> None:
     event = getattr(r.ib, "accountValueEvent", None)
     _require(callable(getattr(event, "connect", None)) and callable(getattr(event, "disconnect", None)))
     _require(r.max_observation_gap > timedelta(0) and r.ib.RequestTimeout > 0)
+    _require(r.max_observation_gap % timedelta(seconds=1) == timedelta(0))
     _require({"ibkr_gateway", "market_data", "vps_probe"} <= set(guard.required_heartbeat_sources)
              and not guard.allow_degraded_heartbeat)
 

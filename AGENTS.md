@@ -82,9 +82,9 @@ Organization documentation rules run in CI via `QuantStrategyLab/.github/.github
 
 Money-path code is code that can authorise, size, submit, settle or release an order: `src/interactive_brokers_platform/application/v2_pilot_*`, `*execution*`, `*order*` and `*settlement*` modules in that directory. A change touching it follows this flow; other changes use the normal PR flow.
 
-1. The coordinator writes the design. A fresh read-only Codex session (GPT-6.3 Astra, reasoning `high`) reviews it before implementation, and the coordinator keeps only real issues.
+1. The coordinator writes the design. For a new protocol, state object or storage contract, a fresh read-only Codex session (GPT-6.3 Astra, reasoning `high`) reviews it before implementation, and the coordinator keeps only real issues. Scoped fixes and follow-ups skip this step.
 2. Codex (Astra, `high`) implements in stages from a scoped brief, with no defensive code, abstraction or feature beyond the brief. The coordinator accepts each stage.
-3. Final acceptance is a fresh read-only Codex session at reasoning `xhigh`. It passes unless it finds a blocking bug: a concrete path to an unauthorised or oversized order, a buy or oversell under a lock, a lost or double reservation release, or a broken invariant from the brief, with file and line and a reproducing sequence. Other findings are follow-ups.
+3. Final acceptance is a fresh read-only Codex session at reasoning `xhigh`. Its prompt starts with the threat model. It passes unless it finds a blocking bug reachable in production: a concrete path to an unauthorised or oversized order, a buy or oversell under a lock, a lost or double reservation release, or a broken invariant from the brief, with file and line and a reproducing sequence. Fail-closed refusals and Owner-review stops are not blocking. Other findings are follow-ups. A later round first verifies the prior blockers, then looks only for new issues. If the provider cuts a review off before a verdict, rerun the same prompt once; then the Owner chooses another reviewer. Never reword a prompt to get past a provider filter.
 4. If two review rounds fail on newly found interleavings, simplify the design instead of adding guards.
 5. Merge, deployment and approval stay with the governance gates.
 

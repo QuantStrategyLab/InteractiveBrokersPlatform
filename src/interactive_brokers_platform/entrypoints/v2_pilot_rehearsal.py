@@ -2,6 +2,9 @@
 
 from datetime import date
 
+from quant_platform_kit.common._account_run_lease import Lease
+
+from ..application.v2_pilot_run_lease import run_with_lease
 from ..application.v2_pilot_live_factory import PilotRuntime, build_pilot_cycle
 from ..application.v2_pilot_rehearsal import PaperApproval, PilotCycleReceipt, PilotCycleResult, PilotRehearsalRuntime
 
@@ -19,15 +22,26 @@ def run_pilot_rehearsal(
                 raise ValueError("PILOT_PAPER_REQUIRED")
             return PilotCycleReceipt("blocked", ("PILOT_APPROVAL_INVALID",), None, signal_date,
                                      runtime.approval_id, "", runtime.risk_tier, "", None)
-        limits = approval.limits
-        try:
-            if runtime.guard.mode != "paper" or runtime.live_namespace is None:
-                raise ValueError("PILOT_PAPER_REQUIRED")
-            runtime = PilotRehearsalRuntime(runtime.guard, approval, runtime.live_namespace, build_pilot_cycle(runtime))
-        except Exception:
-            return PilotCycleReceipt("blocked", ("PILOT_FACTS_INCOMPLETE",), None, signal_date, limits.approval_id,
-                                     limits.strategy_version, limits.risk_tier, limits.calendar_version, None)
+        return run_with_lease(
+            runtime, signal_date, "run_pilot_rehearsal", lambda lease: _paper(signal_date, runtime, approval, lease),
+        )
+    return _rehearse(signal_date, runtime)
 
+
+def _paper(signal_date: date, runtime: PilotRuntime, approval: PaperApproval, lease: Lease) -> PilotCycleReceipt:
+    limits = approval.limits
+    try:
+        if runtime.guard.mode != "paper" or runtime.live_namespace is None:
+            raise ValueError("PILOT_PAPER_REQUIRED")
+        cycle = build_pilot_cycle(runtime, run_lease=lease)
+        rehearsal = PilotRehearsalRuntime(runtime.guard, approval, runtime.live_namespace, cycle)
+    except Exception:
+        return PilotCycleReceipt("blocked", ("PILOT_FACTS_INCOMPLETE",), None, signal_date, limits.approval_id,
+                                 limits.strategy_version, limits.risk_tier, limits.calendar_version, None)
+    return _rehearse(signal_date, rehearsal)
+
+
+def _rehearse(signal_date: date, runtime: PilotRehearsalRuntime) -> PilotCycleReceipt:
     limits = runtime.approval.limits
     try:
         reasons = runtime.paper_errors()
