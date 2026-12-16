@@ -8,6 +8,7 @@ from datetime import date
 import os
 from typing import TYPE_CHECKING
 
+from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common._account_run_lease import AccountRunLease, Lease, LeaseHolder
 from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity
 from quant_platform_kit.common.execution_state import (
@@ -20,6 +21,60 @@ from .v2_pilot_rehearsal import PilotCycleReceipt
 
 if TYPE_CHECKING:
     from .v2_pilot_runtime import PilotRuntime
+
+
+REVIEW = "PILOT_BASELINE_OWNER_REVIEW_REQUIRED"
+# None outside registration and roll. Nested scheduler entries have their own token.
+_UNCERTAIN: ContextVar[bool | None] = ContextVar("pilot_uncertain_write", default=None)
+
+
+def track_writes() -> None:
+    _UNCERTAIN.set(False)
+
+
+def _conditional(write, read, document: str) -> bool:
+    if _UNCERTAIN.get() is None:
+        return write()
+    if _UNCERTAIN.get():
+        raise AccountSubmissionError(REVIEW)
+    # QPK may catch a timeout and attempt a fallback stop. A 412 with our
+    # exact bytes can also be a transport retry after a lost acknowledgement.
+    _UNCERTAIN.set(True)
+    result = write()
+    if result is True or (result is False and read() != document):
+        _UNCERTAIN.set(False)
+        return result
+    raise AccountSubmissionError(REVIEW)
+
+
+class PilotStore(GcsPilotCapStateStore):
+    def __init__(self, uri: str, session: PilotSession | None = None):
+        super().__init__(uri)
+        self.session = session
+
+    def compare_and_set(self, document, version) -> bool:
+        if self.session is not None:  # Main cap already checks in _BoundGuard._save.
+            self.session.require_writer_authority()
+        cas = super().compare_and_set
+        return _conditional(lambda: cas(document, version), lambda: self.load()[0], document)
+
+
+class _JournalObjects:
+    def __init__(self, objects):
+        self.objects = objects
+
+    def __getattr__(self, name):
+        return getattr(self.objects, name)
+
+    def create_text(self, uri, data, content_type):
+        return _conditional(lambda: self.objects.create_text(uri, data, content_type),
+                            lambda: self.objects.read_text(uri), data)
+
+
+class PilotJournalStore(ExecutionMarkerStore):
+    def _object_store(self):
+        objects = super()._object_store()
+        return objects if _UNCERTAIN.get() is None else _JournalObjects(objects)
 
 
 def _instance() -> str:
@@ -74,6 +129,7 @@ def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
     except Exception:
         return blocked("PILOT_RUN_LEASE_UNAVAILABLE")
 
+    token = _UNCERTAIN.set(None)
     body_error: BaseException | None = None
     try:
         try:
@@ -81,14 +137,17 @@ def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
             manager.journal.require_writer_authority()
         except AccountSubmissionError:
             return blocked("PILOT_WRITER_AUTHORITY_UNAVAILABLE")
-        return invoke(lease)
+        receipt = invoke(lease)
+        return blocked(REVIEW) if _UNCERTAIN.get() else receipt
     except BaseException as exc:
         body_error = exc
         raise
     finally:
+        uncertain = _UNCERTAIN.get()
+        _UNCERTAIN.reset(token)
         try:
-            # release rechecks the exact run and version before its CAS.
-            manager.release(lease)
+            if not uncertain:
+                manager.release(lease)
         except BaseException:
             if body_error is None:
                 raise

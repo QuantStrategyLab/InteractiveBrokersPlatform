@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
 from functools import cache
 from importlib.metadata import version
@@ -27,6 +27,9 @@ from quant_platform_kit.risk.fuse_readback_store import (
     PilotFuseSource,
 )
 
+from interactive_brokers_platform.application.v2_pilot_baseline import BaselineState
+from interactive_brokers_platform.application.v2_pilot_coverage import TradeConfirmations
+from interactive_brokers_platform.application.v2_pilot_facts import _ET
 from interactive_brokers_platform.application.v2_pilot_live_factory import (
     PilotPlan,
     PilotRuntime,
@@ -104,12 +107,23 @@ class TradingIB(FakeIB):
         self.accounts = [account]
         for row in self.values.values():
             row.account = account
+        self.archive = None
         self.writes = []
         self.on_qualify = lambda: None
 
     def reqExecutions(self, request):
         assert request.acctCode == self.accounts[0]
-        return self.executions
+        since = datetime.strptime(request.time, "%Y%m%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
+        self.midnight = datetime.combine(self.now.astimezone(_ET).date(), time.min, _ET)
+        # Snapshot the synthetic archive before applying the Gateway history limit.
+        self.archive = tuple(self.executions)
+        return [row for row in self.archive if row.execution.time >= max(since, self.midnight)]
+
+    def confirmations(self, start, end):
+        if self.archive is None:
+            raise ValueError("No confirmation archive")
+        rows = tuple(row for row in self.archive if start <= row.execution.time < end)
+        return TradeConfirmations(self.accounts[0], start, self.midnight, rows)
 
     def reqCurrentTime(self):
         return self.now + timedelta(seconds=self.skew)
@@ -148,7 +162,7 @@ class Harness:
         mode, account = ("paper", ACCOUNT) if paper else ("live", PILOT_ACCOUNT)
         self.ib = ib = TradingIB(account)
         self.ns = ns = PilotNamespace(mode, account, mode + "-switch", "gs://example-synthetic-test/" + mode,
-                                     PILOT_STATE_URI, mode + "-stop")
+                                     PILOT_STATE_URI, mode + "-stop", PILOT_STATE_URI + ".baseline")
         self.target = "ibkr/synthetic"
         self.tier = LIMITS["risk_tier"]
         self.identity = PaperIdentity(ns, BINDING.account_key, self.target, mode, mode, not paper, not paper, ib)
@@ -200,9 +214,9 @@ class Harness:
             target_id=self.target, approval_id=LIMITS["approval_id"], risk_tier=self.tier,
             release=dict(attestation_state="self_attested", release_id="test", strategy_release={"version": "test"}),
             read_document=self.docs.__getitem__, ib=ib, read_identity=lambda: replace(self.identity, broker=self.ib),
-            baseline=replace(PRIOR, account_id=account),
+            registration_sha256="c" * 64,
             read_flex=lambda: replace(flex, content=flex.content.replace(ACCOUNT.encode(), account.encode())),
-            read_order_keys=dict, read_quote=lambda _: self.quote, read_halt=lambda: self.halt,
+            read_trade_confirmations=ib.confirmations, read_order_keys=dict, read_quote=lambda _: self.quote, read_halt=lambda: self.halt,
             read_heartbeats=lambda: self.heartbeats, read_scaling=_normal_decision, plan=lambda *_: self.plan,
             fuse=PilotFuseSource(fuse_uri, lambda *_: json.dumps(self.fuse).encode(), "test-spec",
                                  calendar, "test-producer", "regular", 120),
@@ -213,7 +227,7 @@ class Harness:
             },
             paper_permit=self.paper_permit if paper else None,
             live_namespace=PilotNamespace("other", "other-account", "other-switch", "other-marker",
-                                          "other-cap", "other-stop") if paper else None,
+                                          "other-cap", "other-stop", "other-baseline") if paper else None,
         )
 
         if paper:
@@ -238,7 +252,13 @@ class Harness:
         return PilotControlPermit("ibkr", BINDING.account_key, self.target, BINDING.strategy_id,
                                   self.tier, 1, 1, int(self.control["stop_revision"]), self.ib.now, NOW)
 
+    def seed_baseline(self, **changes):
+        b = replace(PRIOR, account_id=self.ns.account_id, **changes)
+        store = GcsPilotCapStateStore(self.ns.baseline_state)
+        assert store.compare_and_set(BaselineState(b, "c" * 64, self.runtime.max_observation_gap).dump(), store.load()[1])
+
     def initialize(self):
+        self.seed_baseline()
         cycle = build_pilot_cycle(self.runtime)
         session = AccountSubmissionSession(
             cycle.store, broker="ibkr", account_id=self.ns.account_id, owner_id=BINDING.strategy_id,

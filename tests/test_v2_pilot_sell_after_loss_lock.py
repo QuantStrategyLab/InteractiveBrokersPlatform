@@ -38,8 +38,7 @@ def _books(live, nav, held):
     for tag, value in (("TotalCashValue", cash), ("SettledCash", cash - 10)):
         live.ib.values[tag].value = str(value)
     live.ib.values["NetLiquidation"].value = str(nav)
-    baseline = replace(live.runtime.baseline, cash_usd=cash, positions={"QLD": held} if held else {})
-    live.runtime = replace(live.runtime, baseline=baseline)
+    live.seed_baseline(cash_usd=cash, positions={"QLD": held} if held else {})
 
 
 def _hold(live, quantity, *orders):

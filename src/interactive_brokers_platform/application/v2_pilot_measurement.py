@@ -1,0 +1,92 @@
+"""Read a stable, order-free account book for registration or day recovery."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any
+
+import pandas_market_calendars as mcal
+from quant_platform_kit.common.pilot_reservations import PilotRiskFacts
+from quant_platform_kit.risk.pilot_execution_limits import evaluate_pilot_losses
+
+from .ibkr_flex_ledger import build_flex_ledger
+from .ibkr_flex_source import FlexReport
+from .v2_pilot_baseline import require
+from .v2_pilot_config import PilotRuntimeConfig
+from .v2_pilot_coverage import coverage_start
+from .v2_pilot_facts import (
+    PilotBaseline, _ET, _LOSS_TAGS, _build_risk, _flows, _holdings_capital, _read_account,
+)
+from .v2_pilot_market import PilotMarketDecision, read_pilot_market
+from .v2_pilot_runtime import PilotRuntime
+
+
+@dataclass(frozen=True, repr=False)
+class Measurement:
+    now: datetime
+    sessions: dict[date, tuple[datetime, datetime]]
+    coverage_start: datetime
+    through: date
+    market: PilotMarketDecision
+    report: FlexReport
+    ledger: dict[str, Any]
+    positions: dict[str, tuple[Decimal, Decimal]]
+    executions: dict[str, Any]
+    values: dict[str, Decimal]
+
+    @property
+    def shares(self) -> dict[str, int]:
+        return {s: int(row[0]) for s, row in self.positions.items()}
+
+    def facts(self, config: PilotRuntimeConfig, b: PilotBaseline) -> PilotRiskFacts:
+        require(self.shares == b.positions and self.values["TotalCashValue"] == b.cash_usd)
+        require(b.flex_through == self.through and b.trade_date == self.now.astimezone(_ET).date())
+        day, total, clean = _flows(self.report, b)
+        require(clean and day == total == 0)
+        holdings, capital = _holdings_capital(self.shares, self.positions, self.market.quotes)
+        facts = _build_risk(config, b, self.now, self.market.quotes, self.values, (True, True, True),
+                            (day, total), ((), (), holdings, capital, Decimal(0), holdings))
+        if b.pilot_start == b.trade_date:
+            require(not evaluate_pilot_losses(facts=facts.loss, limits=config.limits, now=self.now).reasons)
+        else:
+            pnl = facts.loss.realized_pnl_since_start + facts.loss.unrealized_pnl_since_start
+            require(abs(facts.loss.nav_usd - config.limits.initial_nav_usd - pnl) <= config.limits.pnl_tolerance_usd)
+        return facts
+
+
+def _sessions(first: date, through: date, day: date) -> dict[date, tuple[datetime, datetime]]:
+    schedule = mcal.get_calendar("NYSE").schedule(first, day)
+    windows = {
+        opened.astimezone(_ET).date(): (opened, closed)
+        for opened, closed in zip(schedule["market_open"].dt.to_pydatetime(),
+                                  schedule["market_close"].dt.to_pydatetime(), strict=True)
+    }
+    require(first in windows and list(windows)[-2:] == [through, day])
+    return windows
+
+
+def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None) -> Measurement:
+    report = r.read_flex()
+    ledger = build_flex_ledger(report, expected_account_ids=[config.account_id])
+    require(ledger["currency"] == "USD" and ledger["account_capabilities"] == "CASH")
+    through = date.fromisoformat(ledger["period"]["to"])
+    require(through < day and date.fromisoformat(ledger["period"]["from"]) <= (old.trade_date if old else through))
+    sessions = _sessions(old.trade_date if old else through, through, day)
+    keys = dict(r.read_order_keys()) if old else {}
+    market = read_pilot_market(r.ib, limits=config.limits, read_quote=r.read_quote, utc_now=r.now, monotonic=r.monotonic)
+    opened = market.market_open
+    if market.reason or opened is None or opened.astimezone(_ET).date() != day:
+        raise ValueError("PILOT_MARKET_UNAVAILABLE")
+    require(opened == sessions[day][0])
+    now = r.now()
+    cutoff = sessions[through][1]
+    book, values, stable = _read_account(r.ib, config, old, now, market.quotes, keys, cutoff, include_overnight=True)
+    positions, orders, executions = book
+    require(stable and not orders and all(values[tag].is_finite() for tag in _LOSS_TAGS))
+    requested = min(cutoff, old.observed_at) if old else cutoff
+    start = max(requested.replace(microsecond=0), coverage_start(r, cutoff, now))
+    require(all(row[3] < cutoff for row in executions.values()))
+    require(market.recheck is not None and market.recheck(r.now()) is None)
+    return Measurement(now, sessions, start, through, market, report, ledger, positions, executions, values)

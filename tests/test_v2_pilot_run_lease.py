@@ -1,24 +1,30 @@
 """Account exclusion across scheduler deliveries, using synthetic versioned storage."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import timedelta
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from google.api_core.exceptions import GatewayTimeout, ServiceUnavailable
+from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
+from quant_platform_kit.common._account_run_lease import AccountRunLease
 from quant_platform_kit.common._execution_state_writer_identity import writer_handover_digest
 from quant_platform_kit.common.execution_state import AccountSubmissionError
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 
+from interactive_brokers_platform.application.v2_pilot_baseline import REVIEW
 from interactive_brokers_platform.application.v2_pilot_live_factory import _PilotCycle, build_pilot_cycle
+from interactive_brokers_platform.application.v2_pilot_registration import release_stale_pilot_lease
 from interactive_brokers_platform.application.v2_pilot_run_lease import _manager
 from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.pilot_live_support import Harness, TradingIB
 from tests.pilot_outcome_support import _broker_book
 from tests.test_v2_pilot_facts import DAY
+from tests.test_v2_pilot_roll_recovery import _registered, _run, _saved
+from tests.test_v2_pre_submit_guard import PreconditionFailed, _FakeGcsBlob
 
 
 def _state(harness):
@@ -159,22 +165,142 @@ def test_exception_releases_before_propagation(monkeypatch):
     assert live.run().status == "completed"
 
 
-def test_stale_release_recheck_preserves_original_error_when_cleanup_fails(monkeypatch):
+def _approval(manager, **changes):
+    record, version = manager._read()
+    return json.dumps({
+        "schema_version": "account-lease-release.v1", "account": manager.journal.account_root,
+        "stale_run_id": record["run_id"], "stale_holder": record["holder"], "lease_version": version,
+        "reconciled_head_sha256": manager.journal.read_state()["head_sha256"],
+        "released_by_owner_at": "2026-12-15T12:00:00Z", "old_revision_deleted": True, **changes,
+    })
+
+
+def _held(monkeypatch):
     live = Harness(monkeypatch)
     live.initialize()
+    manager = _manager(live.runtime, "run_pilot_live")
+    manager.acquire("run_pilot_live")
+    return live, manager, manager._read()
+
+
+def test_fence_rejects_outstanding_publication_under_successor(monkeypatch):
+    monkeypatch.setenv("K_REVISION", "old")
+    monkeypatch.setenv("K_INSTANCE_ID", "first")
+    p = _registered(monkeypatch)
+    baseline = GcsPilotCapStateStore(p.ns.baseline_state)
+    cap = GcsPilotCapStateStore(p.ns.capital_state)
+    upload, pending = _FakeGcsBlob.upload_from_string, []
+
+    def timeout(blob, document, **kwargs):
+        if blob._name == baseline._object_name and kwargs["if_generation_match"] == 2:
+            pending.append((blob, document, kwargs))
+            raise TimeoutError
+        upload(blob, document, **kwargs)
+
+    with patch.object(_FakeGcsBlob, "upload_from_string", timeout):
+        assert _run(p, [1000]).reasons == (REVIEW,)
+    assert _run(p, [1000], seconds=20).reasons == ("PILOT_RUN_LEASE_UNAVAILABLE",)
+    monkeypatch.setenv("K_REVISION", "new")
+    monkeypatch.setenv("K_INSTANCE_ID", "second")
+    manager = _manager(p.runtime, "run_pilot_live")
+    old, _ = manager._read()
+    approval = _approval(manager)
+    staged, generation = baseline.load()
+    risk, version = cap.load()
+    assert generation == 2 and _saved(p)[0].staged
+    release_stale_pilot_lease(p.runtime, approval, writer_handover_digest(approval))
+    assert manager._read()[0]["state"] == "released"
+    assert baseline.load() == (staged, 3) and cap.load() == (risk, version + 1)
+
+    def publish(blob, document, **kwargs):
+        if blob._name == baseline._object_name:
+            current, _ = manager._read()
+            assert current["state"] == "held" and current["run_id"] != old["run_id"]
+            assert kwargs["if_generation_match"] == 3
+            stale_blob, data, request = pending.pop()
+            assert data == document
+            with pytest.raises(PreconditionFailed):  # GCS 412 on A's original request.
+                upload(stale_blob, data, **request)
+            assert baseline.load() == (staged, 3)
+        upload(blob, document, **kwargs)
+
+    with patch.object(_FakeGcsBlob, "upload_from_string", publish):
+        assert _run(p, [1000], seconds=90).status == "completed"
+    assert not pending and _saved(p)[1] == 4 and _saved(p)[0].staged is None
+    assert manager._read()[0]["state"] == "released" and not p.ib.writes
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"schema_version": "other"}, {"account": "other"}, {"stale_run_id": "invalid"},
+    {"stale_holder": {}}, {"lease_version": "other"}, {"reconciled_head_sha256": "f" * 64},
+    {"old_revision_deleted": False}, {"released_by_owner_at": "invalid"}, {"extra": True},
+])
+def test_invalid_stale_approval_cannot_fence(monkeypatch, changes):
+    live, manager, held = _held(monkeypatch)
+    approval = _approval(manager, **changes)
+    pin = writer_handover_digest(approval) if changes else "0" * 64
+    with patch.object(GcsPilotCapStateStore, "compare_and_set") as cas:
+        with pytest.raises(AccountSubmissionError, match=REVIEW):
+            release_stale_pilot_lease(live.runtime, approval, pin)
+        cas.assert_not_called()
+    assert manager._read() == held
+
+
+@pytest.mark.parametrize("target", ["baseline_state", "capital_state"])
+@pytest.mark.parametrize("fault", ["conflict", "timeout", "missing", "readback"])
+def test_stale_fence_failure_keeps_lease_without_retry(monkeypatch, target, fault):
+    live, manager, held = _held(monkeypatch)
+    approval = _approval(manager)
+    name = GcsPilotCapStateStore(getattr(live.ns, target))._object_name
+    cas, load = GcsPilotCapStateStore.compare_and_set, GcsPilotCapStateStore.load
+    writes = []
+
+    def fence(store, text, generation):
+        writes.append(store._object_name)
+        if fault == "timeout" and store._object_name == name:
+            raise TimeoutError
+        if fault == "conflict" and store._object_name == name:
+            assert cas(store, text, generation)  # Another CAS wins even with identical bytes.
+        return cas(store, text, generation)
+
+    def read(store):
+        if store._object_name == name:
+            if fault == "missing":
+                return None, 0
+            if fault == "readback" and len(writes) == 2:
+                return "changed", load(store)[1]
+        return load(store)
+
+    monkeypatch.setattr(GcsPilotCapStateStore, "compare_and_set", fence)
+    monkeypatch.setattr(GcsPilotCapStateStore, "load", read)
+    with pytest.raises(AccountSubmissionError, match=REVIEW):
+        release_stale_pilot_lease(live.runtime, approval, writer_handover_digest(approval))
+    assert manager._read() == held and not live.ib.writes
+    order = [GcsPilotCapStateStore(uri)._object_name for uri in (live.ns.baseline_state, live.ns.capital_state)]
+    count = {"missing": 0, "readback": 2}.get(fault, order.index(name) + 1)
+    assert writes == order[:count]
+
+
+def test_journal_change_after_fences_blocks_qpk_release(monkeypatch):
+    live, manager, held = _held(monkeypatch)
+    approval = _approval(manager)
+    heads = [manager._journal_head(), "f" * 64]
+    monkeypatch.setattr(AccountRunLease, "_journal_head", Mock(side_effect=heads))
+    with patch.object(AccountRunLease, "release_stale") as release:
+        with pytest.raises(AccountSubmissionError, match=REVIEW):
+            release_stale_pilot_lease(live.runtime, approval, writer_handover_digest(approval))
+        release.assert_not_called()
+    assert manager._read() == held
+
+
+def test_stale_release_recheck_preserves_original_error_when_cleanup_fails(monkeypatch):
     monkeypatch.setenv("K_REVISION", "old")
     monkeypatch.setenv("K_INSTANCE_ID", "old-instance")
-    manager = _manager(live.runtime, "run_pilot_live")
-    lease = manager.acquire("run_pilot_live")
-    approval = json.dumps({
-        "schema_version": "account-lease-release.v1", "account": manager.journal.account_root,
-        "stale_run_id": lease.run_id, "stale_holder": asdict(manager.holder), "lease_version": lease.version,
-        "reconciled_head_sha256": manager.journal.read_state()["head_sha256"],
-        "released_by_owner_at": "2026-12-15T12:00:00Z", "old_revision_deleted": True,
-    })
+    live, manager, _ = _held(monkeypatch)
+    approval = _approval(manager)
     monkeypatch.setenv("K_REVISION", "new")
     monkeypatch.setenv("K_INSTANCE_ID", "new-instance")
-    _manager(live.runtime, "run_pilot_live").release_stale(approval, writer_handover_digest(approval))
+    release_stale_pilot_lease(live.runtime, approval, writer_handover_digest(approval))
 
     original = GatewayTimeout("first journal read failed")
     listing = live.objects.list
