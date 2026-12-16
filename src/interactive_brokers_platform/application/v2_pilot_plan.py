@@ -47,6 +47,7 @@ class V2Weights:
     effective_target_weights: Mapping[str, Decimal | float]
     is_valid: bool
     reason_codes: tuple[str, ...]
+    rebalance: bool = True
 
 
 @dataclass(frozen=True)
@@ -61,11 +62,7 @@ class PilotScalingState:
     within_budget: bool
 
 
-def build_scaling_reader(
-    read_state: Callable[[], PilotScalingState],
-) -> Callable[[], CapitalScalingDecision]:
-    """Build once per cycle, with no shared cache or day-roll transition."""
-    row = read_state()
+def scaling_decision(row: PilotScalingState) -> CapitalScalingDecision:
     if not isinstance(row, PilotScalingState) or not isinstance(row.state, CapitalScalingState):
         raise ValueError("OD12_DECISION_UNAVAILABLE")
     if not isinstance(row.action, RiskAction) or type(row.within_budget) is not bool:
@@ -76,14 +73,40 @@ def build_scaling_reader(
         and 0 <= exact_decimal(row.drawdown, "drawdown") <= 1
     ):
         raise ValueError("OD12_DECISION_UNAVAILABLE")
-    decision = CapitalScalingDecision(
+    return CapitalScalingDecision(
         row.state, row.action, row.nav_s, row.dd_eff_current, row.drawdown, row.within_budget
     )
+
+
+def build_scaling_reader(
+    read_state: Callable[[], PilotScalingState],
+) -> Callable[[], CapitalScalingDecision]:
+    """Build once per cycle, with no shared cache or day-roll transition."""
+    decision = scaling_decision(read_state())
 
     def read_scaling() -> CapitalScalingDecision:
         return decision
 
     return read_scaling
+
+
+def signal_prices(
+    snapshot: PilotSnapshot, table: Mapping[str, str], required: set[str],
+) -> tuple[dict[str, float], tuple[str, ...]]:
+    """Project the exact execution asks back onto their approved signal symbols."""
+    exposure = snapshot.risk.exposure
+    held = {s for s, symbol in table.items() if symbol in exposure.holdings}
+    prices = {}
+    reasons = []
+    for signal in sorted(required | held):
+        symbol = table[signal]
+        quote = exposure.quotes.get(symbol)
+        if (not quote or quote.symbol != symbol or quote.ask is None
+                or not quote.ask.is_finite() or quote.ask <= 0):
+            reasons.append(f"INVALID_PRICE_{signal}")
+        else:
+            prices[signal] = float(quote.ask)
+    return prices, tuple(reasons)
 
 
 def _substitute(
@@ -186,11 +209,11 @@ def _orders(
 
 
 def build_pilot_planner(
-    read_weights: Callable[[date, CapitalScalingDecision], V2Weights],
+    read_weights: Callable[[date, CapitalScalingDecision, PilotSnapshot], V2Weights],
 ) -> Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision], PilotPlan]:
     """Bind the adapter table to the cycle's verified limits before reading signals."""
     def plan(
-        trade_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
+        signal_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
         scaling: CapitalScalingDecision,
     ) -> PilotPlan:
         if limits.substitution_digest == SUBSTITUTION_DIGEST:
@@ -201,13 +224,17 @@ def build_pilot_planner(
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
         if table != limits.substitution_table:
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
-        if scaling.state.hold or scaling.lambda_eff is None:
-            return PilotPlan({}, {}, False, ("OD12_NO_NEW_RISK",), ())
-        inputs = read_weights(trade_date, scaling)
+        inputs = read_weights(signal_date, scaling, snapshot)
         frozen = _substitute(inputs.full_target_weights, table)
         targets = _substitute(inputs.effective_target_weights, table)
         if inputs.is_valid is not True or inputs.reason_codes:
             return PilotPlan(frozen, targets, inputs.is_valid, inputs.reason_codes, ())
+        if not inputs.rebalance:
+            if frozen or targets:
+                raise PilotLimitError("PILOT_TARGET_MISMATCH")
+            return PilotPlan({}, {}, True, (), (), rebalance=False)
+        if scaling.state.hold or scaling.lambda_eff is None:
+            return PilotPlan({}, {}, False, ("OD12_NO_NEW_RISK",), ())
         if not any(targets.values()):
             return PilotPlan(frozen, targets, False, ("PILOT_ALL_ZERO_TARGETS",), ())
         decision = evaluate_pilot_targets(

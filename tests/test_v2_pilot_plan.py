@@ -60,7 +60,7 @@ def test_multisymbol_substitution_exact_floor_sells_first_and_no_double_scaling(
     snapshot = _snapshot(holdings={"QNDX": D(13), "XLK": D(7), "GLDM": D(2)})
     planner = build_pilot_planner(port)
     plan = planner(DAY, snapshot, LIMITS, SCALING)
-    port.assert_called_once_with(DAY, SCALING)
+    port.assert_called_once_with(DAY, SCALING, snapshot)
     assert plan.is_valid and not plan.reason_codes
     assert plan.frozen_targets == dict.fromkeys(SYMBOLS, D("0.125"))
     assert plan.targets == {TABLE[k]: D(str(v)) for k, v in weights.items()}

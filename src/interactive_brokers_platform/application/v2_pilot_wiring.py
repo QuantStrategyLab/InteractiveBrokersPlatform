@@ -1,6 +1,6 @@
 """Pinned approvals and measured identity for the IB pilot runtime.
 
-This supplies status readers without routes, quotes or plans.
+This supplies read-only status and signal inputs.
 It never submits orders.
 """
 
@@ -20,6 +20,7 @@ from quant_platform_kit.risk.v2_policy import load_v2_policy
 from .v2_paper_execute_route import PAPER_PORTS, load_halt_marker
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_rehearsal import PaperIdentity
+from .v2_pilot_signals import PilotSignals
 from .v2_pilot_status import PilotStatusInputs, status_inputs
 from .v2_pilot_wiring_config import APPROVED_DOCUMENTS, PilotDeployment, PilotWiringError
 
@@ -126,6 +127,13 @@ class PilotWiring:
             target_id=deployment.target_id, risk_tier=deployment.risk_tier,
             approval_id=deployment.approval_id, spec=load_v2_policy(), now=now,
         )
+
+    def signals(self, now: Callable[[], datetime]) -> PilotSignals:
+        d = self.deployment
+        if not d.registration_sha256:
+            raise PilotWiringError("registration_pin_required")
+        limits = self.load_config(now()).limits
+        return PilotSignals(d.namespace.signal_state, d.registration_sha256, d.risk_tier, limits.substitution_table, now)
 
     def status_inputs(self, now: Callable[[], datetime], environ: Mapping[str, str] | None = None) -> PilotStatusInputs:
         return status_inputs(self, now, os.environ if environ is None else environ)

@@ -24,6 +24,8 @@ from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
 from quant_platform_kit.common.runtime_control_client import (
     PilotControlPermit,
 )
+from quant_platform_kit.risk import FlowAdjustedHwmState, load_v2_policy
+from quant_platform_kit.risk.capital_scaling import advance_capital_scaling
 from quant_platform_kit.risk.fuse_readback_store import (
     PilotFuseSource,
 )
@@ -37,6 +39,8 @@ from interactive_brokers_platform.application.v2_pilot_live_factory import (
     build_pilot_cycle,
 )
 from interactive_brokers_platform.application.v2_pilot_market import BrokerQuote
+from interactive_brokers_platform.application.v2_pilot_plan import PilotScalingState
+from interactive_brokers_platform.application.v2_pilot_signal_state import SignalState
 from interactive_brokers_platform.application.v2_pilot_rehearsal import (
     PaperApproval,
     PaperIdentity,
@@ -149,6 +153,19 @@ class TradingIB(FakeIB):
         return []
 
 
+def initial_signal(day=DAY, nav=1000.0, regime=True, *, peak_index=1.0):
+    spec = load_v2_policy()
+    assert spec.lambda_curve is not None
+    tier = LIMITS["risk_tier"]
+    d = advance_capital_scaling(
+        None, config=spec.capital_scaling_config(tier), curve=spec.lambda_curve, nav_s=nav,
+        twr_index=1.0, rebalance=True, initial_peak_index=peak_index, initial_peak_nav_s=nav,
+    )
+    scaling = PilotScalingState(d.state, d.action, d.nav_s, d.dd_eff_current, d.drawdown, d.within_budget)
+    hwm = FlowAdjustedHwmState(nav, nav * peak_index, twr_peak_index=peak_index, bankroll_twr_peak_index=peak_index)
+    return SignalState(day, tier, hwm, scaling, regime, regime, None, {})
+
+
 class Harness:
     def __init__(self, monkeypatch, *, paper=False, streaming=False):
         self.objects = Objects()
@@ -167,7 +184,8 @@ class Harness:
         mode, account = ("paper", ACCOUNT) if paper else ("live", PILOT_ACCOUNT)
         self.ib = ib = TradingIB(account)
         self.ns = ns = PilotNamespace(mode, account, mode + "-switch", "gs://example-synthetic-test/" + mode,
-                                     PILOT_STATE_URI, mode + "-stop", PILOT_STATE_URI + ".baseline")
+                                     PILOT_STATE_URI, mode + "-stop", PILOT_STATE_URI + ".baseline",
+                                     PILOT_STATE_URI + ".signals")
         self.target = "ibkr/synthetic"
         self.tier = LIMITS["risk_tier"]
         self.identity = PaperIdentity(ns, BINDING.account_key, self.target, mode, mode, not paper, not paper, ib)
@@ -232,7 +250,7 @@ class Harness:
             },
             paper_permit=self.paper_permit if paper else None,
             live_namespace=PilotNamespace("other", "other-account", "other-switch", "other-marker",
-                                          "other-cap", "other-stop", "other-baseline") if paper else None,
+                                          "other-cap", "other-stop", "other-baseline", "other-signals") if paper else None,
         )
 
         if paper:
@@ -264,6 +282,8 @@ class Harness:
 
     def initialize(self):
         self.seed_baseline()
+        signals = GcsPilotCapStateStore(self.ns.signal_state)
+        assert signals.compare_and_set(initial_signal().dump("c" * 64), 0)
         cycle = build_pilot_cycle(self.runtime)
         session = AccountSubmissionSession(
             cycle.store, broker="ibkr", account_id=self.ns.account_id, owner_id=BINDING.strategy_id,

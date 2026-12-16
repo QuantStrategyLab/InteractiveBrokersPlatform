@@ -1,0 +1,188 @@
+"""Order checks and broker dispatch for the guarded pilot cycle."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+import math
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+
+from ib_insync import Stock
+from quant_platform_kit.common.execution_state import AccountSubmissionError
+from quant_platform_kit.common.models import ExecutionReport, OrderIntent
+from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
+from quant_platform_kit.common.runtime_control_client import DEFAULT_TIMEOUT_SECONDS, PilotControlRejected
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
+from quant_platform_kit.ibkr.execution import submit_order_intent
+from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
+from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, require_pilot_fuse
+from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, evaluate_symbol_exposure
+from quant_platform_kit.risk.pilot_live_cap import exact_decimal
+
+from .order_settlement import track_submission
+from .v2_pilot_live_outcomes import _REVIEW, _identity
+from .v2_pilot_quotes import check_contract
+from .v2_pilot_runtime import _require
+from .v2_pre_submit_guard import V2PreSubmitBlocked
+
+if TYPE_CHECKING:
+    from .v2_pilot_live_factory import _PilotCycle
+
+
+def check_order(cycle: _PilotCycle, order: OrderIntent, *, bound: bool) -> None:
+    state = cycle.risk.read_state()
+    facts, limits = cycle.current.risk, cycle.limits
+    uncovered = [p.order for p in state.pending if p.working is None
+                 and not (bound and p.reservation_id == cycle.risk.reservation_id)]
+    decision = evaluate_symbol_exposure(
+        order=order, facts=facts.exposure, pending=uncovered, limits=limits, now=cycle.r.now(),
+    )
+    if not decision.allowed or decision.notional_bound is None:
+        raise PilotCapRejected(*decision.reasons)
+    quote = facts.exposure.quotes[order.symbol]
+    price = exact_decimal(order.limit_price, "price")
+    if quote.ask is None:
+        raise SessionGuardRejected("PILOT_QUOTE_INVALID")
+    mid = (quote.bid + quote.ask) / 2
+    _require(abs(price - mid) * 10000 <= mid * limits.max_limit_deviation_bps,
+             "PILOT_LIMIT_DEVIATION")
+    # Use V2's whole-share floor and the same trusted ask as the exposure guard.
+    exposure, symbol = facts.exposure, order.symbol
+    target = exposure.nav_usd * cycle.weights.get(symbol, Decimal(0)) // quote.ask
+    held = exposure.holdings.get(symbol, Decimal(0))
+    remaining = target - held if order.side == "buy" else held - target
+    # Unfilled orders consume room on their own side. Never assume an opposite fill.
+    for pending in (*exposure.working, *uncovered):
+        if pending.symbol == symbol:
+            _require(pending.side == order.side, "PILOT_TARGET_MISMATCH")
+            remaining -= pending.quantity
+    _require(remaining == order.quantity, "PILOT_TARGET_MISMATCH")
+    buys = sum((p.notional_bound for p in uncovered if p.side == "buy"), Decimal(0))
+    if order.side == "buy":
+        buys += decision.notional_bound
+        _require(buys + len(uncovered) * limits.fee_buffer_usd <= cycle.current.available_settled_cash_usd,
+                 "PILOT_SETTLED_CASH")
+    capital = exact_decimal(facts.account.deployed_capital, "capital") + buys
+    _require(capital <= limits.cap_record.max_capital, "PILOT_CAP_LIMIT")
+    if bound:
+        item = next(p for p in state.pending if p.reservation_id == cycle.risk.reservation_id)
+        _require(decision.notional_bound <= item.order.notional_bound, "PILOT_RESERVATION_EXCEEDED")
+
+
+def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
+    r = cycle.r
+    _require(r.approved() == cycle.config)
+    cycle.current = cycle._snapshot()
+    facts = cycle.current.risk
+    cycle.risk.require_bound(reservation_id=cycle.risk.reservation_id, grant=cycle.risk.grant, facts=facts)
+    cycle._check_order(order, bound=True)
+    scaling = cycle.read_scaling()
+    _require(isinstance(scaling, CapitalScalingDecision) and not scaling.state.hold
+             and scaling.lambda_eff == cycle.scaling.lambda_eff and scaling.action == cycle.scaling.action
+             and scaling.new_money_to_risk == cycle.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
+    cycle.fuse = cycle.read_fuse()
+    cycle.permit = cycle.control()
+
+    def require_open_and_authorized() -> None:
+        cycle.session_port.require_open_now()
+        cycle.risk.session.require_writer_authority()
+
+    now = cycle.port.require_final_health(order, require_open_and_authorized)
+    require_pilot_fuse(evidence=cycle.fuse, trade_date=cycle.day, now=now)
+    _require(abs(now - cycle.permit.as_of) <= timedelta(seconds=DEFAULT_TIMEOUT_SECONDS),
+             "PILOT_CONTROL_UNAVAILABLE")
+    _require(cycle.limits.cap_record.signed_at <= now < cycle.limits.cap_record.valid_until)
+    _require(0 <= (now - facts.account.observed_at).total_seconds() <= cycle.limits.max_facts_age_seconds,
+             "FACTS_STALE")
+    reason = cycle.market.recheck(now) if cycle.market.recheck else "PILOT_CLOCK_INVALID"
+    if reason:
+        raise SessionGuardRejected(reason)
+    try:
+        check_contract(cycle.contract, order.symbol, cycle.pin)
+    except PilotLimitError:
+        raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
+    # Blocking reads can invalidate streams after the snapshot captured its prices.
+    try:
+        for symbol in cycle.limits.allowed_symbols:
+            cycle.read_quote(symbol)
+    except PilotLimitError as exc:
+        raise SessionGuardRejected(exc.code) from exc
+    cycle.checked_at = now
+
+
+def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
+    """Called only inside QPK dispatch, with the exact reserved intent."""
+    r = cycle.r
+    contract = cycle.contract
+
+    def qualified(candidate: Stock) -> list[Stock]:
+        _require(candidate is contract and contract.symbol == order.symbol, "PILOT_CONTRACT_INVALID")
+        return [contract]
+
+    def pre_place() -> None:
+        try:
+            cycle._final(order)
+        except (SessionGuardRejected, AccountSubmissionError):
+            raise
+        except PilotCapRejected as exc:
+            raise SessionGuardRejected(exc.reasons[0]) from exc
+        except (PilotControlRejected, PilotFuseRejected) as exc:
+            raise SessionGuardRejected(exc.reason) from exc
+        except V2PreSubmitBlocked as exc:
+            raise SessionGuardRejected(exc.reason_codes[0]) from exc
+        except Exception as exc:
+            raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
+
+    def place(contract, broker_order):
+        attempt_id = cycle.risk.grant.attempt_id
+        broker_order.orderRef = attempt_id
+        cycle.submitted += 1
+        trade = None
+        try:
+            trade = r.ib.placeOrder(contract, broker_order)
+            cycle._await_ack(trade)
+        finally:
+            # Persist before report normalization or order binding can fail.
+            # Even a timeout has an explicit empty receipt. A missing write
+            # must never be mistaken for one on restart.
+            submitted = trade.order if trade is not None else broker_order
+            executions = [f.execution for f in getattr(trade, "fills", ())]
+            cycle.acknowledged_ids = frozenset(ex.execId for ex in executions)
+            cycle.settlement._create(attempt_id, "pilot_ack", {
+                "account": submitted.account, "order_ref": submitted.orderRef,
+                "identities": [list(_identity(row)) for row in
+                               (submitted, getattr(trade, "orderStatus", None), *executions)],
+                "execution_ids": sorted(cycle.acknowledged_ids),
+            })
+        if trade is None or getattr(trade.orderStatus, "filled", None) is None:
+            raise ValueError(_REVIEW)
+        return trade
+
+    def submit(ib: Any) -> ExecutionReport:
+        report = submit_order_intent(
+            SimpleNamespace(qualifyContracts=qualified, placeOrder=ib.placeOrder), order,
+            account_id=cycle.config.account_id, wait_seconds=0, stock_factory=lambda *_: contract, pre_place_check=pre_place,
+        )
+        if report.average_fill_price is not None and not math.isfinite(report.average_fill_price):
+            return replace(report, average_fill_price=None)
+        return report
+
+    before = cycle.submitted
+    try:
+        report = track_submission(
+            SimpleNamespace(client=r.ib.client, placeOrder=place), order, store=cycle.settlement,
+            attempt_id=cycle.risk.grant.attempt_id, source_run_id=cycle.risk.session.intent_id, clock=r.now,
+            submit=submit,
+        )
+        # SettlementStore uses IB's numeric ID. The account journal needs
+        # the client scope too, since IB can reuse the number across clients.
+        if report.broker_order_id:
+            report = replace(report, broker_order_id=f"{r.ib.client.clientId}:{report.broker_order_id}")
+        return report
+    except SessionGuardRejected as exc:
+        if cycle.submitted != before:
+            # Dispatch treats this exception type as proof of non-submission.
+            raise RuntimeError(_REVIEW) from exc
+        raise

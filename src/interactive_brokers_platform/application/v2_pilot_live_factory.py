@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import astuple, dataclass, field, replace
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-import math
-import time
-from types import SimpleNamespace
 from typing import Any
 
-from ib_insync import Stock
 from quant_platform_kit.common._account_run_lease import Lease
 from quant_platform_kit.common.execution_state import (
     AccountSubmissionError,
@@ -25,41 +20,37 @@ from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
 )
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardedExecutionPort, SessionGuardRejected
-from quant_platform_kit.ibkr.execution import submit_order_intent
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.fuse_readback_store import (
-    PilotFuseRejected, PilotFuseSource, load_pilot_fuse_readback, require_pilot_fuse,
+    PilotFuseEvidence, PilotFuseRejected, load_pilot_fuse_readback,
 )
-from quant_platform_kit.risk.pilot_execution_limits import (
-    PilotLimitError, evaluate_pilot_targets, evaluate_symbol_exposure,
-)
-from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding, exact_decimal
-from quant_platform_kit.risk.v2_policy import load_v2_policy
+from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, evaluate_pilot_targets
+from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
-from .ibkr_flex_source import FlexReport
-from .order_settlement import SettlementStore, track_submission
+from .order_settlement import SettlementStore
 from . import v2_pilot_baseline as baselines
 from .v2_pilot_day_roll import prepare_day
 from .v2_pilot_bound_guard import _BoundGuard
-from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
+from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
-from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity, _OrderBook, _WorkingAttempt
+from .v2_pilot_live_orders import check_order, final_check, submit_reserved
+from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt
 from .v2_pilot_status import session_state
 from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
 from .v2_pilot_market import read_pilot_market
-from .v2_pilot_quotes import check_contract, contract_pin, qualify_pinned
+from .v2_pilot_quotes import contract_pin, qualify_pinned
 from .v2_pilot_rehearsal import (
-    PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotNamespace,
-    PilotOrderResult, PilotReconciliation,
+    PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotOrderResult, PilotReconciliation,
 )
 from .v2_pilot_run_lease import PilotJournalStore, PilotSession, PilotStore
 from .v2_pilot_runtime import (
-    PilotPlan as PilotPlan, PilotRuntime as PilotRuntime, _require, _require_pilot_mode, _require_pilot_wiring,
+    PilotPlan as PilotPlan, PilotRuntime as PilotRuntime, _require, _require_pilot_mode,
+    _require_pilot_wiring, require_zero_order_day,
 )
 from .v2_pre_submit_guard import (
     PaperPositionSnapshot, StrictPilotWiring, V2PreSubmitBlocked, V2PreSubmitGuardConfig,
-    V2PreSubmitGuardedExecutionPort, validate_v2_pre_submit_guard_config,
+    V2PreSubmitGuardedExecutionPort,
 )
 
 
@@ -103,6 +94,9 @@ class _PilotSettlementStore(SettlementStore):
 
 
 class _PilotCycle:
+    permit: PilotControlPermit
+    fuse: PilotFuseEvidence
+
     def __init__(self, runtime: PilotRuntime, config: PilotRuntimeConfig, run_lease: Lease | None):
         self.run_lease = run_lease
         self.r, self.config, self.limits = runtime, config, config.limits
@@ -264,43 +258,7 @@ class _PilotCycle:
         _require(owner.allowed and self.store.claim_marker(key), "PILOT_EXECUTION_CLAIM_DENIED")
 
     def _check_order(self, order: OrderIntent, *, bound: bool) -> None:
-        state = self.risk.read_state()
-        facts, limits = self.current.risk, self.limits
-        uncovered = [p.order for p in state.pending if p.working is None
-                     and not (bound and p.reservation_id == self.risk.reservation_id)]
-        decision = evaluate_symbol_exposure(
-            order=order, facts=facts.exposure, pending=uncovered, limits=limits, now=self.r.now(),
-        )
-        if not decision.allowed or decision.notional_bound is None:
-            raise PilotCapRejected(*decision.reasons)
-        quote = facts.exposure.quotes[order.symbol]
-        price = exact_decimal(order.limit_price, "price")
-        if quote.ask is None:
-            raise SessionGuardRejected("PILOT_QUOTE_INVALID")
-        mid = (quote.bid + quote.ask) / 2
-        _require(abs(price - mid) * 10000 <= mid * limits.max_limit_deviation_bps,
-                 "PILOT_LIMIT_DEVIATION")
-        # Use V2's whole-share floor and the same trusted ask as the exposure guard.
-        exposure, symbol = facts.exposure, order.symbol
-        target = exposure.nav_usd * self.weights.get(symbol, Decimal(0)) // quote.ask
-        held = exposure.holdings.get(symbol, Decimal(0))
-        remaining = target - held if order.side == "buy" else held - target
-        # Unfilled orders consume room on their own side. Never assume an opposite fill.
-        for pending in (*exposure.working, *uncovered):
-            if pending.symbol == symbol:
-                _require(pending.side == order.side, "PILOT_TARGET_MISMATCH")
-                remaining -= pending.quantity
-        _require(remaining == order.quantity, "PILOT_TARGET_MISMATCH")
-        buys = sum((p.notional_bound for p in uncovered if p.side == "buy"), Decimal(0))
-        if order.side == "buy":
-            buys += decision.notional_bound
-            _require(buys + len(uncovered) * limits.fee_buffer_usd <= self.current.available_settled_cash_usd,
-                     "PILOT_SETTLED_CASH")
-        capital = exact_decimal(facts.account.deployed_capital, "capital") + buys
-        _require(capital <= limits.cap_record.max_capital, "PILOT_CAP_LIMIT")
-        if bound:
-            item = next(p for p in state.pending if p.reservation_id == self.risk.reservation_id)
-            _require(decision.notional_bound <= item.order.notional_bound, "PILOT_RESERVATION_EXCEEDED")
+        check_order(self, order, bound=bound)
 
     def _prepare(self, order: OrderIntent) -> OrderIntent:
         self._check_order(order, bound=False)
@@ -317,44 +275,7 @@ class _PilotCycle:
         return order
 
     def _final(self, order: OrderIntent) -> None:
-        r = self.r
-        _require(r.approved() == self.config)
-        self.current = self._snapshot()
-        facts = self.current.risk
-        self.risk.require_bound(reservation_id=self.risk.reservation_id, grant=self.risk.grant, facts=facts)
-        self._check_order(order, bound=True)
-        scaling = self.read_scaling()
-        _require(isinstance(scaling, CapitalScalingDecision) and not scaling.state.hold
-                 and scaling.lambda_eff == self.scaling.lambda_eff and scaling.action == self.scaling.action
-                 and scaling.new_money_to_risk == self.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
-        self.fuse = self.read_fuse()
-        self.permit = self.control()
-
-        def require_open_and_authorized() -> None:
-            self.session_port.require_open_now()
-            self.risk.session.require_writer_authority()
-
-        now = self.port.require_final_health(order, require_open_and_authorized)
-        require_pilot_fuse(evidence=self.fuse, trade_date=self.day, now=now)
-        _require(abs(now - self.permit.as_of) <= timedelta(seconds=DEFAULT_TIMEOUT_SECONDS),
-                 "PILOT_CONTROL_UNAVAILABLE")
-        _require(self.limits.cap_record.signed_at <= now < self.limits.cap_record.valid_until)
-        _require(0 <= (now - facts.account.observed_at).total_seconds() <= self.limits.max_facts_age_seconds,
-                 "FACTS_STALE")
-        reason = self.market.recheck(now) if self.market.recheck else "PILOT_CLOCK_INVALID"
-        if reason:
-            raise SessionGuardRejected(reason)
-        try:
-            check_contract(self.contract, order.symbol, self.pin)
-        except PilotLimitError:
-            raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
-        # Blocking reads can invalidate streams after the snapshot captured its prices.
-        try:
-            for symbol in self.limits.allowed_symbols:
-                self.read_quote(symbol)
-        except PilotLimitError as exc:
-            raise SessionGuardRejected(exc.code) from exc
-        self.checked_at = now
+        final_check(self, order)
 
     def _await_ack(self, trade: Any) -> None:
         """Pump the SDK until the broker confirms; a deadline raises (unknown, reserved, no resend)."""
@@ -367,79 +288,7 @@ class _PilotCycle:
                 raise TimeoutError("broker_ack_timeout")
 
     def submit_order(self, order: OrderIntent) -> ExecutionReport:
-        """Called only inside QPK dispatch, with the exact reserved intent."""
-        r = self.r
-        contract = self.contract
-
-        def qualified(candidate: Stock) -> list[Stock]:
-            _require(candidate is contract and contract.symbol == order.symbol, "PILOT_CONTRACT_INVALID")
-            return [contract]
-
-        def pre_place() -> None:
-            try:
-                self._final(order)
-            except (SessionGuardRejected, AccountSubmissionError):
-                raise
-            except PilotCapRejected as exc:
-                raise SessionGuardRejected(exc.reasons[0]) from exc
-            except (PilotControlRejected, PilotFuseRejected) as exc:
-                raise SessionGuardRejected(exc.reason) from exc
-            except V2PreSubmitBlocked as exc:
-                raise SessionGuardRejected(exc.reason_codes[0]) from exc
-            except Exception as exc:
-                raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
-
-        def place(contract, broker_order):
-            attempt_id = self.risk.grant.attempt_id
-            broker_order.orderRef = attempt_id
-            self.submitted += 1
-            trade = None
-            try:
-                trade = r.ib.placeOrder(contract, broker_order)
-                self._await_ack(trade)
-            finally:
-                # Persist before report normalization or order binding can fail.
-                # Even a timeout has an explicit empty receipt. A missing write
-                # must never be mistaken for one on restart.
-                submitted = trade.order if trade is not None else broker_order
-                executions = [f.execution for f in getattr(trade, "fills", ())]
-                self.acknowledged_ids = frozenset(ex.execId for ex in executions)
-                self.settlement._create(attempt_id, "pilot_ack", {
-                    "account": submitted.account, "order_ref": submitted.orderRef,
-                    "identities": [list(_identity(row)) for row in
-                                   (submitted, getattr(trade, "orderStatus", None), *executions)],
-                    "execution_ids": sorted(self.acknowledged_ids),
-                })
-            if trade is None or getattr(trade.orderStatus, "filled", None) is None:
-                raise ValueError(_REVIEW)
-            return trade
-
-        def submit(ib: Any) -> ExecutionReport:
-            report = submit_order_intent(
-                SimpleNamespace(qualifyContracts=qualified, placeOrder=ib.placeOrder), order,
-                account_id=self.config.account_id, wait_seconds=0, stock_factory=lambda *_: contract, pre_place_check=pre_place,
-            )
-            if report.average_fill_price is not None and not math.isfinite(report.average_fill_price):
-                return replace(report, average_fill_price=None)
-            return report
-
-        before = self.submitted
-        try:
-            report = track_submission(
-                SimpleNamespace(client=r.ib.client, placeOrder=place), order, store=self.settlement,
-                attempt_id=self.risk.grant.attempt_id, source_run_id=self.risk.session.intent_id, clock=r.now,
-                submit=submit,
-            )
-            # SettlementStore uses IB's numeric ID. The account journal needs
-            # the client scope too, since IB can reuse the number across clients.
-            if report.broker_order_id:
-                report = replace(report, broker_order_id=f"{r.ib.client.clientId}:{report.broker_order_id}")
-            return report
-        except SessionGuardRejected as exc:
-            if self.submitted != before:
-                # Dispatch treats this exception type as proof of non-submission.
-                raise RuntimeError(_REVIEW) from exc
-            raise
+        return submit_reserved(self, order)
 
     def _start(self, signal_date: date) -> PilotCycleResult:
         r = self.r
@@ -466,11 +315,14 @@ class _PilotCycle:
             return PilotCycleResult("completed", (), self._evidence(()))
         self.read_scaling = r.build_scaling_reader()
         self.scaling = self.read_scaling()
-        _require(isinstance(self.scaling, CapitalScalingDecision) and self.scaling.lambda_eff is not None,
-                 "OD12_NO_NEW_RISK")
+        _require(isinstance(self.scaling, CapitalScalingDecision), "OD12_NO_NEW_RISK")
         plan = r.plan(signal_date, self.current, self.limits, self.scaling)
-        if "PILOT_ALL_ZERO_TARGETS" in plan.reason_codes:
+        if plan.reason_codes:
             return PilotCycleResult("blocked", plan.reason_codes, self._evidence(plan.reason_codes))
+        if not plan.rebalance:
+            require_zero_order_day(r, plan, self.reconciliation)
+            return PilotCycleResult("completed", (), self._evidence(()))
+        _require(self.scaling.lambda_eff is not None, "OD12_NO_NEW_RISK")
         self.planned = len(plan.orders)
         targets = evaluate_pilot_targets(
             targets=plan.targets, frozen_targets=plan.frozen_targets, is_valid=plan.is_valid,
