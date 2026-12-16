@@ -12,10 +12,9 @@ from types import SimpleNamespace
 from typing import Any
 
 from ib_insync import Stock
-from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common._account_run_lease import Lease
 from quant_platform_kit.common.execution_state import (
-    AccountSubmissionError, ExecutionMarkerStore,
+    AccountSubmissionError,
     build_execution_marker_key, claim_account_owner, submission_binding_digest, submission_intent_digest,
     submission_release_digest,
 )
@@ -39,10 +38,12 @@ from quant_platform_kit.risk.v2_policy import load_v2_policy
 
 from .ibkr_flex_source import FlexReport
 from .order_settlement import SettlementStore, track_submission
+from . import v2_pilot_baseline as baselines
+from .v2_pilot_day_roll import prepare_day
 from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_commission_wait import read_with_commission_wait
-from .v2_pilot_facts import OrderKeys, PilotBaseline, PilotSnapshot, collect_pilot_facts
+from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity, _OrderBook, _WorkingAttempt
 from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
 from .v2_pilot_market import BrokerQuote, read_pilot_market
@@ -50,7 +51,7 @@ from .v2_pilot_rehearsal import (
     PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotNamespace,
     PilotOrderResult, PilotReconciliation,
 )
-from .v2_pilot_run_lease import PilotSession
+from .v2_pilot_run_lease import PilotJournalStore, PilotSession, PilotStore
 from .v2_pilot_runtime import (
     PilotPlan as PilotPlan, PilotRuntime as PilotRuntime, _require, _require_pilot_mode, _require_pilot_wiring,
 )
@@ -69,17 +70,22 @@ _MAX_ACK_TIMEOUT_SECONDS = 30.0
 
 def build_pilot_cycle(runtime: PilotRuntime, *, run_lease: Lease | None = None) -> _PilotCycle:
     """Without an entry lease the cycle can only be inspected, never executed."""
+    cycle = verified_cycle(runtime, run_lease)
+    cycle.batch = cycle.control()
+    cycle.read_fuse()
+    return cycle
+
+
+def verified_cycle(runtime: PilotRuntime, run_lease: Lease | None, *, capture_only: bool = False) -> _PilotCycle:
     r, ns, guard = runtime, runtime.namespace, runtime.guard
     _require_pilot_wiring(r, ns, guard)
     config = r.approved()
     _require_pilot_mode(r, ns, guard, config)
-    _require(config.account_id == ns.account_id == guard.account_id == r.baseline.account_id)
+    _require(config.account_id == ns.account_id == guard.account_id)
     _require(ns.execution_marker.startswith("gs://") and bool(ns.execution_marker[5:].split("/")[0])
              and ns.capital_state != ns.execution_marker)
     cycle = _PilotCycle(r, config, run_lease)
-    cycle.read_identity()
-    cycle.batch = cycle.control()
-    cycle.read_fuse()
+    cycle.read_identity(capture_only=capture_only)
     return cycle
 
 
@@ -98,11 +104,11 @@ class _PilotCycle:
     def __init__(self, runtime: PilotRuntime, config: PilotRuntimeConfig, run_lease: Lease | None):
         self.run_lease = run_lease
         self.r, self.config, self.limits = runtime, config, config.limits
-        self.day = runtime.baseline.trade_date
+        self.day = runtime.now().astimezone(_ET).date()
         self.release_id = submission_release_digest(runtime.release)
-        self.store = ExecutionMarkerStore(local_dir=None, cloud_prefix_uri=runtime.namespace.execution_marker)
+        self.store = PilotJournalStore(local_dir=None, cloud_prefix_uri=runtime.namespace.execution_marker)
         self.settlement = _PilotSettlementStore(self.store, account_id=config.account_id, profile=runtime.binding.strategy_id)
-        self.cap = GcsPilotCapStateStore(runtime.namespace.capital_state)
+        self.cap = PilotStore(runtime.namespace.capital_state)
         self.batch: PilotControlPermit | None = None
         self.orders: list[PilotOrderResult] = []
         self.reconciliation = PilotReconciliation()
@@ -112,7 +118,7 @@ class _PilotCycle:
         self.submitted = 0
         self.acknowledged_ids: frozenset[str] = frozenset()
 
-    def read_identity(self) -> PaperIdentity:
+    def read_identity(self, *, capture_only: bool = False) -> PaperIdentity:
         r = self.r
         observed = r.read_identity()
         live = r.guard.mode == "pilot_live"
@@ -120,7 +126,8 @@ class _PilotCycle:
         _require(observed.broker is r.ib and observed.namespace == r.namespace and observed.account_key == r.binding.account_key
                  and observed.target_id == r.target_id and observed.gateway_mode == mode
                  and observed.permission_source == mode and observed.live_credentials is live
-                 and observed.live_write_access is live and tuple(r.ib.managedAccounts()) == (self.config.account_id,),
+                 and (observed.live_write_access is live or (capture_only and live and observed.live_write_access is False))
+                 and tuple(r.ib.managedAccounts()) == (self.config.account_id,),
                  "PILOT_IDENTITY_MISMATCH")
         return observed
 
@@ -169,8 +176,12 @@ class _PilotCycle:
             raise SessionGuardRejected(market.reason)
         self.market = market
         self.book = _OrderBook(r.ib, dict(r.read_order_keys()), self.settlement)
+        state, _ = baselines.load(r.namespace.baseline_state)
+        _require(state is not None and state.staged is None and state.baseline.trade_date == self.day
+                 and state.registration_sha256 == r.registration_sha256, baselines.REVIEW)
+        assert state is not None
         return collect_pilot_facts(
-            ib=self.book, config=self.config, baseline=r.baseline, quotes=market.quotes,
+            ib=self.book, config=self.config, baseline=state.baseline, quotes=market.quotes,
             flex_report=r.read_flex(), order_keys=self.book.keys, now=r.now(),
         )
 
@@ -188,7 +199,7 @@ class _PilotCycle:
         guard = _BoundGuard(
             session=session, limits=self.limits, load_record=lambda: r.read_document("pilot-live-cap.v1"),
             state_store=self.cap, max_observation_gap=r.max_observation_gap, now=r.now,
-            initialized_store=GcsPilotCapStateStore(r.namespace.capital_state + ".initialized"),
+            initialized_store=PilotStore(r.namespace.capital_state + ".initialized", session),
         )
         guard.working = r._working
         return guard
@@ -407,9 +418,12 @@ class _PilotCycle:
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
         r = self.r
+        _require(self.batch is not None)
         _require(type(signal_date) is date and signal_date <= self.day, "INVALID_SIGNAL_DATE")
         # Observation uses the account journal without creating an order intent or grant.
         self.risk = self._guard(submission_binding_digest({"observe": r.approval_id, "day": self.day.isoformat()}))
+        if result := prepare_day(r, self.config, self.risk, self.day):
+            return result
         self._observe()
         if self.released:
             return PilotCycleResult("completed", (), self._evidence(()))

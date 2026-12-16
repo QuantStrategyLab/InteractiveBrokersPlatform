@@ -25,7 +25,7 @@ B = "gs://example-synthetic-test/"
 LIVE_ACCOUNT = "U" + "1" * 7
 DOCS = {"pilot-live-cap.v1": CAP.encode(), "pilot-execution-limits.v1": json.dumps(LIMITS).encode()}
 PEER = dict(gateway_session="live-gw", account_id=LIVE_ACCOUNT, trading_switch="live-switch",
-            execution_marker=B + "live/marker", capital_state=B + "live/capital", stop_object="live-stop")
+            execution_marker=B + "live/marker", capital_state=B + "live/capital", baseline_state=B + "live/baseline", stop_object="live-stop")
 
 
 def _lease(marker, account):
@@ -37,6 +37,7 @@ def env(**over):
         "SERVICE_NAME": "pilot-paper", "STRATEGY_ID": BINDING.strategy_id, "SPEC_DIGEST": BINDING.spec_digest,
         "WRITER_NAMESPACE": "paper-writer", "WRITER_GENERATION": "gen-1",
         "LEASE_STATE": _lease(B + "paper/marker", ACCOUNT),
+        "BASELINE_STATE": B + "paper/baseline", "ACCOUNT_TYPE": "cash", "MAX_OBSERVATION_GAP_SECONDS": "120",
         "ACCOUNT_KEY": BINDING.account_key, "TARGET_ID": "test-target", "APPROVAL_ID": "approval-a",
         "RISK_TIER": "BALANCED_COMPOUNDING", "GATEWAY_SESSION": "paper-gw", "ACCOUNT_ID": ACCOUNT,
         "TRADING_SWITCH": "paper-switch", "EXECUTION_MARKER": B + "paper/marker",
@@ -99,7 +100,7 @@ def test_writer_and_lease_isolation():
     assert reason({**env(), "IBKR_V2_PAPER_STATE_GCS_URI": env()[PREFIX + "LEASE_STATE"]}) == "legacy_namespace_overlap"
 
 
-@pytest.mark.parametrize("name", sorted(ENV_NAMES - {PREFIX + "PAPER_ENABLED", PREFIX + "LIVE_ENABLED"}))
+@pytest.mark.parametrize("name", sorted(ENV_NAMES - {PREFIX + "PAPER_ENABLED", PREFIX + "LIVE_ENABLED", PREFIX + "REGISTRATION_SHA256"}))
 def test_missing_or_blank_variable_refused(name):
     key = name.removeprefix(PREFIX)
     assert reason(env(**{key: None})) == "missing"
@@ -237,9 +238,10 @@ def test_identity_refusals(monkeypatch):
 
 def live_env():
     peer = {**PEER, "account_id": ACCOUNT, "gateway_session": "paper-gw", "trading_switch": "paper-switch",
-            "execution_marker": B + "paper/marker", "capital_state": B + "paper/capital", "stop_object": "paper-stop"}
+            "execution_marker": B + "paper/marker", "capital_state": B + "paper/capital",
+            "baseline_state": B + "paper/baseline", "stop_object": "paper-stop"}
     return env(SERVICE_NAME="pilot-live", GATEWAY_SESSION="live-gw", ACCOUNT_ID=LIVE_ACCOUNT, TRADING_SWITCH="live-switch",
-               WRITER_NAMESPACE="live-writer", LEASE_STATE=_lease(B + "live/marker", LIVE_ACCOUNT),
+               BASELINE_STATE=B + "live/baseline", WRITER_NAMESPACE="live-writer", LEASE_STATE=_lease(B + "live/marker", LIVE_ACCOUNT),
                EXECUTION_MARKER=B + "live/marker", CAPITAL_STATE=B + "live/capital", STOP_OBJECT="live-stop",
                APPROVAL_PREFIX=B + "live/approvals/", FUSE_URI=B + "live/fuse", HALT_MARKER_URI=B + "live/halt",
                PEER_NAMESPACE_JSON=json.dumps(peer))
@@ -345,3 +347,10 @@ def test_live_readonly_record_cannot_be_rewritten():
     assert wiring.read_identity().live_write_access is False
     rebuilt = PilotWiring(wiring.deployment, read_object=lambda uri: DOCS[uri.rsplit("/", 1)[1]], broker_session=broker)
     assert rebuilt.read_identity().live_write_access is False
+
+
+@pytest.mark.parametrize("bucket", ["x", "ab", "example..test", "bucket-", "a" * 64])
+def test_both_baseline_buckets_must_pass_the_cap_store_parser(bucket):
+    uri = f"gs://{bucket}/baseline"
+    assert reason(env(BASELINE_STATE=uri)) == "malformed"
+    assert reason(env(PEER_NAMESPACE_JSON=json.dumps(PEER | dict(baseline_state=uri)))) == "malformed"

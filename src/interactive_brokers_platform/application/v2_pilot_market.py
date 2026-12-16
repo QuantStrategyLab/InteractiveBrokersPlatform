@@ -44,6 +44,7 @@ class PilotMarketDecision:
     quotes: Mapping[str, PilotQuote] = field(default_factory=dict)
     clock_offset: timedelta | None = None
     recheck: Callable[[datetime], str | None] | None = field(default=None, compare=False, repr=False)
+    market_open: datetime | None = None
 
     @property
     def allowed(self) -> bool:
@@ -281,4 +282,4 @@ def read_pilot_market(
         return PilotMarketDecision("PILOT_QUOTE_INVALID", clock_offset=offset)
 
     recheck = partial(_recheck, clock, window, limits, events, monotonic)
-    return PilotMarketDecision(None, MappingProxyType(quotes), offset, recheck)
+    return PilotMarketDecision(None, MappingProxyType(quotes), offset, recheck, window.market_open)

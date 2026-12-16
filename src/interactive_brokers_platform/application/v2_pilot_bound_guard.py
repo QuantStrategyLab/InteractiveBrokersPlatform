@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from datetime import datetime
+
 from quant_platform_kit.common.execution_state import AccountSubmissionGrant
-from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
+from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, PilotRiskFacts
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from .v2_pilot_facts import PilotBaseline
 from .v2_pilot_live_outcomes import _WorkingAttempts
 from .v2_pilot_run_lease import PilotSession
+
+
+@dataclass(frozen=True, kw_only=True)
+class FlexCloseFacts(PilotRiskFacts):
+    """Freshly read historical statement with a distinct end of coverage."""
+
+    opening: PilotBaseline
+    covered_until: datetime
 
 
 class _BoundGuard(PilotReservationGuard):
@@ -22,7 +34,20 @@ class _BoundGuard(PilotReservationGuard):
         self.session.require_writer_authority()
         return super()._save(state, version, confirm=confirm)
 
+    def _evaluate_loss(self, facts, now, state=None, *, initializing=False):
+        if isinstance(facts, FlexCloseFacts):
+            # recover prepares the next opening before evaluating loss. Price
+            # the close against the opening of the session that just ended.
+            b = facts.opening
+            facts = replace(facts, exposure=replace(facts.exposure, trade_date=b.trade_date),
+                            loss=replace(facts.loss, first_day=b.trade_date == b.pilot_start,
+                                         day_start_nav_usd=b.day_start_nav_usd))
+        return super()._evaluate_loss(facts, now, state, initializing=initializing)
+
     def _merge(self, state, facts, fills, journal, reconciliation, amounts, bound_attempt):
+        if isinstance(facts, FlexCloseFacts):
+            # Fresh Flex reads cover historical sessions only through their close.
+            state = replace(state, watermark=facts.covered_until)
         # QPK reconstructs gross from a float average. Supply the original
         # decimal total for those observations that cannot round-trip exactly.
         for item in state.pending:

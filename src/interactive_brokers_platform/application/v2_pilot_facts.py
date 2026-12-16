@@ -184,19 +184,30 @@ def _working(
 
 
 def _executions(
-    ib: Any, config: PilotRuntimeConfig, prior: PilotBaseline, now: datetime, keys: OrderKeys,
-    day_start: datetime,
-) -> dict[str, tuple[PilotFill, str, str, datetime, Decimal | None]]:
+    ib: Any, config: PilotRuntimeConfig, prior: PilotBaseline | None, now: datetime, keys: OrderKeys,
+    day_start: datetime, include_overnight: bool = False,
+) -> dict[str, tuple[PilotFill, str, str, datetime, Decimal | None, tuple[int, int, int, str]]]:
     from ib_insync import ExecutionFilter
 
     # An interval spanning 20:00 ET needs earlier fills for cash only.
-    start = min(day_start, prior.observed_at).replace(microsecond=0)
+    start = (min(day_start, prior.observed_at) if prior else day_start).replace(microsecond=0)
     request = ExecutionFilter(acctCode=config.account_id, time=start.astimezone(timezone.utc).strftime("%Y%m%d %H:%M:%S UTC"))
     rows = _load_recent_executions(ib, execution_filter=request, require_response=True)
     # ib_insync attaches commissions to the first Fill instance, which may
-    # predate reqExecutions. Use the cache only for matching native reports.
-    reports = {f.execution.execId: f.commissionReport for f in ib.fills()
-               if f.execution.acctNumber == config.account_id and f.execution.time >= start}
+    # predate reqExecutions. A roll also checks retained overnight fills.
+    cached = [f for f in ib.fills() if f.execution.acctNumber == config.account_id and f.execution.time >= start]
+    reports = {f.execution.execId: f.commissionReport for f in cached}
+    if include_overnight:
+        # A continuous session retains live deliveries across the history reset.
+        midnight = datetime.combine(now.astimezone(_ET).date(), time.min, _ET)
+        rows += tuple(f for f in cached if f.execution.time < midnight)
+
+    unique = _execution_rows(config, now, keys, start, rows, reports)
+    _require((prior is None or prior.execution_ids <= unique.keys()) and reports.keys() <= unique.keys())
+    return unique
+
+
+def _execution_rows(config, now, keys, start, rows, reports):
     unique = {}
     for row in rows:
         ex = row.execution
@@ -214,12 +225,12 @@ def _executions(
         if report.execId:
             _require(report.execId == eid and report.currency == "USD")
             fee = _number(report.commission)
-        evidence = (fill, symbol, ex.side, ex.time, fee)
+        identity = (ex.permId, ex.clientId, ex.orderId, getattr(ex, "orderRef", ""))
+        evidence = (fill, symbol, ex.side, ex.time, fee, identity)
         if eid in unique:
             _require(unique[eid] == evidence)
             continue
         unique[eid] = evidence
-    _require(prior.execution_ids <= unique.keys() and reports.keys() <= unique.keys())
     return unique
 
 
@@ -273,14 +284,15 @@ def _confirm_book(read_book: Any, book: Any) -> tuple[Any, bool]:
 
 
 def _read_account(
-    ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline, now: datetime,
+    ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline | None, now: datetime,
     quotes: Mapping[str, PilotQuote], order_keys: OrderKeys, day_start: datetime,
+    include_overnight: bool = False,
 ) -> tuple[Any, dict[str, Decimal], bool]:
     def read_book():
         # Freeze each response before the next request can update live IB objects.
         positions = _positions(ib.reqPositions(), config, now)
-        orders = _working(load_read_only_open_trades(ib), config, baseline.trade_date, order_keys, quotes, now)
-        executions = _executions(ib, config, baseline, now, order_keys, day_start)
+        orders = _working(load_read_only_open_trades(ib), config, day_start.date() + timedelta(days=1), order_keys, quotes, now)
+        executions = _executions(ib, config, baseline, now, order_keys, day_start, include_overnight)
         return positions, orders, executions
 
     timeout, errors = ib.RequestTimeout, ib.RaiseRequestErrors
@@ -297,7 +309,7 @@ def _read_account(
 
 def _interval_fills(executions: Mapping[str, Any], baseline: PilotBaseline) -> list[CashEventFill]:
     interval_fills = []
-    for fill, symbol, side, when, fee in executions.values():
+    for fill, symbol, side, when, fee, _ in executions.values():
         if when <= baseline.observed_at or fill.execution_id in baseline.execution_ids:
             continue
         sign = 1 if side == "BOT" else -1
@@ -385,7 +397,7 @@ def collect_pilot_facts(
     book, values, nav_consistent = _read_account(ib, config, baseline, now, quotes, order_keys, day_start)
 
     positions, orders, executions = book
-    fills = tuple(fill for fill, _, _, when, _ in executions.values() if when >= day_start)
+    fills = tuple(fill for fill, _, _, when, _, _ in executions.values() if when >= day_start)
     interval_fills = _interval_fills(executions, baseline)
 
     cash, settled = values["TotalCashValue"], values["SettledCash"]
