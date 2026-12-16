@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import math
@@ -13,7 +13,8 @@ import time
 from typing import Any
 
 from ib_insync import Stock
-from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError
+from quant_platform_kit.common.observability_contracts import build_broker_heartbeat_observation
+from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError, PilotQuote
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .v2_pilot_market import BrokerQuote
@@ -91,6 +92,7 @@ class _Capture:
         self.bid_ask_id = bid_ask_id
         self.last_id = last_id
         self.live: set[int] = set()
+        self.types: dict[int, int] = {}
         self.book: tuple[datetime, Decimal, Decimal] | None = None
         self.trade: tuple[datetime, Decimal] | None = None
         self.invalid = False
@@ -100,6 +102,8 @@ class _Capture:
             raise ValueError
         if method == "marketDataType":
             (kind,) = fields
+            if type(kind) is int:
+                self.types[req_id] = kind
             if type(kind) is not int or kind != 1:
                 raise ValueError
             self.live.add(req_id)
@@ -127,6 +131,41 @@ class _Capture:
         event_time, bid, ask = self.book
         trade_time, trade = self.trade
         return BrokerQuote(symbol, "USD", "STK", source, 1, bid, ask, event_time, trade, trade_time)
+
+
+@dataclass
+class QuoteEvidence:
+    """Diagnostics survive a failed open. Only an active, intact capture can attest health."""
+
+    streams: dict[str, _Capture] = field(default_factory=dict)
+    qualified: list[str] = field(default_factory=list)
+    error_codes: list[int] = field(default_factory=list)
+    active: bool = False
+    invalidated: bool = False
+    latency_ms: float = 0
+
+    def healthy(self) -> bool:
+        return self.active and not self.invalidated and bool(self.streams) and all(
+            not s.invalid and s.book and s.trade for s in self.streams.values()
+        )
+
+    def heartbeat(self, now: datetime) -> dict[str, object]:
+        if not self.healthy():
+            return build_broker_heartbeat_observation("market_data", "failed", now)
+        oldest = min(tick[0] for s in self.streams.values() for tick in (s.book, s.trade) if tick)
+        return build_broker_heartbeat_observation("market_data", "ok", oldest, self.latency_ms)
+
+    def report(self, sampled: Mapping[str, PilotQuote]) -> dict[str, Any]:
+        return dict(
+            qualified=list(self.qualified), error_codes=list(self.error_codes),
+            streams={symbol: dict(
+                bid_ask_type=s.types.get(s.bid_ask_id), trade_type=s.types.get(s.last_id),
+                sampled_at=sampled[symbol].as_of.isoformat() if symbol in sampled else None,
+                last_callback_at=s.book[0].isoformat() if s.book else None,
+                trade_time=s.trade[0].isoformat() if s.trade else None,
+                invalid=s.invalid,
+            ) for symbol, s in self.streams.items()},
+        )
 
 
 def _intercept(
@@ -180,7 +219,7 @@ def _subscribe(ib: Any, stack: ExitStack, requests: dict[int, _Capture], contrac
 
 
 def _open(
-    ib: Any, limits: PilotExecutionLimits, source: str, stack: ExitStack,
+    ib: Any, limits: PilotExecutionLimits, source: str, stack: ExitStack, evidence: QuoteEvidence,
 ) -> Callable[[str], BrokerQuote]:
     if not limits.allowed_symbols or not _text(source) or source not in limits.allowed_quote_sources:
         raise PilotLimitError("PILOT_APPROVAL_INVALID")
@@ -189,16 +228,19 @@ def _open(
         raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
     pins = {s: contract_pin(limits, s) for s in sorted(limits.allowed_symbols)}
     requests: dict[int, _Capture] = {}
-    invalidated = False
 
     def on_error(req_id: int, code: int, *_: Any) -> None:
-        nonlocal invalidated
+        if type(code) is int:
+            evidence.error_codes.append(code)
         if code != 1102 and (code in _STREAM_LOSS_CODES or req_id in requests):
-            invalidated = True
+            evidence.invalidated = True
 
     ib.errorEvent.connect(on_error)
     stack.callback(ib.errorEvent.disconnect, on_error)
-    contracts = {s: qualify_pinned(ib, s, pin) for s, pin in pins.items()}
+    contracts = {}
+    for symbol, pin in pins.items():
+        contracts[symbol] = qualify_pinned(ib, symbol, pin)
+        evidence.qualified.append(symbol)
     for name in ("marketDataType", "tickByTickBidAsk", "tickString", "priceSizeTick", "tickSize"):
         original = getattr(ib.wrapper, name)
         if not callable(original):
@@ -208,23 +250,30 @@ def _open(
 
     ib.reqMarketDataType(1)
     deadline = time.monotonic() + timeout
-    streams = {s: _subscribe(ib, stack, requests, contract) for s, contract in contracts.items()}
-    stack.callback(streams.clear)
+    streams = evidence.streams
+    for symbol, contract in contracts.items():
+        streams[symbol] = _subscribe(ib, stack, requests, contract)
 
     def read_quote(symbol: str) -> BrokerQuote:
-        if invalidated:
+        if evidence.invalidated or not evidence.active or streams is not evidence.streams:
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
         if symbol not in streams:
             raise PilotLimitError("PILOT_QUOTE_CONTRACT")
         check_contract(contracts[symbol], symbol, pins[symbol])
         return streams[symbol].read(symbol, source)
 
-    while not invalidated and not any(stream.invalid for stream in streams.values()):
+    _wait_for_ticks(ib, evidence, deadline)
+    return read_quote
+
+
+def _wait_for_ticks(ib: Any, evidence: QuoteEvidence, deadline: float) -> None:
+    streams = evidence.streams
+    while not evidence.invalidated and not any(stream.invalid for stream in streams.values()):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         if all(stream.book and stream.trade for stream in streams.values()):
-            return read_quote
+            return
         if not ib.waitOnUpdate(timeout=remaining):
             break
     raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
@@ -232,14 +281,26 @@ def _open(
 
 @contextmanager
 def build_quote_reader(
-    ib: Any, *, limits: PilotExecutionLimits, source: str,
+    ib: Any, *, limits: PilotExecutionLimits, source: str, evidence: QuoteEvidence | None = None,
 ) -> Iterator[Callable[[str], BrokerQuote]]:
     """Open once, wait for initial live events, then serve only in-memory reads."""
+    if evidence is None:
+        evidence = QuoteEvidence()
+    evidence.streams = {}
+    evidence.qualified.clear()
+    evidence.error_codes.clear()
+    evidence.active = evidence.invalidated = False
+    started = time.monotonic()
     with ExitStack() as stack:
         try:
-            reader = _open(ib, limits, source, stack)
+            reader = _open(ib, limits, source, stack, evidence)
         except PilotLimitError:
             raise
         except Exception:
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE") from None
-        yield reader
+        evidence.latency_ms = (time.monotonic() - started) * 1000
+        evidence.active = True
+        try:
+            yield reader
+        finally:
+            evidence.active = False

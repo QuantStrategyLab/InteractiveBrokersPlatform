@@ -69,14 +69,25 @@ def _sessions(first: date, through: date, day: date) -> dict[date, tuple[datetim
     return windows
 
 
-def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None) -> Measurement:
-    report = r.read_flex()
+def activity_window(report: FlexReport, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None):
     require_final_activity(report)
     ledger = build_flex_ledger(report, expected_account_ids=[config.account_id])
     require(ledger["currency"] == "USD" and ledger["account_capabilities"] == "CASH")
     through = date.fromisoformat(ledger["period"]["to"])
     require(through < day and date.fromisoformat(ledger["period"]["from"]) <= (old.trade_date if old else through))
     sessions = _sessions(old.trade_date if old else through, through, day)
+    return ledger, through, sessions
+
+
+def stable_book(book, values: dict[str, Decimal], stable: bool):
+    positions, orders, executions = book
+    require(stable and not orders and all(values[tag].is_finite() for tag in _LOSS_TAGS))
+    return positions, executions
+
+
+def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None) -> Measurement:
+    report = r.read_flex()
+    ledger, through, sessions = activity_window(report, config, day, old)
     keys = dict(r.read_order_keys()) if old else {}
     with r.open_quotes(config.limits) as read_quote:
         market = read_pilot_market(r.ib, limits=config.limits, read_quote=read_quote, utc_now=r.now, monotonic=r.monotonic)
@@ -87,8 +98,7 @@ def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBa
     now = r.now()
     cutoff = sessions[through][1]
     book, values, stable = _read_account(r.ib, config, old, now, market.quotes, keys, cutoff, include_overnight=True)
-    positions, orders, executions = book
-    require(stable and not orders and all(values[tag].is_finite() for tag in _LOSS_TAGS))
+    positions, executions = stable_book(book, values, stable)
     requested = min(cutoff, old.observed_at) if old else cutoff
     gateway, confirmations = execution_coverage(r, cutoff, now)
     start = max(requested.replace(microsecond=0), gateway)

@@ -11,12 +11,18 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
+import logging
 import os
+import re
+from time import perf_counter
+from types import MappingProxyType
 from typing import Any, NamedTuple
 import weakref
 
+from quant_platform_kit.common.observability_contracts import build_broker_heartbeat_observation
 from quant_platform_kit.risk.v2_policy import load_v2_policy
 
+from .v2_paper_autonomous_route import vps_probe_heartbeat
 from .v2_paper_execute_route import PAPER_PORTS, load_halt_marker
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_rehearsal import PaperIdentity
@@ -37,6 +43,7 @@ class _ConnectionRecord(NamedTuple):
     ib: Any
     requested_port: int
     readonly: bool
+    vps: Mapping[str, object]
 
 
 _ISSUED: weakref.WeakKeyDictionary[BrokerSession, _ConnectionRecord] = weakref.WeakKeyDictionary()
@@ -69,12 +76,50 @@ def _record(broker: object) -> _ConnectionRecord | None:
     return _ISSUED.get(broker) if type(broker) is BrokerSession else None
 
 
+def require_client_id(client_id: int) -> None:
+    # ib_insync requests automatic order binding for client zero even in readonly mode.
+    if type(client_id) is not int or client_id <= 0:
+        raise PilotWiringError("broker_client_id_invalid")
+
+
+# Cover every account format accepted by the pilot, including accounts
+# returned by the Gateway before the configured identity has been checked.
+_ACCOUNT_NUMBER = re.compile(r"(?:DU|[UFI])[0-9]+", re.IGNORECASE)
+
+
+def _redact_accounts(record: logging.LogRecord) -> bool:
+    record.msg = _ACCOUNT_NUMBER.sub("<account-id>", record.getMessage())
+    record.args = ()
+    if record.exc_info:
+        record.exc_text = logging.Formatter().formatException(record.exc_info)
+        record.exc_info = None
+    if record.exc_text:
+        record.exc_text = _ACCOUNT_NUMBER.sub("<account-id>", record.exc_text)
+    if record.stack_info:
+        record.stack_info = _ACCOUNT_NUMBER.sub("<account-id>", record.stack_info)
+    return True
+
+
+def _protect_connection_logs() -> None:
+    # Parent logger filters do not run for propagated records. addFilter
+    # installs the same callable only once, including across reconnects.
+    for name in (
+        "ib_insync", "ib_insync.ib", "ib_insync.client", "ib_insync.wrapper", "ib_insync.Decoder",
+        "ib_insync.flexreport", "ib_insync.IBC", "ib_insync.Watchdog", "quant_platform_kit.ibkr.connection",
+    ):
+        logging.getLogger(name).addFilter(_redact_accounts)
+
+
 def connect_broker(
     connector: Callable[..., Any], *, host: str, port: int, client_id: int, timeout: int, readonly: bool,
 ) -> BrokerSession:
+    require_client_id(client_id)
+    _protect_connection_logs()
+    started = perf_counter()
     ib = connector(host, port, client_id, timeout=timeout, readonly=readonly)
+    ib.RequestTimeout = timeout
     session = BrokerSession(_ISSUE_TOKEN)
-    _ISSUED[session] = _ConnectionRecord(ib, port, readonly)
+    _ISSUED[session] = _ConnectionRecord(ib, port, readonly, MappingProxyType(vps_probe_heartbeat(started)))
     return session
 
 
@@ -87,7 +132,7 @@ def read_gcs_object(uri: str) -> bytes:
 
 @dataclass(frozen=True, repr=False)
 class PilotWiring:
-    """Built only from a ``PilotDeployment``. Later PRs assemble the runtime from it."""
+    """Bind pinned deployment inputs to a measured Gateway connection."""
 
     deployment: PilotDeployment
     read_object: Callable[[str], bytes] = read_gcs_object
@@ -149,6 +194,25 @@ class PilotWiring:
         if record is None:
             raise PilotWiringError("broker_session_forged")
         return record
+
+    def gateway_heartbeat(self, now: Callable[[], datetime]) -> dict[str, object]:
+        ib: Any = self.read_identity().broker
+        started = perf_counter()
+        try:
+            stamp = ib.reqCurrentTime()
+            if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+                raise ValueError
+        except Exception:
+            return build_broker_heartbeat_observation("ibkr_gateway", "failed", now())
+        return build_broker_heartbeat_observation("ibkr_gateway", "ok", stamp, (perf_counter() - started) * 1000)
+
+    def read_vps_probe(self) -> dict[str, object]:
+        return dict(self._connection().vps)
+
+    def observe_broker(self) -> Any:
+        if self.deployment.mode != "paper" or self._connection().readonly is not True:
+            raise PilotWiringError("readonly_paper_required")
+        return self.read_identity().broker
 
     def broker(self) -> Any:
         """Return the exact adapter measured by read_identity."""

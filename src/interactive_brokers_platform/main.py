@@ -391,5 +391,10 @@ class _InteractiveBrokersMainFacade(types.ModuleType):
 
 sys.modules[__name__].__class__ = _InteractiveBrokersMainFacade
 
+if os.environ.get("IBKR_V2_PILOT_OBSERVE_ENABLED") == "true":
+    from interactive_brokers_platform.application.v2_pilot_observe_route import register_observe_route
+
+    register_observe_route(sys.modules[__name__])
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))

@@ -1,0 +1,156 @@
+"""One diagnostic PAPER cycle. Only the HTTP adapter can publish its report."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from typing import Any
+
+from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
+
+from ..application.v2_pilot_baseline import BaselineState, require
+from ..application.v2_pilot_coverage import TradeConfirmation, check_coverage
+from ..application.v2_pilot_facts import _ET
+from ..application.v2_pilot_flex import FlexEvidenceError
+from ..application.v2_pilot_measurement import Measurement, activity_window, stable_book
+from ..application.v2_pilot_observe import ObserveRuntime, preview_plan, preview_roll
+from ..application.v2_pilot_quotes import QuoteEvidence
+from ..application.v2_pilot_signal_state import SignalError
+from ..application.ibkr_flex_source import FlexReport
+
+
+@dataclass(frozen=True)
+class _Coverage:
+    report: FlexReport
+    ledger: dict[str, Any]
+    through: date
+    sessions: dict[date, tuple[datetime, datetime]]
+    gateway_start: datetime
+    confirmations: tuple[TradeConfirmation, ...]
+
+
+def _coverage(
+    r: ObserveRuntime, saved: BaselineState | None, day: date, result: dict[str, Any],
+) -> _Coverage | None:
+    evidence = result["coverage"]["flex_gap"]
+    reason = "ACTIVITY_UNAVAILABLE"
+    try:
+        report = r.read_flex()
+        reason = "ACTIVITY_WINDOW_INVALID"
+        old = saved.baseline if saved and saved.baseline.trade_date < day else None
+        ledger, through, sessions = activity_window(report, r.config, day, old)
+        evidence["activity_final"] = True
+        cutoff = sessions[through][1]
+        midnight = datetime.combine(day, time.min, _ET)
+        evidence.update(through=through.isoformat(), cutoff=cutoff.isoformat())
+        result["coverage"]["gateway"]["start"] = midnight.isoformat()
+        reason = "TRADE_CONFIRMATION_UNAVAILABLE"
+        gap = r.read_trade_confirmations(cutoff, midnight)
+        evidence.update(start=gap.coverage_start.isoformat(), end=gap.coverage_end.isoformat(), rows=len(gap.rows))
+        reason = "TRADE_CONFIRMATION_GAP"
+        if any(row.execution_time >= cutoff for row in gap.rows):
+            reason = "EXECUTION_SINCE_CUTOFF"
+        rows = check_coverage(r.config.account_id, gap, cutoff, midnight)
+        evidence.update(passed=True, reason=None)
+        return _Coverage(report, ledger, through, sessions, midnight, rows)
+    except FlexEvidenceError as exc:
+        reason = exc.reason
+    except Exception:
+        # Provider text can include account numbers, query identifiers or credentials.
+        pass
+    evidence["reason"] = reason
+    result["reasons"].append(reason)
+    return None
+
+
+def _measure(
+    r: ObserveRuntime, saved: BaselineState | None, coverage: _Coverage | None,
+    day: date, result: dict[str, Any],
+) -> Measurement | None:
+    evidence = QuoteEvidence()
+    sampled = {}
+    gateway = result["coverage"]["gateway"]
+    reason = "PILOT_ORDER_KEYS_UNAVAILABLE"
+    try:
+        old = saved.baseline if saved else None
+        keys = r.read_order_keys() if old and coverage else {}
+        reason = "PILOT_QUOTE_UNAVAILABLE"
+        with r.open_market(evidence) as market:
+            sampled = market.quotes
+            if market.reason:
+                raise PilotLimitError(market.reason)
+            if coverage is None:
+                return None
+            reason = "PILOT_FACTS_INCOMPLETE"
+            require(market.market_open == coverage.sessions[day][0])
+            cutoff = coverage.sessions[coverage.through][1]
+            now = r.now()
+            gateway.update(reason=reason, end=now.isoformat())
+            book, values, stable = r.read_account(old, now, market, keys, cutoff)
+            positions, executions = stable_book(book, values, stable)
+            if any(row[3] >= cutoff for row in executions.values()):
+                gateway["reason"] = "EXECUTION_SINCE_CUTOFF"
+                raise PilotLimitError("EXECUTION_SINCE_CUTOFF")
+            gateway.update(passed=True, reason=None)
+            requested = min(cutoff, old.observed_at) if old else cutoff
+            start = max(requested.replace(microsecond=0), coverage.gateway_start)
+            if market.recheck is None:
+                raise PilotLimitError("PILOT_CLOCK_INVALID")
+            if error := market.recheck(r.now()):
+                raise PilotLimitError(error)
+            if not evidence.healthy():
+                raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
+            return Measurement(now, coverage.sessions, start, coverage.confirmations, coverage.through,
+                               market, coverage.report, coverage.ledger, positions, executions, values)
+    except PilotLimitError as exc:
+        reason = exc.code
+    except Exception:
+        pass
+    finally:
+        result["quotes"] = evidence.report(sampled)
+    result["reasons"].append(reason)
+    return None
+
+
+def run_pilot_observe(runtime: ObserveRuntime) -> dict[str, Any]:
+    if not isinstance(runtime, ObserveRuntime):
+        raise TypeError("readonly_paper_required")
+    now = runtime.now()
+    day = now.astimezone(_ET).date()
+    report: dict[str, Any] = dict(
+        target_id=runtime.config.limits.target_id, observed_at=now.isoformat(), status="blocked",
+        coverage=dict(flex_gap=dict(passed=False), gateway=dict(passed=False, reason="NOT_CHECKED")),
+        roll=None, plan=None, reasons=[],
+    )
+    try:
+        saved = runtime.read_baseline()
+        if saved is None:
+            report["reasons"].append("PILOT_BASELINE_MISSING")
+    except Exception:
+        saved = None
+        report["reasons"].append("PILOT_BASELINE_INVALID")
+    coverage = _coverage(runtime, saved, day, report)
+    measurement = _measure(runtime, saved, coverage, day, report)
+    if measurement is None or saved is None:
+        return report
+    reason = "PILOT_ROLL_PREVIEW_FAILED"
+    try:
+        candidates, snapshot, signal = preview_roll(runtime, saved, measurement)
+        report["roll"] = dict(
+            from_date=saved.baseline.trade_date.isoformat(),
+            sessions=[dict(trade_date=b.trade_date.isoformat(), flex_through=b.flex_through.isoformat(),
+                           day_start_nav_usd=str(b.day_start_nav_usd)) for b in candidates],
+        )
+        reason = "PILOT_PLAN_UNAVAILABLE"
+        plan = preview_plan(runtime.config, snapshot, signal)
+        report["plan"] = plan
+        report["reasons"].extend(plan["reasons"])
+        if plan["valid"] and not report["reasons"]:
+            report["status"] = "observed"
+    except SignalError as exc:
+        report["reasons"].extend(exc.reasons)
+    except PilotLimitError as exc:
+        report["reasons"].append(exc.code)
+    except Exception:
+        report["reasons"].append(reason)
+    return report

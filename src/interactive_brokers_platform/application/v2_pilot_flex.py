@@ -24,6 +24,12 @@ _ACTIVITY_EVIDENCE = {
 }
 
 
+class FlexEvidenceError(ValueError):
+    def __init__(self, reason: str):
+        super().__init__(REVIEW)
+        self.reason = reason
+
+
 def _secret(env: Mapping[str, str], name: str) -> str:
     value = env.get(name)
     pattern = r"[!-~]+" if name == TOKEN else r"[0-9]+"
@@ -80,7 +86,8 @@ def _section(report: flex.FlexReport, account: str) -> tuple[Element, Element]:
     require(statements.get("count", "1") == "1" and statement.tag == "FlexStatement")
     require(statement.get("accountId") == account and section.tag == "TradeConfirms")
     # A successful GetStatement, dates or a generation timestamp alone do not prove finality.
-    require(statement.get("status") == "Final")
+    if statement.get("status") != "Final":
+        raise FlexEvidenceError("TRADE_CONFIRMATION_NOT_FINAL")
     require(section.get("count", str(len(section))) == str(len(section)))
     for node in root.iter():
         require(node.get("status", "Final") == "Final" and node.get("accountId", account) == account)
@@ -97,7 +104,8 @@ def _parse(report: flex.FlexReport, account: str, start: datetime, end: datetime
     # Dates select bookings. At 20:00 ET a fill can already belong to tomorrow.
     lower = datetime.combine(first, time.min, _ET)
     upper = min(datetime.combine(last, time(20), _ET), generated)
-    require(lower <= start < end <= upper)
+    if not lower <= start < end <= upper:
+        raise FlexEvidenceError("TRADE_CONFIRMATION_GAP")
     rows = [_row(row, account) for row in section]
     require(len({r.execution_id for r in rows}) == len(rows))
     require(all(first <= r.trade_date <= last and r.execution_time <= generated for r in rows))
@@ -109,7 +117,9 @@ def require_final_activity(report: flex.FlexReport) -> None:
     require(root.get("type") == "AF")
     for node in root.iter():
         if node.tag in _ACTIVITY_EVIDENCE or "status" in node.attrib:
-            require(node.get("status") == "Final")
+            if node.get("status") != "Final":
+                section = node.tag if node.tag in _ACTIVITY_EVIDENCE else "Other"
+                raise FlexEvidenceError("ACTIVITY_NOT_FINAL_" + section)
         require(not {"partial", "pending", "provisional", "truncated", "errorCode"} & node.attrib.keys())
 
 
@@ -137,6 +147,8 @@ def flex_readers(account: str, env: Mapping[str, str]) -> tuple[
         report = flex.collect_activity_flex_xml(request)
         try:
             return _parse(report, account, start, end)
+        except FlexEvidenceError:
+            raise
         except (KeyError, ValueError, OverflowError):
             raise ValueError(REVIEW) from None
 
