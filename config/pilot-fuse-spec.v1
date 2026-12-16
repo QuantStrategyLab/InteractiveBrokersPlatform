@@ -1,0 +1,56 @@
+{
+  "schema_version": "pilot-fuse-spec.v1",
+  "producer_version": "pilot-fuse-producer.v1",
+  "enforcement_mode": "enforce",
+  "calendar": "XNYS",
+  "sessions": ["regular", "half_day"],
+  "outside_session": "no_write",
+  "generated_at": "utc_now",
+  "valid_until": {
+    "min": [{"base": "generated_at", "add_seconds": "limits.max_fuse_age_seconds"}, "session.market_close"]
+  },
+  "loss_breakers_armed": {
+    "all": {
+      "PilotReservationGuard.read_state": "success",
+      "limits.cap_record.binding": {"equals": "deployment.binding"},
+      "state.account_key": {"equals": "deployment.binding.account_key"},
+      "limits.max_daily_loss_usd": {"gt": 0},
+      "limits.cap_record.max_loss": {"gt": 0}
+    }
+  },
+  "trip": {
+    "any": {
+      "max_loss_latched_at": {"ne": null},
+      "daily_latched_on": {"equals": "trade_date"},
+      "loss_evidence_stopped_at": {"ne": null},
+      "review_required": true,
+      "init_incomplete": true
+    }
+  },
+  "healthy": {
+    "when": {"all": {"loss_breakers_armed": true, "trip": false}},
+    "fuse_level": "L0",
+    "fuse_latched": false,
+    "blocks_orders": false,
+    "blocks_eligibility": false
+  },
+  "blocking": {
+    "when": {"any": {"loss_breakers_armed": false, "trip": true}},
+    "fuse_level": "L1",
+    "fuse_latched": true,
+    "blocks_orders": true,
+    "blocks_eligibility": true
+  },
+  "observation_error": {
+    "loss_breakers_armed": false,
+    "result": "blocking",
+    "reasons": ["GUARD_UNREADABLE", "OBSERVATION_FAILED", "LOSS_LIMITS_UNBOUND"]
+  },
+  "rearm": "recompute_each_observation",
+  "publication": ["read_generation_before_guard", "strictly_increasing_generated_at", "skip_cas_if_fresh_utc_now_at_or_after_session_close", "generation_match_or_create", "verify_exact_bytes"],
+  "same_generation_race": {
+    "outcome": "A pending healthy write can win the CAS after a later guard stop.",
+    "max_age_seconds_from_generated_at": "limits.max_fuse_age_seconds",
+    "execution": "Execution reads the QPK guard directly and blocks on review or active latches regardless of FUSE."
+  }
+}
