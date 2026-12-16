@@ -39,7 +39,13 @@
     "tests/test_v2_pilot_rehearsal.py",
     "src/interactive_brokers_platform/application/v2_pilot_wiring.py",
     "src/interactive_brokers_platform/application/v2_pilot_wiring_config.py",
-    "tests/test_v2_pilot_wiring.py"
+    "tests/test_v2_pilot_wiring.py",
+    "src/interactive_brokers_platform/application/v2_pilot_flex.py",
+    "src/interactive_brokers_platform/application/v2_pilot_order_keys.py",
+    "src/interactive_brokers_platform/application/v2_pilot_status.py",
+    "tests/test_v2_pilot_flex.py",
+    "tests/test_v2_pilot_order_keys.py",
+    "tests/test_v2_pilot_status.py"
   ],
   "extraPaths": [
     "src",

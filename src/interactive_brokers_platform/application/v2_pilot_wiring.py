@@ -1,12 +1,12 @@
 """Pinned approvals and measured identity for the IB pilot runtime.
 
-This is the foundation only: no routes, no state surface, no quotes or plans.
+This supplies status readers without routes, quotes or plans.
 It never submits orders.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -20,6 +20,7 @@ from quant_platform_kit.risk.v2_policy import load_v2_policy
 from .v2_paper_execute_route import PAPER_PORTS, load_halt_marker
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_rehearsal import PaperIdentity
+from .v2_pilot_status import PilotStatusInputs, status_inputs
 from .v2_pilot_wiring_config import APPROVED_DOCUMENTS, PilotDeployment, PilotWiringError
 
 CONTROL_TOKEN_ENV = "RUNTIME_CONTROL_CONFIG_READ_TOKEN"
@@ -125,6 +126,9 @@ class PilotWiring:
             target_id=deployment.target_id, risk_tier=deployment.risk_tier,
             approval_id=deployment.approval_id, spec=load_v2_policy(), now=now,
         )
+
+    def status_inputs(self, now: Callable[[], datetime], environ: Mapping[str, str] | None = None) -> PilotStatusInputs:
+        return status_inputs(self, now, os.environ if environ is None else environ)
 
     def read_halt(self) -> object | None:
         return load_halt_marker(self.deployment.halt_marker_uri)

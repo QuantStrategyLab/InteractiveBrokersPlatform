@@ -49,9 +49,10 @@ def _report(pilot, *, trades="", shares=0, cash="1000", nav="1000", closes=()):
     )
     position = f'''<OpenPosition accountId="{account}" model="" assetCategory="STK" currency="USD"
         symbol="QLD" reportDate="{end}" position="{shares}" fifoPnlUnrealized="{closes[-1] - 1000 if closes else 0}" levelOfDetail="SUMMARY"/>'''
-    rows = f'''<CashTransactions/><CorporateActions/><Trades>{trades}</Trades><OpenPositions>{position if shares else ""}</OpenPositions>
-        <EquitySummaryInBase>{equity}</EquitySummaryInBase>
-        <CashReport><CashReportCurrency accountId="{account}" model="" currency="USD"
+    rows = f'''<CashTransactions status="Final"/><CorporateActions status="Final"/>
+        <Trades status="Final">{trades}</Trades><OpenPositions status="Final">{position if shares else ""}</OpenPositions>
+        <EquitySummaryInBase status="Final">{equity}</EquitySummaryInBase>
+        <CashReport status="Final"><CashReportCurrency accountId="{account}" model="" currency="USD"
         fromDate="20261206" toDate="{end}" endingCash="{cash}" endingSettledCash="{cash}"/></CashReport>'''
     raw = report(end=end, events=rows)
     return replace(raw, content=raw.content.replace(support.ACCOUNT.encode(), account.encode()))
@@ -185,9 +186,9 @@ def test_no_stage_over_unexplained_prior_history(monkeypatch, fault):
         pilot.ib.reports = [fill("a", fee=0), fill("b", side="SLD", fee=0)]
     flex = _report(pilot, trades=_trade(pilot, "a") if fault == "flex_only" else "")
     if fault == "gap":
-        flex = replace(flex, content=flex.content.replace(b"<Trades></Trades>", b""))
+        flex = replace(flex, content=flex.content.replace(b'<Trades status="Final"></Trades>', b""))
     if fault == "cash_gap":
-        flex = replace(flex, content=flex.content.replace(b"<CorporateActions/>", b""))
+        flex = replace(flex, content=flex.content.replace(b'<CorporateActions status="Final"/>', b""))
     if fault == "period":
         flex = replace(flex, content=flex.content.replace(b"20261208", b"20261207"))
     if fault == "close":
@@ -252,7 +253,7 @@ def test_publish_generation_conflict_retries_only_publication(monkeypatch):
     def conflict(uri, state, version, guard):
         if not state.staged:
             prior, current = _saved(pilot)
-            assert store.compare_and_set(replace(prior, fuse_latest_generated_at=NOW).dump(), current)
+            assert store.compare_and_set(prior.dump(), current)
         return save(uri, state, version, guard)
 
     with monkeypatch.context() as patch:
@@ -263,7 +264,7 @@ def test_publish_generation_conflict_retries_only_publication(monkeypatch):
     monkeypatch.setattr(PilotReservationGuard, "recover", recovery := Mock())
     assert pilot.run().status == "completed"
     saved, version = _saved(pilot)
-    assert version == 4 and saved.fuse_latest_generated_at == NOW and not saved.staged
+    assert version == 4 and saved.baseline.trade_date == NEXT and not saved.staged
     recovery.assert_not_called()
     assert not pilot.ib.writes
 

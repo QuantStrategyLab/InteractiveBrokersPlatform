@@ -81,13 +81,12 @@ class BaselineState:
     registration_sha256: str
     max_observation_gap: timedelta
     staged: Stage | None = None
-    fuse_latest_generated_at: datetime | None = None
 
     def dump(self) -> str:
-        stage, latest = self.staged, self.fuse_latest_generated_at
+        stage = self.staged
         return canonical_json_bytes(dict(
             schema="pilot-baseline-state.v1", baseline=encode(self.baseline),
-            registration_sha256=self.registration_sha256, fuse_latest_generated_at=latest and latest.isoformat(),
+            registration_sha256=self.registration_sha256,
             max_observation_gap_seconds=self.max_observation_gap // timedelta(seconds=1),
             staged=stage and dict(candidate=encode(stage.candidate), target_date=stage.candidate.trade_date.isoformat(),
                                   old_watermark=stage.old_watermark.isoformat(), evidence_sha256=stage.evidence_sha256),
@@ -97,7 +96,7 @@ class BaselineState:
     def parse(cls, text: str) -> BaselineState:
         raw = strict_json_loads(text)
         b = decode(raw["baseline"])
-        item, latest = raw["staged"], raw["fuse_latest_generated_at"]
+        item = raw["staged"]
         stage = None
         if item is not None:
             c = decode(item["candidate"])
@@ -106,8 +105,7 @@ class BaselineState:
             require(b.observed_at <= stage.old_watermark < c.observed_at)
         gap = raw["max_observation_gap_seconds"]
         require(type(gap) is int and gap > 0)
-        result = cls(b, _digest(raw["registration_sha256"]), timedelta(seconds=gap), stage,
-                     None if latest is None else _time(latest))
+        result = cls(b, _digest(raw["registration_sha256"]), timedelta(seconds=gap), stage)
         require(result.dump() == text)
         return result
 
