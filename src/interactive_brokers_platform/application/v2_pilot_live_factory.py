@@ -45,6 +45,7 @@ from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity, _OrderBook, _WorkingAttempt
+from .v2_pilot_status import session_state
 from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
 from .v2_pilot_market import BrokerQuote, read_pilot_market
 from .v2_pilot_rehearsal import (
@@ -157,6 +158,7 @@ class _PilotCycle:
         r = self.r
         _require(r.fuse.uri == self.limits.fuse_source and r.fuse.calendar_version == self.limits.calendar_version
                  and r.fuse.max_fuse_age_seconds <= self.limits.max_fuse_age_seconds)
+        r.fuse.session_state = session_state(self.day, self.limits.calendar_version)
         return load_pilot_fuse_readback(
             source=r.fuse, expected_binding=r.binding, trade_date=self.day, now=r.now(),
         )
@@ -175,15 +177,24 @@ class _PilotCycle:
         if market.reason:
             raise SessionGuardRejected(market.reason)
         self.market = market
-        self.book = _OrderBook(r.ib, dict(r.read_order_keys()), self.settlement)
+        try:
+            keys = dict(r.read_order_keys())
+        except Exception:
+            # Still deliver the NAV to the loss observer, even for an empty broker book.
+            keys = None
+        self.book = _OrderBook(r.ib, keys or {}, self.settlement)
         state, _ = baselines.load(r.namespace.baseline_state)
         _require(state is not None and state.staged is None and state.baseline.trade_date == self.day
                  and state.registration_sha256 == r.registration_sha256, baselines.REVIEW)
         assert state is not None
-        return collect_pilot_facts(
+        snapshot = collect_pilot_facts(
             ib=self.book, config=self.config, baseline=state.baseline, quotes=market.quotes,
             flex_report=r.read_flex(), order_keys=self.book.keys, now=r.now(),
         )
+        if keys is None:
+            risk = snapshot.risk
+            return replace(snapshot, risk=replace(risk, exposure=replace(risk.exposure, reconciled=False)))
+        return snapshot
 
     def _guard(self, intent_id: str) -> _BoundGuard:
         r, profile = self.r, self.r.binding.strategy_id

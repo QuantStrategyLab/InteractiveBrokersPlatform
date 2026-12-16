@@ -83,6 +83,17 @@ def _flex_fills(m: Measurement, old: PilotBaseline) -> dict[str, Any]:
         require(row["asset_category"] == "STK" and row["currency"] == row["commission_currency"] == "USD")
         require(amount(row["taxes"]) == 0)
         result[row["execution_ref"]] = row
+    # Confirmations have whole-second precision, like the Gateway request.
+    since = old.observed_at.replace(microsecond=0)
+    for confirmation in m.confirmations:
+        if confirmation.execution_time < since:
+            continue
+        ref = _ref(old.account_id, confirmation.execution_id)
+        require(ref in result)
+        event = result[ref]
+        require(amount(event["quantity"]) == confirmation.quantity)
+        require(amount(event["price"]) == confirmation.price)
+        require(amount(event["commission"]) == confirmation.commission)
     return result
 
 

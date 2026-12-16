@@ -31,11 +31,11 @@ QUOTES = {"QLD": PilotQuote("QLD", D("49.99"), D(50), "USD", "feed", NOW)}
 KEYS = {(21, 1, 7): "buy-key", (22, 2, 7): "sell-key"}
 
 
-def report(funds="<StmtFunds/>", end="20261207", capabilities="CASH", events=""):
+def report(funds='<StmtFunds status="Final"/>', end="20261207", capabilities="CASH", events=""):
     attribute = f'accountCapabilities="{capabilities}"' if capabilities else ""
     content = f"""<FlexQueryResponse type="AF"><FlexStatements>
-        <FlexStatement accountId="{ACCOUNT}" fromDate="20261206" toDate="{end}">
-        <AccountInformation currency="USD" {attribute}/>
+        <FlexStatement status="Final" accountId="{ACCOUNT}" fromDate="20261206" toDate="{end}">
+        <AccountInformation status="Final" currency="USD" {attribute}/>
         {funds}{events}</FlexStatement></FlexStatements></FlexQueryResponse>"""
     return FlexReport("a" * 64, content.encode())
 

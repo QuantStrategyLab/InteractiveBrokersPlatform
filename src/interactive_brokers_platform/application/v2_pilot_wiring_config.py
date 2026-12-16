@@ -40,7 +40,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # consumers strip slashes from the object prefix (QPK _parse_cloud_uri).
 _GS_SCHEME = "gs://"
 _GCS = re.compile(re.escape(_GS_SCHEME) + r"[a-z0-9][a-z0-9._-]*(?:/(?![.]{1,2}(?:/|$))[A-Za-z0-9._-]+)+/?")
-# Resources the storage consumers read as gs:// objects; the rest are opaque names.
+# These are GCS objects in both modes. Only PAPER also requires a GCS stop object.
 _GCS_NAMESPACE_KEYS = frozenset({"execution_marker", "capital_state", "baseline_state"})
 _ACCOUNT = {"paper": re.compile(r"DU[0-9]+"), "live": re.compile(r"[UFI][0-9]+")}
 _NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution_marker", "capital_state", "stop_object", "baseline_state")
@@ -52,7 +52,7 @@ _FIELDS = (
     ("gap", "MAX_OBSERVATION_GAP_SECONDS", re.compile(r"[1-9][0-9]{0,12}")),
     ("spec_digest", "SPEC_DIGEST", _SHA256), ("account_key", "ACCOUNT_KEY", _ID),
     ("target_id", "TARGET_ID", _ID), ("approval_id", "APPROVAL_ID", _ID), ("risk_tier", "RISK_TIER", _ID),
-    *((key, key.upper(), _GCS if key in _GCS_NAMESPACE_KEYS else _ID) for key in _NAMESPACE_KEYS),
+    *((key, key.upper(), None) for key in _NAMESPACE_KEYS),  # Validated by mode in _namespace.
     ("approval_prefix", "APPROVAL_PREFIX", _GCS), ("cap_sha256", "CAP_SHA256", _SHA256),
     ("limits_sha256", "LIMITS_SHA256", _SHA256), ("fuse_uri", "FUSE_URI", _GCS),
     ("fuse_spec_digest", "FUSE_SPEC_DIGEST", _ID), ("fuse_producer_version", "FUSE_PRODUCER_VERSION", _ID),
@@ -122,9 +122,10 @@ def _read(env: Mapping[str, str], suffix: str, pattern: re.Pattern[str] | None) 
     return raw
 
 
-def _valid_namespace_value(key: str, value: object) -> bool:
+def _valid_namespace_value(key: str, value: object, mode: str) -> bool:
+    storage = key in _GCS_NAMESPACE_KEYS or (key == "stop_object" and mode == "paper")
     return (
-        isinstance(value, str) and (_valid_gcs(value) if key in _GCS_NAMESPACE_KEYS else bool(_ID.fullmatch(value)))
+        isinstance(value, str) and (_valid_gcs(value) if storage else bool(_ID.fullmatch(value)))
         and "//" not in value.removeprefix("gs://") and not value.endswith("/")
     )
 
@@ -137,7 +138,7 @@ def _namespace(values: Mapping[str, str], mode: str, name: str | None = None) ->
     if set(values) != set(_NAMESPACE_KEYS):
         raise PilotWiringError("malformed", name or PREFIX + "NAMESPACE")
     for key in _NAMESPACE_KEYS:
-        if not _valid_namespace_value(key, values[key]):
+        if not _valid_namespace_value(key, values[key], mode):
             raise PilotWiringError("malformed", blame(key))
     if not _ACCOUNT[mode].fullmatch(values["account_id"]):
         raise PilotWiringError("account_invalid", blame("account_id"))

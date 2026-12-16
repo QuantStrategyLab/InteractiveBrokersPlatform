@@ -41,7 +41,7 @@ def env(**over):
         "ACCOUNT_KEY": BINDING.account_key, "TARGET_ID": "test-target", "APPROVAL_ID": "approval-a",
         "RISK_TIER": "BALANCED_COMPOUNDING", "GATEWAY_SESSION": "paper-gw", "ACCOUNT_ID": ACCOUNT,
         "TRADING_SWITCH": "paper-switch", "EXECUTION_MARKER": B + "paper/marker",
-        "CAPITAL_STATE": B + "paper/capital", "STOP_OBJECT": "paper-stop",
+        "CAPITAL_STATE": B + "paper/capital", "STOP_OBJECT": B + "paper/stop",
         "APPROVAL_PREFIX": B + "paper/approvals/", "CAP_SHA256": sha256(DOCS["pilot-live-cap.v1"]).hexdigest(),
         "LIMITS_SHA256": sha256(DOCS["pilot-execution-limits.v1"]).hexdigest(),
         "FUSE_URI": B + "paper/fuse", "FUSE_SPEC_DIGEST": "fuse-spec", "FUSE_PRODUCER_VERSION": "producer-1",
@@ -120,10 +120,10 @@ def test_extra_variable_and_malformed_values_refused():
 
 
 def test_namespace_overlap_refused():
-    assert reason(env(STOP_OBJECT="paper-switch")) == "namespace_overlap"
+    assert reason(env(STOP_OBJECT=B + "paper/capital")) == "namespace_overlap"
     assert reason(env(HALT_MARKER_URI=B + "paper/fuse")) == "namespace_overlap"
     assert reason(env(FUSE_URI=B + "paper/approvals/fuse")) == "namespace_overlap"
-    assert reason(env(PEER_NAMESPACE_JSON=json.dumps({**PEER, "stop_object": "paper-stop"}))) == "namespace_overlap"
+    assert reason(env(STOP_OBJECT=B + "live/capital")) == "namespace_overlap"
     assert reason(env(PEER_NAMESPACE_JSON=json.dumps({**PEER, "execution_marker": B + "paper/marker/x"}))) == "namespace_overlap"
 
 
@@ -239,7 +239,7 @@ def test_identity_refusals(monkeypatch):
 def live_env():
     peer = {**PEER, "account_id": ACCOUNT, "gateway_session": "paper-gw", "trading_switch": "paper-switch",
             "execution_marker": B + "paper/marker", "capital_state": B + "paper/capital",
-            "baseline_state": B + "paper/baseline", "stop_object": "paper-stop"}
+            "baseline_state": B + "paper/baseline", "stop_object": B + "paper/stop"}
     return env(SERVICE_NAME="pilot-live", GATEWAY_SESSION="live-gw", ACCOUNT_ID=LIVE_ACCOUNT, TRADING_SWITCH="live-switch",
                BASELINE_STATE=B + "live/baseline", WRITER_NAMESPACE="live-writer", LEASE_STATE=_lease(B + "live/marker", LIVE_ACCOUNT),
                EXECUTION_MARKER=B + "live/marker", CAPITAL_STATE=B + "live/capital", STOP_OBJECT="live-stop",
