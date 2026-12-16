@@ -78,7 +78,8 @@ def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBa
     require(through < day and date.fromisoformat(ledger["period"]["from"]) <= (old.trade_date if old else through))
     sessions = _sessions(old.trade_date if old else through, through, day)
     keys = dict(r.read_order_keys()) if old else {}
-    market = read_pilot_market(r.ib, limits=config.limits, read_quote=r.read_quote, utc_now=r.now, monotonic=r.monotonic)
+    with r.open_quotes(config.limits) as read_quote:
+        market = read_pilot_market(r.ib, limits=config.limits, read_quote=read_quote, utc_now=r.now, monotonic=r.monotonic)
     opened = market.market_open
     if market.reason or opened is None or opened.astimezone(_ET).date() != day:
         raise ValueError("PILOT_MARKET_UNAVAILABLE")

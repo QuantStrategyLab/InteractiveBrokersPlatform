@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import astuple, dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -25,6 +26,7 @@ from .v2_pilot_coverage import TradeConfirmations
 from .v2_pilot_facts import OrderKeys, PilotSnapshot
 from .v2_pilot_live_outcomes import _WorkingAttempts
 from .v2_pilot_market import BrokerQuote
+from .v2_pilot_quotes import build_quote_reader
 from .v2_pilot_rehearsal import PaperApproval, PaperIdentity, PilotNamespace
 from .v2_pre_submit_guard import V2PreSubmitGuardConfig, validate_v2_pre_submit_guard_config
 
@@ -61,10 +63,10 @@ class PilotRuntime:
     registration_sha256: str | None
     read_flex: Callable[[], FlexReport]
     read_order_keys: Callable[[], OrderKeys]
-    read_quote: Callable[[str], BrokerQuote]
+    quote_source: str
     read_halt: Callable[[], object]
     read_heartbeats: Callable[[], Sequence[object]]
-    read_scaling: Callable[[], CapitalScalingDecision]
+    build_scaling_reader: Callable[[], Callable[[], CapitalScalingDecision]]
     plan: Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision], PilotPlan]
     fuse: PilotFuseSource
     max_observation_gap: timedelta
@@ -84,6 +86,9 @@ class PilotRuntime:
     live_namespace: PilotNamespace | None = None
     _working: _WorkingAttempts = field(default_factory=dict, compare=False, repr=False)
 
+    def open_quotes(self, limits: PilotExecutionLimits) -> AbstractContextManager[Callable[[str], BrokerQuote]]:
+        return build_quote_reader(self.ib, limits=limits, source=self.quote_source)
+
     def approved(self) -> PilotRuntimeConfig:
         return load_pilot_config(
             read_approved_document=self.read_document, binding=self.binding, accounts_by_key=self.accounts_by_key,
@@ -101,9 +106,10 @@ def _require_pilot_wiring(r: PilotRuntime, ns: PilotNamespace, guard) -> None:
     _require(not validate_v2_pre_submit_guard_config(guard))
     _require(isinstance(r.fuse, PilotFuseSource) and isinstance(ns, PilotNamespace)
              and ns.baseline_state.startswith("gs://") and all(key and key == key.strip() for key in astuple(ns)))
+    _require(isinstance(r.quote_source, str) and bool(r.quote_source.strip()))
     _require(all(callable(fn) for fn in (
-        r.read_document, r.read_identity, r.read_flex, r.read_order_keys, r.read_quote, r.read_halt,
-        r.read_heartbeats, r.read_scaling, r.plan, r.now, r.monotonic, r.fuse.gcs_reader,
+        r.read_document, r.read_identity, r.read_flex, r.read_order_keys, r.read_halt,
+        r.read_heartbeats, r.build_scaling_reader, r.plan, r.now, r.monotonic, r.fuse.gcs_reader,
     )))
     _require(all(callable(getattr(r.ib, method, None)) for method in (
         "managedAccounts", "reqCurrentTime", "reqPositions", "reqAllOpenOrders", "reqExecutions",
