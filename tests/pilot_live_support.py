@@ -1,0 +1,224 @@
+"""Shared synthetic harness for pilot live and rehearsal tests."""
+
+import json
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+from functools import cache
+from importlib.metadata import version
+from io import BytesIO
+from types import SimpleNamespace
+
+from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
+from quant_platform_kit.common import session_guarded_execution_port as sessions
+from quant_platform_kit.common.execution_state import (
+    AccountSubmissionSession,
+    ExecutionMarkerStore,
+)
+from quant_platform_kit.common.models import OrderIntent
+from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
+from quant_platform_kit.common.runtime_control_client import (
+    PilotControlPermit,
+)
+from quant_platform_kit.risk.fuse_readback_store import (
+    PilotFuseSource,
+)
+
+from interactive_brokers_platform.application.v2_pilot_live_factory import (
+    PilotPlan,
+    PilotRuntime,
+    build_pilot_cycle,
+)
+from interactive_brokers_platform.application.v2_pilot_market import BrokerQuote
+from interactive_brokers_platform.application.v2_pilot_rehearsal import (
+    PaperApproval,
+    PaperIdentity,
+    PilotNamespace,
+)
+from interactive_brokers_platform.application.v2_pre_submit_guard import (
+    V2PreSubmitGuardConfig,
+)
+from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
+from tests.test_v2_pilot_config import ACCOUNT, BINDING, CAP, LIMITS, NOW
+from tests.test_v2_pilot_facts import DAY, PRIOR, FakeIB, report
+from tests.test_v2_pre_submit_guard import (
+    PILOT_ACCOUNT,
+    PILOT_STATE_URI,
+    _clear_marker,
+    _FakeGcsClient,
+    _healthy_observations,
+    _normal_decision,
+)
+
+cached_session = cache(sessions.resolve_market_session)
+
+
+class Objects(dict):
+    def list(self, prefix):
+        return [key for key in self if key.startswith(prefix)]
+
+    def exists(self, key):
+        return key in self
+
+    def read_text(self, key):
+        return self[key]
+
+    def create_text(self, key, value, content_type):
+        if key in self:
+            return False
+        self[key] = value
+        return True
+
+
+class TradingIB(FakeIB):
+    RequestTimeout = 3
+    client = SimpleNamespace(clientId=1)
+    now = NOW
+    skew = 0
+    qualified = 0
+
+    def __init__(self, account):
+        super().__init__()
+        self.accounts = [account]
+        for row in self.values.values():
+            row.account = account
+        self.writes = []
+        self.on_qualify = lambda: None
+
+    def reqExecutions(self, request):
+        assert request.acctCode == self.accounts[0]
+        return self.executions
+
+    def reqCurrentTime(self):
+        return self.now + timedelta(seconds=self.skew)
+
+    def qualifyContracts(self, contract):
+        self.qualified += 1
+        contract.conId = 1
+        self.confirmed_contract = contract
+        self.on_qualify()
+        return [contract]
+
+    def placeOrder(self, contract, order):
+        self.writes.append((contract, order))
+        order.clientId = self.client.clientId
+        order.orderId = 7
+        return SimpleNamespace(order=order, orderStatus=SimpleNamespace(status="Submitted", filled=0))
+
+    def reqCompletedOrders(self, apiOnly):
+        assert not apiOnly and self.RaiseRequestErrors
+        return []
+
+    def trades(self):
+        return []
+
+
+class Harness:
+    def __init__(self, monkeypatch, *, paper=False):
+        self.objects = Objects()
+        monkeypatch.setattr(sessions, "resolve_market_session", cached_session)
+        monkeypatch.setattr("interactive_brokers_platform.application.v2_pilot_market.resolve_market_session",
+                            cached_session)
+        client = _FakeGcsClient()
+        monkeypatch.setattr(ExecutionMarkerStore, "_object_store", lambda _: self.objects)
+        monkeypatch.setattr(GcsPilotCapStateStore, "_get_client", lambda _: client)
+        monkeypatch.setattr("urllib.request.build_opener", lambda *_: self)
+        mode, account = ("paper", ACCOUNT) if paper else ("live", PILOT_ACCOUNT)
+        self.ib = ib = TradingIB(account)
+        self.ns = ns = PilotNamespace(mode, account, mode + "-switch", "gs://example-synthetic-test/" + mode,
+                                     PILOT_STATE_URI, mode + "-stop")
+        self.target = "ibkr/synthetic"
+        self.tier = LIMITS["risk_tier"]
+        self.identity = PaperIdentity(ns, BINDING.account_key, self.target, mode, mode, not paper, not paper)
+        calendar = version("pandas_market_calendars")
+        fuse_uri = "gs://example-synthetic-test/" + mode + "/fuse"
+        limits = LIMITS | dict(target_id=self.target, calendar_version=calendar, fuse_source=fuse_uri)
+        self.docs = {"pilot-live-cap.v1": CAP, "pilot-execution-limits.v1": json.dumps(limits)}
+        self.fuse = dict(
+            account_key=BINDING.account_key, broker="ibkr", strategy_id=BINDING.strategy_id,
+            strategy_spec_digest=BINDING.spec_digest, trade_date=DAY.isoformat(),
+            generated_at=(NOW - timedelta(seconds=5)).isoformat(), valid_until=(NOW + timedelta(seconds=60)).isoformat(),
+            calendar_version=calendar, spec_digest="test-spec", producer_version="test-producer",
+            enforcement_mode="enforce", loss_breakers_armed=True,
+            readback=dict(trade_date=DAY.isoformat(), session_allowed=True, session_state="regular",
+                          fuse_latched=False, fuse_level="L0", blocks_orders=False, blocks_eligibility=False,
+                          calendar_version=calendar, spec_digest="test-spec"),
+        )
+        self.control = dict(
+            strategy_profile=BINDING.strategy_id, risk_tier=self.tier, found=True, trading_enabled=True,
+            halted=False, observation_role="active", execution_mode="live", source="durable_object",
+            role_source="account_observation_role", revision=1, risk_revision=1, stop_revision=1,
+            updated_at=(NOW - timedelta(seconds=30)).isoformat(),
+        )
+        self.reads = 0
+        self.timeout = False
+        self.on_control = lambda: None
+        self.halt = _clear_marker()
+        self.heartbeats = _healthy_observations()
+        self.quote = BrokerQuote("QLD", "USD", "STK", "feed", 1, 49.99, 50., NOW, 50., NOW)
+        self.order = OrderIntent("QLD", "buy", 2, "limit", 50, "DAY", account)
+        weights = {"QLD": Decimal("0.1")}
+        self.plan = PilotPlan(weights, weights, True, (), (self.order,))
+        flex = report()
+        self.runtime = PilotRuntime(
+            guard=V2PreSubmitGuardConfig("paper" if paper else "pilot_live", "pilot-" + mode, account,
+                                         pilot_live_enabled=not paper, paper_enabled=paper),
+            namespace=ns, binding=BINDING, accounts_by_key={BINDING.account_key: account},
+            target_id=self.target, approval_id=LIMITS["approval_id"], risk_tier=self.tier,
+            release=dict(attestation_state="self_attested", release_id="test", strategy_release={"version": "test"}),
+            read_document=self.docs.__getitem__, ib=ib, read_identity=lambda: self.identity,
+            baseline=replace(PRIOR, account_id=account),
+            read_flex=lambda: replace(flex, content=flex.content.replace(ACCOUNT.encode(), account.encode())),
+            read_order_keys=dict, read_quote=lambda _: self.quote, read_halt=lambda: self.halt,
+            read_heartbeats=lambda: self.heartbeats, read_scaling=_normal_decision, plan=lambda *_: self.plan,
+            fuse=PilotFuseSource(fuse_uri, lambda *_: json.dumps(self.fuse).encode(), "test-spec",
+                                 calendar, "test-producer", "regular", 120),
+            max_observation_gap=timedelta(minutes=2), now=lambda: sessions.datetime.fromisoformat(ib.now.isoformat()), monotonic=lambda: ib.now.timestamp(),
+            control_env=None if paper else {
+                "RUNTIME_CONTROL_CONFIG_ENDPOINT": "https://control.invalid/api/internal/runtime-control-config",
+                "RUNTIME_CONTROL_CONFIG_READ_TOKEN": "<test>", "RUNTIME_CONTROL_ACCOUNT_KEY": BINDING.account_key,
+            },
+            paper_permit=self.paper_permit if paper else None,
+            live_namespace=PilotNamespace("other", "other-account", "other-switch", "other-marker",
+                                          "other-cap", "other-stop") if paper else None,
+        )
+
+        if paper:
+            approval = PaperApproval(ns, self.runtime.approved().limits, "pilot-paper")
+            self.runtime = replace(self.runtime, paper_approval=approval)
+
+    def open(self, req, timeout):
+        self.reads += 1
+        if self.timeout:
+            raise TimeoutError()
+        payload = dict(schema_version="qsl.pilot_runtime_control.v1", configured=True, ok=True,
+                       platform="ibkr", account=BINDING.account_key, target_id=self.target, control=self.control,
+                       as_of=(self.ib.now + timedelta(milliseconds=self.reads)).isoformat())
+        self.on_control()
+        response = BytesIO(json.dumps(payload).encode())
+        setattr(response, "status", 200)
+        setattr(response, "geturl", lambda: req.full_url)
+        setattr(response, "headers", {"Cache-Control": "private, no-store"})
+        return response
+
+    def paper_permit(self):
+        return PilotControlPermit("ibkr", BINDING.account_key, self.target, BINDING.strategy_id,
+                                  self.tier, 1, 1, int(self.control["stop_revision"]), self.ib.now, NOW)
+
+    def initialize(self):
+        cycle = build_pilot_cycle(self.runtime)
+        session = AccountSubmissionSession(
+            cycle.store, broker="ibkr", account_id=self.ns.account_id, owner_id=BINDING.strategy_id,
+            profile=BINDING.strategy_id, intent_id="a" * 64, release_id=cycle.release_id,
+        )
+        self.risk = PilotReservationGuard(
+            session=session, limits=cycle.limits, load_record=lambda: CAP, state_store=cycle.cap,
+            initialized_store=GcsPilotCapStateStore(self.ns.capital_state + ".initialized"),
+            max_observation_gap=self.runtime.max_observation_gap, now=self.runtime.now,
+        )
+        result = self.risk.initialize(approval_id=cycle.limits.approval_id, facts=cycle.snapshot().risk)
+        assert not result.reasons
+        self.reads = 0
+
+    def run(self):
+        return run_pilot_live(signal_date=DAY, runtime=self.runtime)

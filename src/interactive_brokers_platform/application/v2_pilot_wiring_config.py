@@ -1,0 +1,199 @@
+"""Strict deployment configuration for the IB pilot wiring.
+
+Only names are read here. Values come from the protected deployment. Anything
+missing, blank, unexpected or malformed is refused with a fixed reason code.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
+import json
+import os
+import re
+
+from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
+
+from .v2_pilot_rehearsal import PilotNamespace
+
+PREFIX = "IBKR_V2_PILOT_"
+# Route switches belong to the routing PR; they are tolerated here, never read.
+_ROUTE_SWITCHES = frozenset({PREFIX + "PAPER_ENABLED", PREFIX + "LIVE_ENABLED"})
+LEGACY_PAPER_ROUTE_FLAGS = ("IBKR_V2_PAPER_AUTONOMOUS_ENABLED", "IBKR_V2_PAPER_EXECUTE_ENABLED")
+LEGACY_PAPER_URIS = (
+    "IBKR_V2_PAPER_STATE_GCS_URI", "IBKR_V2_PAPER_CLAIM_GCS_PREFIX", "IBKR_V2_PAPER_HALT_MARKER_GCS_URI",
+)
+SERVICE_MODES = {"pilot-paper": "paper", "pilot-live": "live"}
+APPROVED_DOCUMENTS = ("pilot-live-cap.v1", "pilot-execution-limits.v1")
+
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# No empty or dot segments, so one object path has one spelling. The storage
+# consumers strip slashes from the object prefix (QPK _parse_cloud_uri).
+_GS_SCHEME = "gs://"
+_GCS = re.compile(re.escape(_GS_SCHEME) + r"[a-z0-9][a-z0-9._-]*(?:/(?![.]{1,2}(?:/|$))[A-Za-z0-9._-]+)+/?")
+# Resources the storage consumers read as gs:// objects; the rest are opaque names.
+_GCS_NAMESPACE_KEYS = frozenset({"execution_marker", "capital_state"})
+_ACCOUNT = {"paper": re.compile(r"DU[0-9]+"), "live": re.compile(r"[UFI][0-9]+")}
+_NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution_marker", "capital_state", "stop_object")
+# (field, environment suffix, pattern). Order is the order of reading only.
+_FIELDS = (
+    ("service_name", "SERVICE_NAME", _ID), ("strategy_id", "STRATEGY_ID", _ID),
+    ("spec_digest", "SPEC_DIGEST", _SHA256), ("account_key", "ACCOUNT_KEY", _ID),
+    ("target_id", "TARGET_ID", _ID), ("approval_id", "APPROVAL_ID", _ID), ("risk_tier", "RISK_TIER", _ID),
+    *((key, key.upper(), _GCS if key in _GCS_NAMESPACE_KEYS else _ID) for key in _NAMESPACE_KEYS),
+    ("approval_prefix", "APPROVAL_PREFIX", _GCS), ("cap_sha256", "CAP_SHA256", _SHA256),
+    ("limits_sha256", "LIMITS_SHA256", _SHA256), ("fuse_uri", "FUSE_URI", _GCS),
+    ("fuse_spec_digest", "FUSE_SPEC_DIGEST", _ID), ("fuse_producer_version", "FUSE_PRODUCER_VERSION", _ID),
+    ("halt_marker_uri", "HALT_MARKER_URI", _GCS), ("peer_namespace", "PEER_NAMESPACE_JSON", None),
+)
+ENV_NAMES = frozenset(PREFIX + suffix for _, suffix, _ in _FIELDS) | _ROUTE_SWITCHES
+_BUILDING: ContextVar[bool] = ContextVar("pilot_deployment_building", default=False)
+
+
+class PilotWiringError(ValueError):
+    """``reason`` is a fixed code. ``field`` names the variable, never its value."""
+
+    def __init__(self, reason: str, field_name: str = ""):
+        super().__init__(f"{reason}:{field_name}" if field_name else reason)
+        self.reason = reason
+        self.field = field_name
+
+
+@dataclass(frozen=True, repr=False)
+class PilotDeployment:
+    """Immutable. Built only by ``load_deployment``; the mode is never request-supplied."""
+
+    mode: str
+    service_name: str
+    binding: PilotCapBinding
+    target_id: str
+    approval_id: str
+    risk_tier: str
+    namespace: PilotNamespace
+    peer_namespace: PilotNamespace
+    approval_prefix: str
+    document_digests: tuple[tuple[str, str], ...]
+    fuse_uri: str
+    fuse_spec_digest: str
+    fuse_producer_version: str
+    halt_marker_uri: str
+
+    def __post_init__(self) -> None:
+        # Direct construction and dataclasses.replace() both land here and are refused.
+        if not _BUILDING.get():
+            raise PilotWiringError("deployment_config_required")
+
+
+def _read(env: Mapping[str, str], suffix: str, pattern: re.Pattern[str] | None) -> str:
+    name = PREFIX + suffix
+    raw = env.get(name)
+    if raw is None:
+        raise PilotWiringError("missing", name)
+    if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
+        raise PilotWiringError("blank", name)
+    if pattern is not None and not pattern.fullmatch(raw):
+        raise PilotWiringError("malformed", name)
+    return raw
+
+
+def _valid_namespace_value(key: str, value: object) -> bool:
+    return (
+        isinstance(value, str) and bool((_GCS if key in _GCS_NAMESPACE_KEYS else _ID).fullmatch(value))
+        and "//" not in value.removeprefix("gs://") and not value.endswith("/")
+    )
+
+
+def _namespace(values: Mapping[str, str], mode: str, name: str | None = None) -> PilotNamespace:
+    """``name`` is the variable to blame; own namespaces blame the exact failing key."""
+    def blame(key: str) -> str:
+        return name or PREFIX + key.upper()
+
+    if set(values) != set(_NAMESPACE_KEYS):
+        raise PilotWiringError("malformed", name or PREFIX + "NAMESPACE")
+    for key in _NAMESPACE_KEYS:
+        if not _valid_namespace_value(key, values[key]):
+            raise PilotWiringError("malformed", blame(key))
+    if not _ACCOUNT[mode].fullmatch(values["account_id"]):
+        raise PilotWiringError("account_invalid", blame("account_id"))
+    return PilotNamespace(**{key: values[key] for key in _NAMESPACE_KEYS})
+
+
+def _peer(text: str, mode: str) -> PilotNamespace:
+    name = PREFIX + "PEER_NAMESPACE_JSON"
+    try:
+        values = json.loads(text)
+    except ValueError:
+        raise PilotWiringError("malformed", name) from None
+    if not isinstance(values, dict):
+        raise PilotWiringError("malformed", name)
+    return _namespace(values, "live" if mode == "paper" else "paper", name)
+
+
+def _norm(value: str) -> str:
+    """The consumers' form: slashes around the object path are not significant."""
+    if not value.startswith("gs://"):
+        return value.casefold()
+    return "gs://" + "/".join(part for part in value[5:].split("/") if part).casefold()
+
+
+def _overlap(a: str, b: str) -> bool:
+    a, b = _norm(a), _norm(b)
+    if a == b:
+        return True
+    return a.startswith("gs://") and b.startswith("gs://") and (a.startswith(b + "/") or b.startswith(a + "/"))
+
+
+def _require_disjoint(values: list[str]) -> None:
+    if any(_overlap(a, b) for i, a in enumerate(values) for b in values[i + 1:]):
+        raise PilotWiringError("namespace_overlap")
+
+
+def _check_isolation(env: Mapping[str, str], mode: str, own: list[str], peer: list[str]) -> None:
+    """All pilot identifiers differ pairwise, PAPER and LIVE are disjoint, and the old route is apart."""
+    _require_disjoint(own + peer)
+    if mode == "paper" and any(
+        (env.get(flag) or "").strip().lower() not in ("", "false") for flag in LEGACY_PAPER_ROUTE_FLAGS
+    ):
+        raise PilotWiringError("legacy_paper_route_active")
+    legacy = [env[name] for name in LEGACY_PAPER_URIS if env.get(name)]
+    if any(_overlap(item, other) for item in legacy for other in own + peer):
+        raise PilotWiringError("legacy_namespace_overlap")
+
+
+def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment:
+    """Parse the whole wiring configuration or raise ``PilotWiringError``."""
+    env = os.environ if environ is None else environ
+    unexpected = sorted(name for name in env if name.startswith(PREFIX) and name not in ENV_NAMES)
+    if unexpected:
+        raise PilotWiringError("unexpected_variable", unexpected[0])
+    raw = {name: _read(env, suffix, pattern) for name, suffix, pattern in _FIELDS}
+    mode = SERVICE_MODES.get(raw["service_name"])
+    if mode is None:
+        raise PilotWiringError("service_name_invalid", PREFIX + "SERVICE_NAME")
+    namespace = _namespace({key: raw[key] for key in _NAMESPACE_KEYS}, mode)
+    peer = _peer(raw["peer_namespace"], mode)
+    prefix = raw["approval_prefix"]
+    if not prefix.endswith("/"):
+        raise PilotWiringError("malformed", PREFIX + "APPROVAL_PREFIX")
+    for suffix, key in (("FUSE_URI", "fuse_uri"), ("HALT_MARKER_URI", "halt_marker_uri")):
+        if raw[key].endswith("/"):
+            raise PilotWiringError("malformed", PREFIX + suffix)
+    own = [*(getattr(namespace, key) for key in _NAMESPACE_KEYS), prefix, raw["fuse_uri"], raw["halt_marker_uri"]]
+    _check_isolation(env, mode, own, [getattr(peer, key) for key in _NAMESPACE_KEYS])
+    token = _BUILDING.set(True)
+    try:
+        return _build(raw, mode, namespace, peer)
+    finally:
+        _BUILDING.reset(token)
+
+
+def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: PilotNamespace) -> PilotDeployment:
+    prefix = raw["approval_prefix"]
+    return PilotDeployment(
+        mode, raw["service_name"], PilotCapBinding(raw["strategy_id"], raw["spec_digest"], "ibkr", raw["account_key"]),
+        raw["target_id"], raw["approval_id"], raw["risk_tier"], namespace, peer, prefix,
+        tuple(zip(APPROVED_DOCUMENTS, (raw["cap_sha256"], raw["limits_sha256"]), strict=True)),
+        raw["fuse_uri"], raw["fuse_spec_digest"], raw["fuse_producer_version"], raw["halt_marker_uri"],
+    )

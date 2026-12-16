@@ -18,6 +18,7 @@ import math
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -290,6 +291,7 @@ def fetch_quote_samples(
     wait_seconds: float = DEFAULT_QUOTE_WAIT_SECONDS,
     poll_interval_seconds: float = DEFAULT_QUOTE_POLL_INTERVAL_SECONDS,
     qualification_timeout_seconds: float = DEFAULT_QUALIFICATION_TIMEOUT_SECONDS,
+    realtime_only: bool = False,
     exchange: str = "SMART",
     currency: str = "USD",
     stock_factory: Callable[..., Any] | None = None,
@@ -309,7 +311,8 @@ def fetch_quote_samples(
     budget, using the client's ``RequestTimeout`` setting.  A hung
     qualification therefore yields an ``error`` row for that symbol only.
 
-    Market data is requested with the same delayed/frozen fallback sequence
+    With realtime_only, wait for a live type callback for each request. Otherwise
+    market data is requested with the same delayed/frozen fallback sequence
     as the QPK quote helper used by ``/dry-run``.  Async ``errorEvent``
     messages are mapped back to the symbol by contract or request ID and
     surface as error rows for symbols that never produce a quote.
@@ -338,7 +341,7 @@ def fetch_quote_samples(
     setter = getattr(ib, "reqMarketDataType", None)
     data_types = (
         FALLBACK_MARKET_DATA_TYPES
-        if callable(setter)
+        if callable(setter) and not realtime_only
         else (MARKET_DATA_TYPE_LIVE,)
     )
     error_event = getattr(ib, "errorEvent", None)
@@ -392,36 +395,37 @@ def fetch_quote_samples(
             if callable(setter):
                 setter(data_type)
             attempt_contracts: dict[str, Any] = {}
-            pending = _subscribe_symbols(
-                ib,
-                candidates,
-                contracts=contracts,
-                attempt_contracts=attempt_contracts,
-                results=results,
-                last_tickers=last_tickers,
-                last_market_data_types=last_market_data_types,
-                first_subscribed=first_subscribed,
-                clock=clock,
-                data_type=data_type,
-            )
-            try:
-                _record_ready_quotes(
-                    pending,
-                    results,
-                    clock=clock,
-                )
-                attempt_end = min(overall_deadline, clock() + attempt_wait)
-                _poll_pending_quotes(
+            with _track_market_data_types(ib) if realtime_only else nullcontext() as confirmed_type:
+                pending = _subscribe_symbols(
                     ib,
-                    pending,
-                    results,
+                    candidates,
+                    contracts=contracts,
+                    attempt_contracts=attempt_contracts,
+                    results=results,
+                    last_tickers=last_tickers,
+                    last_market_data_types=last_market_data_types,
+                    first_subscribed=first_subscribed,
                     clock=clock,
-                    poll_interval_seconds=poll_interval_seconds,
-                    attempt_end=attempt_end,
+                    data_type=data_type,
                 )
-            finally:
-                _cancel_contracts(ib, attempt_contracts)
-                pending.clear()
+                try:
+                    attempt_end = min(overall_deadline, clock() + attempt_wait)
+                    _poll_pending_quotes(
+                        ib,
+                        pending,
+                        results,
+                        clock=clock,
+                        poll_interval_seconds=poll_interval_seconds,
+                        attempt_end=attempt_end,
+                        confirmed_type=confirmed_type,
+                    )
+                    if realtime_only:
+                        _reject_unconfirmed_quotes(
+                            last_tickers, pending, results, confirmed_type, first_subscribed, clock,
+                        )
+                finally:
+                    _cancel_contracts(ib, attempt_contracts)
+                    pending.clear()
 
         _finalize_unresolved(
             validated,
@@ -447,6 +451,46 @@ def fetch_quote_samples(
             except Exception:
                 pass
     return results
+
+
+@contextmanager
+def _track_market_data_types(ib: Any):
+    """Observe callbacks on the dedicated paper client, keyed by subscription."""
+    wrapper = getattr(ib, "wrapper", None)
+    original = getattr(wrapper, "marketDataType", None)
+    if not callable(original):
+        yield lambda ticker: None
+        return
+
+    confirmed: dict[int, int] = {}
+
+    def on_market_data_type(req_id: int, kind: int) -> None:
+        original(req_id, kind)
+        # A non-live report disqualifies this request even if it later switches.
+        if req_id not in confirmed or kind != MARKET_DATA_TYPE_LIVE:
+            confirmed[req_id] = kind
+
+    def confirmed_type(ticker: Any) -> int | None:
+        # ib_insync defaults Ticker.marketDataType to 1 before any callback.
+        req_id = wrapper.ticker2ReqId["mktData"].get(ticker)
+        return confirmed.get(req_id)
+
+    wrapper.marketDataType = on_market_data_type
+    try:
+        yield confirmed_type
+    finally:
+        wrapper.marketDataType = original
+
+
+def _reject_unconfirmed_quotes(tickers, pending, results, confirmed_type, first_subscribed, clock):
+    # Recheck before cancellation in case a ready symbol was downgraded while
+    # waiting for others. Never let a timeout fall back to a read-only snapshot.
+    for symbol, ticker in tickers.items():
+        if symbol in pending or confirmed_type(ticker) != MARKET_DATA_TYPE_LIVE:
+            results[symbol] = _error_sample(
+                symbol, "realtime_quote_required",
+                latency_ms=_elapsed_ms(clock() - first_subscribed[symbol]),
+            )
 
 
 def _qualify_contracts(
@@ -603,7 +647,10 @@ def _poll_pending_quotes(
     clock: Callable[[], float],
     poll_interval_seconds: float,
     attempt_end: float,
+    confirmed_type: Callable[[Any], int | None] | None,
 ) -> None:
+    if confirmed_type is None:
+        _record_ready_quotes(pending, results, clock=clock)
     if not pending:
         return
     poll_interval = max(float(poll_interval_seconds), 0.0)
@@ -616,6 +663,15 @@ def _poll_pending_quotes(
     for _ in range(max_polls):
         for symbol in tuple(pending):
             entry = pending[symbol]
+            if confirmed_type is not None:
+                if clock() > attempt_end:
+                    return
+                kind = confirmed_type(entry.ticker)
+                if kind is None:
+                    continue
+                if kind != MARKET_DATA_TYPE_LIVE:
+                    del pending[symbol]
+                    continue
             try:
                 usable = _ticker_is_usable(entry.ticker)
             except Exception:

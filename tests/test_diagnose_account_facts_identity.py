@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import pytest
 from scripts import backup_primary_account_facts_state as backup
 from scripts import diagnose_account_facts_identity as diagnostic
 from scripts import publish_account_facts_from_report as publisher
+from scripts import seal_stable_account_facts as seal
 
 
 NOW = datetime(2026, 10, 13, 12, tzinfo=timezone.utc)
@@ -2100,3 +2102,89 @@ def test_positions_source_evidence_reuses_original_cli_acceptance_without_extra_
     assert calls == ["report", "metadata"]
     assert PRIVATE not in json.dumps(result) and "12345.6700" not in json.dumps(result)
     assert result["account_facts_stages"].keys() == dict.fromkeys(_STAGES).keys()
+
+
+def test_stable_rotation_workflow_has_no_caller_chosen_recipient_or_cloud_access():
+    workflow = Path(".github/workflows/seal-stable-account-facts.yml").read_text()
+    assert "workflow_dispatch:" in workflow and "github.ref == 'refs/heads/main'" in workflow
+    assert "IBKR_QRS_ROTATION_PUBLIC_KEY: ${{ secrets.IBKR_QRS_ROTATION_PUBLIC_KEY }}" in workflow
+    assert "path: ${{ runner.temp }}/stable-rotations.b64" in workflow
+    assert "retention-days: 1" in workflow and workflow.count("actions/upload-artifact@") == 1
+    heartbeat = Path(".github/workflows/execution-report-heartbeat.yml").read_text()
+    scheduled = heartbeat.split("fromJSON(github.event_name == 'schedule' && ", 1)[1].split(" || format(", 1)[0]
+    assert "IBKR_ACCOUNT_FACTS_DAILY_TARGETS: ${{ " + scheduled + " }}" in workflow
+    for binding in ("IBKR_RUNTIME_DAILY_TARGET_KEY: ${{ secrets.IBKR_RUNTIME_DAILY_TARGET_KEY }}",
+                    "IBKR_RUNTIME_DAILY_ACCOUNT_KEY: ${{ secrets.IBKR_PERIOD_RETURN_ACCOUNT_KEY }}"):
+        assert binding in heartbeat and binding in workflow
+    for unsafe in ("inputs.", "schedule:", "id-token:", "SYNC_TOKEN", "GH_TOKEN", "GITHUB_OUTPUT"):
+        assert unsafe not in workflow
+
+
+def _rotation_environment(monkeypatch, tmp_path, daily):
+    _environment(monkeypatch)
+    monkeypatch.setenv("IBKR_ACCOUNT_FACTS_REPORT_PREFIX", f"gs://{PRIVATE}/reports/tqqq_growth_income")
+    monkeypatch.setenv("IBKR_ACCOUNT_FACTS_DAILY_TARGETS", json.dumps(daily))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    key = base64.b64encode(bytes(range(32))).decode()
+    monkeypatch.setenv("IBKR_QRS_ROTATION_PUBLIC_KEY", key)
+    mapping = {slot: {"target_key": f"{PRIVATE}-{slot}|tqqq_growth_income|live|" + "a" * 32,
+                      "account_key": f"{PRIVATE}-{slot}"} for slot in daily}
+    primary = mapping["primary-live"]
+    monkeypatch.setenv("IBKR_RUNTIME_DAILY_TARGET_KEY", json.dumps(mapping) if len(daily) > 1 else primary["target_key"])
+    monkeypatch.setenv("IBKR_RUNTIME_DAILY_ACCOUNT_KEY", primary["account_key"] if len(daily) == 1 else "unused")
+    return key, mapping
+
+
+@pytest.mark.parametrize("additional", [[], ["additional-1"], ["additional-2", "additional-3"],
+                                        ["additional-1", "additional-2", "additional-3"]])
+def test_stable_rotation_seals_only_the_four_matched_sources(monkeypatch, tmp_path, capsys, additional):
+    daily = ["primary-live", *additional]
+    key, mapping = _rotation_environment(monkeypatch, tmp_path, daily)
+    sealed = []
+    monkeypatch.setattr(backup, "_seal_secret", lambda k, data: sealed.append((k, json.loads(data))) or b"sealed")
+    assert seal.main() == 0
+    assert capsys.readouterr() == ("status=sealed\n", "")
+    assert (tmp_path / "stable-rotations.b64").read_bytes() == base64.b64encode(b"sealed")
+    [(recipient, requests)] = sealed
+    assert recipient == key
+    assert len(requests) == 4
+    for slot, request in zip(("primary-live", "additional-1", "additional-2", "additional-3"), requests):
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_TARGET", slot)
+        expected = diagnostic.resolve_expected()
+        fields = {k: expected[f"expected_{k}"] for k in (
+            "account_scope", "account_selector", "deployment_selector", "service_name",
+        )}
+        assert request == {
+            **fields, "account_selector": fields["account_selector"][0], "target_id": expected["target_id"],
+            "daily_required": slot in daily,
+            **mapping.get(slot, {}),
+            "source_binding": {"kind": "deployment_runtime_account", "id": publisher._stable_bound_source_id(
+                project_id=expected["expected_project_id"], **fields,
+            )},
+        }
+
+
+@pytest.mark.parametrize("failure", ["key", "config", "account", "mapping", "missing_slot", "seal"])
+def test_stable_rotation_never_exports_partial_or_failed_requests(monkeypatch, tmp_path, capsys, failure):
+    _, mapping = _rotation_environment(monkeypatch, tmp_path, ["primary-live"])
+    if failure == "key":
+        monkeypatch.setenv("IBKR_QRS_ROTATION_PUBLIC_KEY", PRIVATE)
+    elif failure == "config":
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON", PRIVATE)
+    elif failure == "account":
+        monkeypatch.delenv("IBKR_RUNTIME_DAILY_ACCOUNT_KEY")
+    elif failure == "mapping":
+        monkeypatch.setenv("IBKR_RUNTIME_DAILY_TARGET_KEY", "{" + PRIVATE)
+    elif failure == "missing_slot":
+        monkeypatch.setenv("IBKR_ACCOUNT_FACTS_DAILY_TARGETS", '["primary-live","additional-1"]')
+        monkeypatch.setenv("IBKR_RUNTIME_DAILY_TARGET_KEY", json.dumps(mapping))
+
+    def reject(*args):
+        if failure != "seal":
+            pytest.fail("invalid inputs reached sealing")
+        raise RuntimeError(PRIVATE)
+
+    monkeypatch.setattr(backup, "_seal_secret", reject)
+    assert seal.main() == 1
+    assert capsys.readouterr() == ("status=blocked reason=stable_rotation_sealing_failed\n", "")
+    assert not list(tmp_path.iterdir())

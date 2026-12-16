@@ -73,11 +73,34 @@ def test_dependency_pin_guard_prefers_explicit_qpk_pin(monkeypatch) -> None:
     assert module.fetch_pin() == expected_ref
 
 
+def test_dependency_pin_guard_from_qsl_reads_qsl_without_network(tmp_path, monkeypatch) -> None:
+    module = _load_guard_module()
+    expected_ref = "c" * 40
+    (tmp_path / "qsl.toml").write_text(
+        f'[qsl.requires]\nquant_platform_kit = "{expected_ref}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QPK_EXPECTED_PIN", raising=False)
+    monkeypatch.setattr(
+        module.urllib.request,
+        "urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("network must not be used")),
+    )
+    monkeypatch.setattr(
+        module.subprocess,
+        "check_output",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("network must not be used")),
+    )
+
+    assert module.fetch_pin(from_qsl=True) == expected_ref
+
+
 def test_dependency_pin_guard_is_blocking_in_ci() -> None:
     workflow = CI_WORKFLOW.read_text(encoding="utf-8")
     step_start = workflow.index("name: Check QPK pin consistency")
     next_step = workflow.find("\n      - name:", step_start + 1)
     step = workflow[step_start : next_step if next_step != -1 else len(workflow)]
 
-    assert "check_qpk_pin_consistency.py" in step
+    assert "check_qpk_pin_consistency.py --from-qsl" in step
     assert "continue-on-error" not in step

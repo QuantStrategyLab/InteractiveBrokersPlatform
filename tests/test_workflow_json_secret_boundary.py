@@ -10,6 +10,7 @@ PROTECTED = ("CLOUD_RUN_SERVICE_TARGETS_JSON", "RUNTIME_TARGET_JSON")
 WORKFLOWS = (
     "runtime-guard", "execution-report-heartbeat", "sync-cloud-run-env",
     "env-sync-drift-check", "notify-route-check", "collect-reconciliation-evidence",
+    "diagnose-repo-config",
 )
 
 # The route observer forwards these existing same-value settings as reusable
@@ -88,6 +89,17 @@ def _unsafe_json_env(text: str) -> list[str]:
     return unsafe
 
 
+def _expected_default_secret_value(name: str, key: str, caller: str) -> str:
+    if name in {"execution-report-heartbeat", "runtime-guard"} and key == "TELEGRAM_TOKEN":
+        value = "secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN"
+        if name == "execution-report-heartbeat":
+            assert f"{key}: ${{{{ {value} }}}}" in _jobs(caller)["account-facts-publisher"]
+        return value
+    if name == "diagnose-repo-config" and key == "EXECUTION_EVIDENCE_SYNC_URL":
+        return "vars.EXECUTION_EVIDENCE_SYNC_URL"
+    return f"vars.{key} || secrets.{key}" if key in PROTECTED else f"secrets.{key}"
+
+
 @pytest.mark.parametrize("name", WORKFLOWS)
 def test_json_crosses_secret_boundary_before_any_execution(name: str) -> None:
     caller = (ROOT / f"{name}.yml").read_text()
@@ -127,7 +139,7 @@ def test_json_crosses_secret_boundary_before_any_execution(name: str) -> None:
             _assert_reconciliation_binding_secret_contract(key, declared, passed)
         else:
             assert f"      {key}:\n        required: false" in declared
-            value = f"vars.{key} || secrets.{key}" if key in PROTECTED else f"secrets.{key}"
+            value = _expected_default_secret_value(name, key, caller)
             assert f"      {key}: ${{{{ {value} }}}}" in passed
     for key in PROTECTED:
         assert f"vars.{key}" not in callee

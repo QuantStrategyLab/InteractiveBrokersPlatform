@@ -717,6 +717,13 @@ def handle_v2_paper_execute():
     )
     return _handle_v2_paper_execute(_runtime_entrypoint_module())
 
+@app.route('/v2-paper-autonomous', methods=['POST'])
+def handle_v2_paper_autonomous():
+    from interactive_brokers_platform.application.v2_paper_autonomous_route import (
+        handle_v2_paper_autonomous as _handle_v2_paper_autonomous,
+    )
+    return _handle_v2_paper_autonomous(_runtime_entrypoint_module())
+
 @app.route('/settle', methods=['POST'])
 def handle_order_settlement():
     from interactive_brokers_platform.application.settlement_route import handle_settle

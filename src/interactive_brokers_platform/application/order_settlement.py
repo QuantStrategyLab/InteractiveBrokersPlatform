@@ -17,6 +17,10 @@ from quant_platform_kit.common.execution_state import ExecutionMarkerStore, subm
 from quant_platform_kit.ibkr.order_outcome import OrderOutcome, resolve_order_outcome
 
 
+class PilotScopeError(RuntimeError):
+    """A strict-pilot attempt must never be observed or settled by this legacy reporter."""
+
+
 class SettlementStore:
     def __init__(self, marker_store: ExecutionMarkerStore, *, account_id: str, profile: str):
         self.store = replace(marker_store, namespace='ibkr_order_settlement')
@@ -73,6 +77,13 @@ class SettlementStore:
             raise RuntimeError('settlement_pending_record_missing')
         self._create(attempt, 'not_submitted', {'reason': reason.strip()})
 
+    def legacy_records(self):
+        """Submitted records from one scan; pilot reservations settle only through the pilot reconciler."""
+        records = self.records()
+        if any(record.get('pilot') for record in records):
+            raise PilotScopeError('settlement_pilot_scope')
+        return [r for r in records if r.get('submitted', True)]
+
     def records(self):
         # Reuse the marker store's backend and bounded enumeration. Truncation
         # is a failed read, never a claim that the remaining records settled.
@@ -99,6 +110,7 @@ class SettlementStore:
         if set(events) != set(records):
             raise RuntimeError('settlement_pending_record_missing')
         for attempt, record in records.items():
+            record['pilot'] = 'pilot_ack' in events[attempt]
             self._apply_events(record, events[attempt])
         return [records[key] for key in sorted(records)]
 
@@ -153,6 +165,8 @@ class SettlementStore:
 
     def observe(self, attempt, outcome: OrderOutcome):
         data = json.loads(json.dumps(asdict(outcome), allow_nan=False))
+        if self._read(attempt, 'pilot_ack') is not None:
+            raise PilotScopeError('settlement_pilot_scope')
         for _ in range(8):
             record = next(r for r in self.records() if r['attempt_id'] == attempt)
             self._validate_outcome(record, data)
@@ -220,7 +234,7 @@ def settle_pending(store, ib, *, wait_seconds=0, max_orders=100, timeout_seconds
     read_deadline = monotonic() + timeout_seconds
     if not math.isfinite(timeout_seconds) or not 0 < timeout_seconds <= 30:
         raise ValueError('settlement_timeout_invalid')
-    records = [r for r in store.records() if r.get('submitted', True)]
+    records = store.legacy_records()
     pending = [r for r in records if not r['observations'] or not r['observations'][-1]['outcome']['terminal']]
     if len(pending) > max_orders:
         raise RuntimeError('settlement_batch_incomplete')

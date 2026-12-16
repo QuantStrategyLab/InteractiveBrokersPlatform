@@ -1,5 +1,3 @@
-English | [简体中文](ibkr-valuation-correction.zh-CN.md)
-
 # IBKR Strategy Snapshot Valuation Boundaries
 
 For common stocks (`STK`), strategy snapshots use `marketValue` from the cached IBKR `portfolio()` row paired strictly by `account + conId` against `positions()`, requiring matching quantities and currencies. Missing, non-finite, identity-mismatched, or cross-currency market values block the snapshot rather than substituting average cost.

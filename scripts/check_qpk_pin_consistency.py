@@ -6,7 +6,7 @@ Guards two failure modes:
 - Any QuantStrategyLab git dependency appearing in multiple dependency files
   must use one consistent ref across requirements/constraints/pyproject.
 
-Usage: python scripts/check_qpk_pin_consistency.py [--fix]
+Usage: python scripts/check_qpk_pin_consistency.py [--fix] [--from-qsl]
 """
 from __future__ import annotations
 
@@ -26,12 +26,30 @@ PINNED_FILE_GLOBS = ("**/requirements*.txt", "**/constraints*.txt", "**/pyprojec
 
 def _extract_pin(raw: str) -> str:
     sha = raw.strip().split()[0]
-    if len(sha) == 40:
+    if re.fullmatch(r"[a-f0-9]{40}", sha):
         return sha
     raise RuntimeError(f"Invalid QPK_PIN: {sha}")
 
 
-def fetch_pin() -> str:
+def read_qsl_pin(root: Path | None = None) -> str:
+    qsl_path = (root or Path.cwd()) / "qsl.toml"
+    if not qsl_path.is_file():
+        raise RuntimeError(f"Missing qsl.toml: {qsl_path}")
+    try:
+        qsl_sha = tomllib.loads(qsl_path.read_text(encoding="utf-8"))["qsl"]["requires"][
+            "quant_platform_kit"
+        ]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"Invalid qsl.toml QPK pin: {exc}") from exc
+    if not isinstance(qsl_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", qsl_sha):
+        raise RuntimeError("Invalid qsl.toml QPK pin: expected a 40-character lowercase hex SHA")
+    return qsl_sha
+
+
+def fetch_pin(*, from_qsl: bool = False) -> str:
+    if from_qsl:
+        return read_qsl_pin()
+
     configured = os.getenv("QPK_EXPECTED_PIN")
     if configured:
         return _extract_pin(configured)
@@ -64,7 +82,14 @@ def iter_pinned_files() -> list[Path]:
 
 def main() -> int:
     fix = "--fix" in sys.argv
-    target = fetch_pin()
+    from_qsl = "--from-qsl" in sys.argv
+    try:
+        target = read_qsl_pin() if from_qsl else fetch_pin()
+    except RuntimeError as exc:
+        if from_qsl:
+            print(f"  ❌ {exc}")
+            return 1
+        raise
     print(f"QPK_PIN: {target[:12]}...")
     errors = 0
     qsl_refs: dict[str, list[tuple[Path, int, str]]] = {}

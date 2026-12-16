@@ -1,0 +1,13 @@
+{
+  "ops_dispatch": [
+    "diagnose-ibkr-flex-readonly.yml",
+    "diagnose-repo-config.yml",
+    "primary-account-facts-readonly.yml",
+    "runtime-guard.yml",
+    "serving-image-identity-diagnose.yml"
+  ],
+  "ops_toggle": [
+    "execution-report-heartbeat.yml",
+    "runtime-guard.yml"
+  ]
+}

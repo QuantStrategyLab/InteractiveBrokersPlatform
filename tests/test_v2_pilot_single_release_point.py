@@ -1,0 +1,55 @@
+"""Structure: one function releases pilot reservations and one place requests a grant."""
+
+import ast
+from pathlib import Path
+
+APP = Path(__file__).resolve().parents[1] / "src" / "interactive_brokers_platform" / "application"
+RELEASE_CALLS = {"reconcile_submission", "recover", "observe_pilot_risk", "settle_pending"}
+GRANT_CALLS = {"reserve", "reserve_order", "submit_order"}
+
+
+def _visit(node, function, module, found):
+    for child in ast.iter_child_nodes(node):
+        inner = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function
+        if isinstance(child, ast.Call):
+            name = child.func.attr if isinstance(child.func, ast.Attribute) else getattr(child.func, "id", None)
+            found.append((module, function, name, child))
+        _visit(child, inner, module, found)
+
+
+def _calls():
+    """Every call in the pilot modules with its nearest enclosing function."""
+    found = []
+    for path in sorted(APP.glob("v2_pilot*.py")):
+        _visit(ast.parse(path.read_text()), None, path.name, found)
+    return found
+
+
+def _where(names):
+    return [(module, function, name) for module, function, name, node in _calls() if name in names
+            and (name != "observe_pilot_risk" or any(k.arg == "resolution" for k in node.keywords))]
+
+
+def test_only_the_settlement_executor_calls_the_qpk_settlement_and_release_apis():
+    assert {(m, f) for m, f, _ in _where(RELEASE_CALLS)} == {("v2_pilot_settlement.py", "_run")}
+
+
+def test_the_executor_is_called_only_from_the_choke_point():
+    assert {(m, f) for m, f, _ in _where({"_run"})} == {("v2_pilot_settlement.py", "_settle_cycle")}
+
+
+def test_only_the_gated_dispatch_site_requests_a_grant():
+    assert _where(GRANT_CALLS) == [("v2_pilot_live_factory.py", "_dispatch", "submit_order")]
+    factory = (APP / "v2_pilot_live_factory.py").read_text()
+    dispatch = factory[factory.index("    def _dispatch("):factory.index("    def _refused(")]
+    assert dispatch.index("_grant_gate(") < dispatch.index(".submit_order(")
+
+
+def test_every_settlement_call_passes_the_literal_strict_true():
+    names = RELEASE_CALLS - {"settle_pending"}
+    calls = [node for _, _, name, node in _calls() if name in names and (
+        name != "observe_pilot_risk" or any(k.arg == "resolution" for k in node.keywords))]
+    assert len(calls) == 3
+    for node in calls:
+        strict = [k for k in node.keywords if k.arg == "strict"]
+        assert len(strict) == 1 and isinstance(strict[0].value, ast.Constant) and strict[0].value.value is True

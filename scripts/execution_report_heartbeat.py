@@ -781,9 +781,9 @@ def _load_telegram_token_from_secret() -> str:
 
 
 def _telegram_token() -> str:
-    direct_token = (os.environ.get("TELEGRAM_TOKEN") or os.environ.get("TG_TOKEN") or "").strip()
-    if direct_token:
-        return direct_token
+    for name in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "TG_TOKEN"):
+        if token := os.environ.get(name, "").strip():
+            return token
     return _load_telegram_token_from_secret()
 
 
@@ -798,10 +798,10 @@ def _send_telegram(message: str, *, retry_429_once: bool = False) -> bool:
         retry_429_once=retry_429_once,
         urlopen=urllib.request.urlopen,
         sleep=time.sleep,
-        token_loader=lambda secret_name: load_telegram_token_from_secret(
-            secret_name,
-            runner=_run_gcloud,
-        ),
+        env={
+            "TELEGRAM_TOKEN": _telegram_token(),
+            "GLOBAL_TELEGRAM_CHAT_ID": os.getenv("GLOBAL_TELEGRAM_CHAT_ID", ""),
+        },
     )
 
 

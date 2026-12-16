@@ -33,6 +33,12 @@ A successful response contains counts only. The route acquires the existing
 process-local cycle lock; cross-process observation safety comes from atomic
 marker claims, not that lock.
 
+Strict pilot attempts (those with a pilot first receipt) are out of scope for
+this reporter. `POST /settle` returns 409 `settlement_pilot_scope` before any
+broker connection, and `settle_pending` refuses them, so no observation is
+written for a pilot order. Pilot orders settle, release reservations and recover
+after a restart only through the pilot reconciler in the next pilot cycle.
+
 The broker connection is explicitly read-only with trading-permission probes
 disabled. Follow-up requests have SDK request timeouts and a 15-second broker
 read budget; batches over 100 unresolved orders or scans over 10,000 marker

@@ -45,8 +45,8 @@ Organization documentation rules run in CI via `QuantStrategyLab/.github/.github
 
 ## Naming and documentation
 
-- English is default; `.zh-CN.md` siblings exist only when needed. Use lowercase kebab-case filenames (`README.md`, `AGENTS.md`, `CLAUDE.md`, `PROPOSAL.md` keep standard casing) and update links on rename.
-- Update `README.md` / `README.zh-CN.md` only when user-visible behavior, CLI, or configuration changes; never append PR narration (`this PR`, `remains unchanged`), phase headings, or sections after `## License`.
+- QuantStrategyLab is English-only: docs, UI, notifications, code and comments. Do not add Chinese text or zh-CN sibling files. Use lowercase kebab-case filenames (`README.md`, `AGENTS.md`, `CLAUDE.md`, `PROPOSAL.md` keep standard casing) and update links on rename.
+- Update `README.md` only when user-visible behavior, CLI, or configuration changes; never append PR narration (`this PR`, `remains unchanged`), phase headings, or sections after `## License`.
 - Keep working plans, handoffs, and internal audits out of Git; version sanitized research baselines, financial/PIT evidence, and ADRs under approved docs paths; keep runtime records in protected storage.
 
 <!-- repository-files:begin -->
@@ -77,6 +77,16 @@ Organization documentation rules run in CI via `QuantStrategyLab/.github/.github
 - Judge a change by `git diff` and `git ls-files`; `.gitignore` only
   affects untracked files and is not evidence that nothing leaked.
 <!-- content-boundary:end -->
+
+## Money-path changes
+
+Money-path code is code that can authorise, size, submit, settle or release an order: `src/interactive_brokers_platform/application/v2_pilot_*`, `*execution*`, `*order*` and `*settlement*` modules in that directory. A change touching it follows this flow; other changes use the normal PR flow.
+
+1. The coordinator writes the design. A fresh read-only Codex session (GPT-6.3 Astra, reasoning `high`) reviews it before implementation, and the coordinator keeps only real issues.
+2. Codex (Astra, `high`) implements in stages from a scoped brief, with no defensive code, abstraction or feature beyond the brief. The coordinator accepts each stage.
+3. Final acceptance is a fresh read-only Codex session at reasoning `xhigh`. It passes unless it finds a blocking bug: a concrete path to an unauthorised or oversized order, a buy or oversell under a lock, a lost or double reservation release, or a broken invariant from the brief, with file and line and a reproducing sequence. Other findings are follow-ups.
+4. If two review rounds fail on newly found interleavings, simplify the design instead of adding guards.
+5. Merge, deployment and approval stay with the governance gates.
 
 ## Commits and pull requests
 

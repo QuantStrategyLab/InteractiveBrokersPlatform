@@ -56,3 +56,36 @@ class QslPinCheckTest(unittest.TestCase):
     def test_malformed_qsl_fails_closed(self):
         self.write_qsl("bad")
         self.assertEqual(self.run_check().returncode, 1)
+
+    def run_check_from_qsl(self, *args):
+        env = {k: v for k, v in os.environ.items() if k != "QPK_EXPECTED_PIN"}
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--from-qsl", *args],
+            cwd=self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_from_qsl_passes_without_env_pin(self):
+        self.write_qsl(TARGET)
+        result = self.run_check_from_qsl()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(OLD, self.workflow.read_text())
+
+    def test_from_qsl_rejects_pyproject_drift(self):
+        self.write_qsl(OLD)
+        result = self.run_check_from_qsl()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("pyproject.toml", result.stdout)
+
+    def test_from_qsl_fails_closed_when_qsl_missing_or_malformed(self):
+        missing = self.run_check_from_qsl()
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("qsl.toml", missing.stdout + missing.stderr)
+
+        self.write_qsl("bad")
+        malformed = self.run_check_from_qsl()
+        self.assertEqual(malformed.returncode, 1)
+        self.assertIn("qsl.toml", malformed.stdout + malformed.stderr)

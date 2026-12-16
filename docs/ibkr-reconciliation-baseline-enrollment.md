@@ -1,5 +1,3 @@
-English | [简体中文](ibkr-reconciliation-baseline-enrollment.zh-CN.md)
-
 # IBKR Legacy Live Baseline: Verification Material Generation
 
 This workflow applies only to frozen baseline recovery for targets explicitly
