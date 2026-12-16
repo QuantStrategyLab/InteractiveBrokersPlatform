@@ -52,6 +52,20 @@ def _weights(
     return V2Weights(full, effective, True, ())
 
 
+def checkpoint_weights(
+    state: SignalState, snapshot: PilotSnapshot, scaling: CapitalScalingDecision, table: Mapping[str, str],
+) -> V2Weights:
+    day = state.trade_date
+    signal_date = signal_date_for(day)
+    if signal_date.month == day.month:
+        if snapshot.risk.exposure.working:
+            return V2Weights({}, {}, False, ("working_orders_present",), rebalance=False)
+        return V2Weights({}, {}, True, (), rebalance=False)
+    spec = load_v2_policy()
+    spec.require_frozen()
+    return _weights(spec, state, scaling, snapshot, table)
+
+
 @dataclass(frozen=True, repr=False)
 class PilotSignals:
     """Bind the two runtime ports to the same protected account and policy."""
@@ -84,13 +98,7 @@ class PilotSignals:
             state = self._read()
             if state.trade_date != day or scaling_decision(state.scaling) != scaling:
                 return V2Weights({}, {}, False, ("OD12_DECISION_CHANGED",))
-            if signal_date.month == day.month:
-                if snapshot.risk.exposure.working:
-                    return V2Weights({}, {}, False, ("working_orders_present",), rebalance=False)
-                return V2Weights({}, {}, True, (), rebalance=False)
-            spec = load_v2_policy()
-            spec.require_frozen()
-            return _weights(spec, state, scaling, snapshot, self.table)
+            return checkpoint_weights(state, snapshot, scaling, self.table)
         except SignalError as exc:
             return V2Weights({}, {}, False, exc.reasons)
         except PilotLimitError as exc:

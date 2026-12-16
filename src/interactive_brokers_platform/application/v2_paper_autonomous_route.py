@@ -107,6 +107,22 @@ def _settled_cash(ib, account):
     return cash
 
 
+def _position_totals(positions, account):
+    refreshed = {}
+    for item in positions:
+        if (item.account != account or item.contract.secType != "STK" or item.contract.symbol not in _SYMBOLS
+                or item.position < 0 or not float(item.position).is_integer() or getattr(item, "stale", False)):
+            raise ValueError("unsupported_position")
+        for field in ("observed_at", "as_of"):
+            observed = getattr(item, field, None)
+            if observed is not None and not 0 <= (_utc_now() - observed).total_seconds() <= SETTLED_CASH_MAX_AGE_SECONDS:
+                raise ValueError("stale_position")
+        if item.position:
+            symbol = item.contract.symbol
+            refreshed[symbol] = refreshed.get(symbol, 0) + int(item.position)
+    return refreshed
+
+
 def _broker_state(ib, account):
     rows = ib.accountSummary(account)
     timeout, errors = getattr(ib, "RequestTimeout", 0), getattr(ib, "RaiseRequestErrors", False)
@@ -121,18 +137,7 @@ def _broker_state(ib, account):
         ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
     if monotonic() - started > bound:
         raise TimeoutError("position_refresh_timeout")
-    refreshed = {}
-    for item in positions:
-        if (item.account != account or item.contract.secType != "STK" or item.contract.symbol not in _SYMBOLS
-                or item.position < 0 or not float(item.position).is_integer() or getattr(item, "stale", False)):
-            raise ValueError("unsupported_position")
-        for field in ("observed_at", "as_of"):
-            observed = getattr(item, field, None)
-            if observed is not None and not 0 <= (_utc_now() - observed).total_seconds() <= SETTLED_CASH_MAX_AGE_SECONDS:
-                raise ValueError("stale_position")
-        if item.position:
-            symbol = item.contract.symbol
-            refreshed[symbol] = refreshed.get(symbol, 0) + int(item.position)
+    refreshed = _position_totals(positions, account)
     snapshot, working = inspect_paper_account_state(ib, account, _utc_now)
     if refreshed != snapshot.positions:
         raise ValueError("positions_out_of_sync")
@@ -194,6 +199,11 @@ def _observation(source, latency):
     return build_broker_heartbeat_observation(source, "ok", _utc_now(), latency)
 
 
+def vps_probe_heartbeat(started: float) -> dict[str, object]:
+    """Measure QPK's TCP preflight and Gateway login once per connection."""
+    return _observation("vps_probe", (perf_counter() - started) * 1000)
+
+
 def observe_broker_heartbeats(ib, vps, data):
     """The three observations the heartbeat gate needs, probed at call time."""
     return (vps, data, _probe_heartbeat(ib, 0, _utc_now()))
@@ -207,7 +217,7 @@ def _daily_risk(state, scaling, equity, tier, signal, stamp):
         spec=spec, prior_net_deposits_usd=state.cumulative_net_deposits_usd, flows=(), session_ledger_navs=None,
     )
     update = advance_flow_adjusted_hwm(_hwm_state(state), ending_equity_usd=equity, tier_loss_budget_d=cfg.dd_budget)
-    if reasons or not update.ok:
+    if reasons or not update.ok or nav is None or spec.lambda_curve is None:
         raise ValueError("invalid_daily_risk")
     nxt = update.next_state
     decision = advance_capital_scaling(
@@ -258,8 +268,7 @@ def _cycle(main, config, sessions, states, claims):
         host=host, port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
         timeout=main.IB_CONNECT_TIMEOUT_SECONDS,
     ) as ib:
-        # QPK connect_ib runs a TCP preflight against the Gateway host before login.
-        vps = _observation("vps_probe", (perf_counter() - started) * 1000)
+        vps = vps_probe_heartbeat(started)
         if list(ib.managedAccounts()) != [config.account_id]:
             return _refused("gateway_account_mismatch")
         samples = fetch_quote_samples(ib, _SYMBOLS, realtime_only=True)
@@ -302,6 +311,23 @@ def _cycle(main, config, sessions, states, claims):
     return _json_response({**result.as_dict(), "live_enabled": False}, 200 if result.ok else 422)
 
 
+def _prior_resolved(states, claims, config, sessions):
+    state, generation = states.load_or_bootstrap(
+        frozen_nav_usd=config.frozen_paper_nav_usd, allow_bootstrap=config.allow_bootstrap,
+    )
+    if not generation:
+        if not config.allow_bootstrap or claims.has_prior_claim(config.signal_date):
+            return False
+    elif state.last_signal_date == config.signal_date:
+        # A replay must find the same claim, even after a partial checkpoint.
+        claims.load_claim(config.signal_date)
+    else:
+        prior, _ = claims.load_claim(sessions[-3])
+        if state.last_signal_date != sessions[-3] or prior.status not in ("completed", "resolved_by_owner"):
+            return False
+    return True
+
+
 def handle_v2_paper_autonomous(main):
     if not _strict_true("IBKR_V2_PAPER_AUTONOMOUS_ENABLED"):
         return _refused("v2_paper_autonomous_disabled")
@@ -334,19 +360,8 @@ def handle_v2_paper_autonomous(main):
         )
         states = GcsV2HwmStateStore(os.environ["IBKR_V2_PAPER_STATE_GCS_URI"])
         claims = GcsV2CycleClaimStore(os.environ["IBKR_V2_PAPER_CLAIM_GCS_PREFIX"])
-        state, generation = states.load_or_bootstrap(
-            frozen_nav_usd=config.frozen_paper_nav_usd, allow_bootstrap=config.allow_bootstrap,
-        )
-        if not generation:
-            if not config.allow_bootstrap or claims.has_prior_claim(config.signal_date):
-                return _refused("previous_cycle_unresolved")
-        elif state.last_signal_date == config.signal_date:
-            # A replay must find the same claim, even after a partial checkpoint.
-            claims.load_claim(config.signal_date)
-        else:
-            prior, _ = claims.load_claim(sessions[-3])
-            if state.last_signal_date != sessions[-3] or prior.status not in ("completed", "resolved_by_owner"):
-                return _refused("previous_cycle_unresolved")
+        if not _prior_resolved(states, claims, config, sessions):
+            return _refused("previous_cycle_unresolved")
         return _cycle(main, config, sessions, states, claims)
     except Exception as exc:
         LOGGER.error("v2_paper_autonomous_failed error_type=%s", type(exc).__name__)

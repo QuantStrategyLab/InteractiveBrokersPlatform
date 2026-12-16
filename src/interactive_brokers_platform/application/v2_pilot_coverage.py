@@ -52,10 +52,16 @@ def execution_coverage(
     if r.read_trade_confirmations is None:
         raise ValueError(REVIEW)
     gap = r.read_trade_confirmations(cutoff, start)
-    require(isinstance(gap, TradeConfirmations) and gap.account_id == r.namespace.account_id)
+    return start, check_coverage(r.namespace.account_id, gap, cutoff, start)
+
+
+def check_coverage(
+    account_id: str, gap: TradeConfirmations, cutoff: datetime, start: datetime,
+) -> tuple[TradeConfirmation, ...]:
+    require(isinstance(gap, TradeConfirmations) and gap.account_id == account_id)
     require(gap.coverage_start <= cutoff and gap.coverage_end >= start)
     require(isinstance(gap.rows, tuple))
     for row in gap.rows:
         require(isinstance(row, TradeConfirmation) and row.account_id == gap.account_id)
         require(row.execution_time < cutoff)
-    return start, gap.rows
+    return gap.rows
