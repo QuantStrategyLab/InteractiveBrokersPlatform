@@ -43,6 +43,16 @@ def publish_once(*, expected, target_key, account_key, business_date, observed_a
         "Authorization": "Bearer " + token, "Content-Type": "application/json",
         "X-QSL-Source-Binding-ID": source_id, "User-Agent": publisher.IBKR_ACCOUNT_FACTS_USER_AGENT,
     })
+    expected_ack = {"ok": True, "stored": True, "platform": "ibkr", "account_key": account_key,
+                    "target_key": target_key, "business_date": business_date, "observed_at": projection["observed_at"]}
+    failure = _post_and_check(request, expected_ack)
+    if failure is not None:
+        return failure
+    return {"status": "published", "observed_at": projection["observed_at"], "completeness": "incomplete"}
+
+
+def _post_and_check(request, expected_ack):
+    """Send once; return None on a matching ACK, else an unconfirmed result."""
     stage = "send"
     try:
         with build_opener(publisher._NoRedirect()).open(request, timeout=20) as response:
@@ -52,15 +62,13 @@ def publish_once(*, expected, target_key, account_key, business_date, observed_a
                 raise ValueError
             ack = json.loads(raw)
         stage = "ack"
-        expected_ack = {"ok": True, "stored": True, "platform": "ibkr", "account_key": account_key,
-                        "target_key": target_key, "business_date": business_date, "observed_at": projection["observed_at"]}
         if not isinstance(ack, dict) or any(type(ack.get(k)) is not type(v) or ack[k] != v for k, v in expected_ack.items()):
             raise ValueError
     except HTTPError as exc:
         return _unconfirmed("http", exc.code, _error_code(exc))
     except Exception as exc:
         return _unconfirmed(stage, None, type(exc).__name__)
-    return {"status": "published", "observed_at": projection["observed_at"], "completeness": "incomplete"}
+    return None
 
 
 def _error_code(exc):
