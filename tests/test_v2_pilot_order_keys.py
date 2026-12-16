@@ -25,7 +25,7 @@ def live(monkeypatch):
         raw[PREFIX + name] = raw[PREFIX + name].replace(B + "live/", B + "protected/")
     raw.update({PREFIX + k: v for k, v in dict(
         ACCOUNT_ID=p.ns.account_id, EXECUTION_MARKER=p.ns.execution_marker, LEASE_STATE=p.runtime.lease_state,
-        CAPITAL_STATE=p.ns.capital_state, BASELINE_STATE=p.ns.baseline_state,
+        CAPITAL_STATE=p.ns.capital_state, BASELINE_STATE=p.ns.baseline_state, SIGNAL_STATE=p.ns.signal_state,
     ).items()})
     read = order_key_reader(load_deployment(raw), p.ib, p.runtime.now)
     p.runtime = replace(p.runtime, read_order_keys=read)

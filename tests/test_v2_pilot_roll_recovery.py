@@ -123,7 +123,7 @@ def test_midnight_response_cannot_hide_registration_trade(monkeypatch, wired):
     if not wired:
         p.runtime = replace(p.runtime, read_trade_confirmations=None)
     with pytest.raises(ValueError, match=REVIEW):
-        capture(p.runtime)
+        capture(p.runtime, support.initial_signal())
     assert register(p.runtime).reasons == (REVIEW,)
     assert load(p.ns.baseline_state) == _cap(p) == (None, 0)
 
@@ -156,9 +156,9 @@ def test_continuous_gateway_covers_gap_without_confirmations(monkeypatch):
     assert p.run().status == "completed" and _saved(p)[1] == 3
 
 
-CREATE = ["baseline", "initialized", "initial_cap"]
+CREATE = ["baseline", "initial_signal", "initialized", "initial_cap"]
 RESUME = ["continue_init", "observation_marker", "clear_evidence"]
-ROLL = ["stage", "gap", "marker", "recover", "publish"]
+ROLL = ["stage", "gap", "marker", "recover", "signal", "publish"]
 
 
 @pytest.mark.parametrize("point", CREATE + RESUME + ROLL)

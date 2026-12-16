@@ -246,7 +246,7 @@ def test_invalid_stale_approval_cannot_fence(monkeypatch, changes):
     assert manager._read() == held
 
 
-@pytest.mark.parametrize("target", ["baseline_state", "capital_state"])
+@pytest.mark.parametrize("target", ["baseline_state", "capital_state", "signal_state"])
 @pytest.mark.parametrize("fault", ["conflict", "timeout", "missing", "readback"])
 def test_stale_fence_failure_keeps_lease_without_retry(monkeypatch, target, fault):
     live, manager, held = _held(monkeypatch)
@@ -267,7 +267,7 @@ def test_stale_fence_failure_keeps_lease_without_retry(monkeypatch, target, faul
         if store._object_name == name:
             if fault == "missing":
                 return None, 0
-            if fault == "readback" and len(writes) == 2:
+            if fault == "readback" and len(writes) == 3:
                 return "changed", load(store)[1]
         return load(store)
 
@@ -276,8 +276,8 @@ def test_stale_fence_failure_keeps_lease_without_retry(monkeypatch, target, faul
     with pytest.raises(AccountSubmissionError, match=REVIEW):
         release_stale_pilot_lease(live.runtime, approval, writer_handover_digest(approval))
     assert manager._read() == held and not live.ib.writes
-    order = [GcsPilotCapStateStore(uri)._object_name for uri in (live.ns.baseline_state, live.ns.capital_state)]
-    count = {"missing": 0, "readback": 2}.get(fault, order.index(name) + 1)
+    order = [GcsPilotCapStateStore(uri)._object_name for uri in (live.ns.baseline_state, live.ns.capital_state, live.ns.signal_state)]
+    count = {"missing": 0, "readback": 3}.get(fault, order.index(name) + 1)
     assert writes == order[:count]
 
 

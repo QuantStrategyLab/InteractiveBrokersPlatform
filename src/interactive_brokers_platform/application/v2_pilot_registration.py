@@ -22,12 +22,15 @@ from .v2_pilot_measurement import measure
 from .v2_pilot_rehearsal import PilotCycleReceipt
 from .v2_pilot_run_lease import PilotStore, _manager, run_with_lease, track_writes
 from .v2_pilot_runtime import PilotRuntime
+from .v2_pilot_signal_state import SignalState, save_signal
 from .v2_pilot_wiring_config import REGISTRATION
 
 
-def _document(r: PilotRuntime, b: PilotBaseline, measured_nav: Decimal) -> str:
+def _document(r: PilotRuntime, b: PilotBaseline, measured_nav: Decimal, initial: SignalState) -> str:
+    initial.validate()
+    require(initial.trade_date == b.trade_date and initial.risk_tier == r.risk_tier)
     return canonical_json_bytes(dict(
-        schema_version=REGISTRATION, account_type="cash", approval_id=r.approval_id,
+        schema_version=REGISTRATION, initial_signal=initial.encode(), account_type="cash", approval_id=r.approval_id,
         max_observation_gap_seconds=r.max_observation_gap // timedelta(seconds=1),
         measured_nav_usd=format(measured_nav, "f"), **encode(b),
     )).decode()
@@ -38,12 +41,13 @@ def _check_nav(cycle: _PilotCycle, measured: Decimal) -> None:
     require(measured > 0 and abs(measured - limits.initial_nav_usd) <= limits.pnl_tolerance_usd)
 
 
-def capture(runtime: PilotRuntime) -> str:
+def capture(runtime: PilotRuntime, initial_signal: SignalState) -> str:
     """Read only. Registration repeats every check under the account lease."""
     cycle = verified_cycle(runtime, None, capture_only=True)
     ns, day = runtime.namespace, cycle.day
     journal = _manager(runtime, "capture").journal.read_state()
     require(not journal["generation"] and load(ns.baseline_state)[0] is None)
+    require(PilotStore(ns.signal_state).load() == (None, 0))
     require(cycle.cap.load()[0] is None and not initialized(ns.capital_state))
     m = measure(runtime, cycle.config, day, None)
     nav = m.values["NetLiquidation"]
@@ -53,10 +57,10 @@ def capture(runtime: PilotRuntime) -> str:
         m.values["UnrealizedPnL"], m.through, m.now, m.values["TotalCashValue"], m.shares, frozenset(),
     )
     m.facts(cycle.config, b)
-    return _document(runtime, b, nav)
+    return _document(runtime, b, nav, initial_signal)
 
 
-def _approved(cycle: _PilotCycle) -> BaselineState:
+def _approved(cycle: _PilotCycle) -> tuple[BaselineState, SignalState]:
     r = cycle.r
     text = r.read_document(REGISTRATION)
     digest = sha256(text.encode()).hexdigest()
@@ -65,10 +69,11 @@ def _approved(cycle: _PilotCycle) -> BaselineState:
     b = decode({k: data[k] for k in PilotBaseline.__dataclass_fields__})
     nav = amount(data["measured_nav_usd"])
     _check_nav(cycle, nav)
-    require(text == _document(r, b, nav) and b.account_id == cycle.config.account_id)
+    initial = SignalState.decode(data["initial_signal"])
+    require(text == _document(r, b, nav, initial) and b.account_id == cycle.config.account_id)
     require(b.trade_date == b.pilot_start == cycle.day and b.observed_at <= r.now())
     require(b.day_start_nav_usd == cycle.limits.initial_nav_usd and not b.execution_ids)
-    return BaselineState(b, digest, r.max_observation_gap)
+    return BaselineState(b, digest, r.max_observation_gap), initial
 
 
 def _existing(cycle: _PilotCycle, guard: _BoundGuard, expected: BaselineState) -> tuple[bool, PilotRiskState | None]:
@@ -94,10 +99,15 @@ def _existing(cycle: _PilotCycle, guard: _BoundGuard, expected: BaselineState) -
 
 def _register(cycle: _PilotCycle) -> None:
     r = cycle.r
-    approved = _approved(cycle)
+    approved, initial = _approved(cycle)
     b = approved.baseline
     guard = cycle._guard(approved.registration_sha256)
     exists, state = _existing(cycle, guard, approved)
+    signal, generation = PilotStore(r.namespace.signal_state).load()
+    if signal is None:
+        require(generation == 0 and state is None)
+    else:
+        require(exists and signal == initial.dump(approved.registration_sha256))
     m = measure(r, cycle.config, cycle.day, None)
     _check_nav(cycle, m.values["NetLiquidation"])
     require(m.values["RealizedPnL"] == -b.realized_offset_usd)
@@ -107,6 +117,8 @@ def _register(cycle: _PilotCycle) -> None:
     track_writes()
     if not exists:
         save(r.namespace.baseline_state, approved, 0, guard)
+    if signal is None:
+        save_signal(r.namespace.signal_state, initial, approved.registration_sha256, 0, guard)
     guard.session.require_writer_authority()
     require(m.market.recheck is not None and m.market.recheck(r.now()) is None)
     guard.initialize(approval_id=r.approval_id, facts=facts)
@@ -153,8 +165,8 @@ def release_stale_pilot_lease(runtime: PilotRuntime, approval_json: str, pinned_
         manager = _manager(runtime, "release_stale_pilot_lease")
         version, head = _release_approval(manager, approval_json, pinned_digest)
         ns = runtime.namespace
-        stores = (PilotStore(ns.baseline_state), GcsPilotCapStateStore(ns.capital_state))
-        # Snapshot both before the first CAS. An absent object cannot fence a pending create.
+        stores = (PilotStore(ns.baseline_state), GcsPilotCapStateStore(ns.capital_state), PilotStore(ns.signal_state))
+        # Snapshot all three before the first CAS. An absent object cannot fence a pending create.
         snapshots: list[tuple[GcsPilotCapStateStore, str, int]] = []
         for store in stores:
             text, generation = store.load()

@@ -1,7 +1,7 @@
 """Recover a verified day before any normal observation, claim or dispatch.
 
-Loss samples are Flex closes passed to QPK recover and ordinary cycle
-observations. Roll never samples intraday NAV or calls a loss-only stop.
+QPK recovery uses Flex closes for pilot losses. The daily signal uses
+the roll's current broker NetLiquidation.
 """
 
 from dataclasses import replace
@@ -19,6 +19,7 @@ from .v2_pilot_measurement import Measurement, measure
 from .v2_pilot_rehearsal import PilotCycleResult
 from .v2_pilot_run_lease import track_writes
 from .v2_pilot_runtime import PilotRuntime
+from .v2_pilot_signal_state import SignalError, roll_signal
 
 
 def _unencumbered(state: PilotRiskState, day: date) -> None:
@@ -93,6 +94,10 @@ def _step(
         _recover_day(r, guard, m, stage, close)
     _confirmed(guard, stage)
     require(initialized(r.namespace.capital_state))
+    roll_signal(
+        r.namespace.signal_state, saved.registration_sha256, r.risk_tier, stage.candidate, recovered, guard,
+        ending_equity_usd=float(m.values["NetLiquidation"]),
+    )
     published = replace(saved, baseline=stage.candidate, staged=None)
     return published, save(r.namespace.baseline_state, published, version, guard)
 
@@ -133,5 +138,7 @@ def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard,
             return None
         _roll(r, config, guard, day, saved, version)
         return PilotCycleResult("completed", (), None)
+    except SignalError as exc:
+        return PilotCycleResult("blocked", exc.reasons, None)
     except Exception:
         return PilotCycleResult("blocked", (REVIEW,), None)
