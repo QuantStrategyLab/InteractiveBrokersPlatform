@@ -50,7 +50,7 @@ from .v2_pilot_rehearsal import (
 )
 from .v2_pilot_run_lease import PilotJournalStore, PilotSession, PilotStore
 from .v2_pilot_runtime import (
-    PilotPlan as PilotPlan, PilotRuntime as PilotRuntime, _require, _require_pilot_mode,
+    PilotPlan as PilotPlan, PilotRuntime as PilotRuntime, _require, _require_pilot_mode, _require_pilot_service,
     _require_pilot_wiring, require_zero_order_day,
 )
 from .v2_pre_submit_guard import (
@@ -74,11 +74,11 @@ def build_pilot_cycle(runtime: PilotRuntime, *, run_lease: Lease | None = None) 
     return cycle
 
 
-def verified_cycle(runtime: PilotRuntime, run_lease: Lease | None, *, capture_only: bool = False) -> _PilotCycle:
+def verified_cycle(runtime: PilotRuntime, run_lease: Lease | None, *, registration=False, capture_only=False) -> _PilotCycle:
     r, ns, guard = runtime, runtime.namespace, runtime.guard
     _require_pilot_wiring(r, ns, guard)
     config = r.approved()
-    _require_pilot_mode(r, ns, guard, config)
+    (_require_pilot_service if registration else _require_pilot_mode)(r, ns, guard, config)
     _require(config.account_id == ns.account_id == guard.account_id)
     _require(ns.execution_marker.startswith("gs://") and bool(ns.execution_marker[5:].split("/")[0])
              and ns.capital_state != ns.execution_marker)

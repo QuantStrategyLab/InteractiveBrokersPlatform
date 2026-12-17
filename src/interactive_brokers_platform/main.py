@@ -404,8 +404,10 @@ if os.environ.get("IBKR_V2_PILOT_OBSERVE_ENABLED") == "true":
 
 if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
     from interactive_brokers_platform.entrypoints.v2_pilot_execute_route import register_execute_route
+    from interactive_brokers_platform.entrypoints.v2_pilot_register_route import register_registration_route
 
     register_execute_route(sys.modules[__name__])
+    register_registration_route(sys.modules[__name__])
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))

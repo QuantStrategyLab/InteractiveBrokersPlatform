@@ -24,6 +24,7 @@ from .v2_pilot_rehearsal import PilotNamespace
 
 PREFIX = "IBKR_V2_PILOT_"
 _ROUTE_ENV = frozenset(PREFIX + suffix for suffix in (
+    "REGISTER_ENABLED", "REGISTRATION_CANDIDATES",
     "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS", "RECEIPTS",
 ))
 _ROUTE_SWITCHES = frozenset({PREFIX + "PAPER_ENABLED", PREFIX + "LIVE_ENABLED"})
@@ -97,6 +98,7 @@ class PilotDeployment:
     registration_sha256: str | None
     observe_reports: str | None
     receipts: str | None
+    registration_candidates: str | None
 
     def __post_init__(self) -> None:
         # Direct construction and dataclasses.replace() both land here and are refused.
@@ -202,7 +204,7 @@ def _check_resources(env: Mapping[str, str], raw: Mapping[str, str], mode: str,
     own = _resources(namespace) + [raw[key] for key in (
         "approval_prefix", "fuse_uri", "halt_marker_uri", "writer_namespace", "writer_generation",
     )]
-    own.extend(raw[key] for key in ("reports", "receipts") if key in raw)
+    own.extend(raw[key] for key in ("reports", "receipts", "candidates") if key in raw)
     other = _resources(peer)
     _check_isolation(env, mode, own, other)
     # QPK stores exactly one lease below the account journal prefix. Only this
@@ -229,7 +231,12 @@ def _output_prefixes(env: Mapping[str, str], mode: str) -> dict[str, str]:
         raise PilotWiringError("readonly_paper_required")
     if observe or PREFIX + "OBSERVE_REPORTS" in env:
         prefixes["reports"] = _output_prefix(env, "OBSERVE_REPORTS")
-    if env.get(PREFIX + mode.upper() + "_ENABLED") == "true" or PREFIX + "RECEIPTS" in env:
+    registration = env.get(PREFIX + "REGISTER_ENABLED") == "true"
+    pinned = PREFIX + "REGISTRATION_SHA256" in env
+    if (registration and not pinned) or PREFIX + "REGISTRATION_CANDIDATES" in env:
+        prefixes["candidates"] = _output_prefix(env, "REGISTRATION_CANDIDATES")
+    execute = env.get(PREFIX + mode.upper() + "_ENABLED") == "true"
+    if execute or (registration and pinned) or PREFIX + "RECEIPTS" in env:
         prefixes["receipts"] = _output_prefix(env, "RECEIPTS")
     return prefixes
 
@@ -275,5 +282,5 @@ def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: P
         raw["fuse_uri"], raw["fuse_spec_digest"], raw["fuse_producer_version"], raw["halt_marker_uri"],
         DeploymentWriterIdentity(raw["writer_namespace"], raw["service_name"], raw["writer_generation"]),
         raw["lease_state"], timedelta(seconds=int(raw["gap"])), raw.get("registration"), raw.get("reports"),
-        raw.get("receipts"),
+        raw.get("receipts"), raw.get("candidates"),
     )

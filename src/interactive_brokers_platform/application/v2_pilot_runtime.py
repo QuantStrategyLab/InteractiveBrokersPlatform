@@ -130,11 +130,16 @@ def _require_pilot_wiring(r: PilotRuntime, ns: PilotNamespace, guard) -> None:
 
 
 def _require_pilot_mode(r: PilotRuntime, ns: PilotNamespace, guard, config: PilotRuntimeConfig) -> None:
+    _require(guard.pilot_live_enabled if guard.mode == "pilot_live" else guard.paper_enabled)
+    _require_pilot_service(r, ns, guard, config)
+
+
+def _require_pilot_service(r: PilotRuntime, ns: PilotNamespace, guard, config: PilotRuntimeConfig) -> None:
     if guard.mode == "pilot_live":
-        _require(guard.pilot_live_enabled and r.control_env is not None and r.paper_permit is None)
+        _require(r.control_env is not None and r.paper_permit is None)
     else:
         approval = r.paper_approval
-        _require(guard.paper_enabled and r.control_env is None and callable(r.paper_permit)
+        _require(r.control_env is None and callable(r.paper_permit)
                  and isinstance(approval, PaperApproval) and approval.service_name == guard.service_name
                  and approval.namespace == ns and approval.limits == config.limits
                  and r.live_namespace is not None and ns.isolated_from(r.live_namespace))

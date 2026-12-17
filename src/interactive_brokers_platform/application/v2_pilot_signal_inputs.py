@@ -59,3 +59,9 @@ def signal_inputs(day: date) -> tuple[dict[str, list[float]], list[float]]:
         if symbol == "SPY":
             spy = [prices[d] for d in days[-201:-1]]
     return monthly, spy
+
+
+def registration_closes(day: date, window: int) -> list[float]:
+    days = sessions(day)[-window - 1:-1]
+    prices = _prices("SPY", days[0], days[-1], os.environ["TIINGO_API_KEY"])
+    return [prices[d] for d in days]
