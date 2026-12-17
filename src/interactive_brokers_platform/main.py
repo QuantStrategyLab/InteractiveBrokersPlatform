@@ -403,7 +403,7 @@ if os.environ.get("IBKR_V2_PILOT_OBSERVE_ENABLED") == "true":
     register_observe_route(sys.modules[__name__])
 
 if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
-    from interactive_brokers_platform.application.v2_pilot_execute_route import register_execute_route
+    from interactive_brokers_platform.entrypoints.v2_pilot_execute_route import register_execute_route
 
     register_execute_route(sys.modules[__name__])
 

@@ -15,7 +15,7 @@ import pytest
 from quant_platform_kit.common.strategy_release import StrategyReleaseIdentity
 from quant_platform_kit.risk.central_halt import build_halt_marker
 
-from interactive_brokers_platform.application import v2_pilot_execute_route as route
+from interactive_brokers_platform.entrypoints import v2_pilot_execute_route as route
 from interactive_brokers_platform.application import v2_pilot_fuse as fuse
 from interactive_brokers_platform.application import v2_pilot_route_auth as auth
 from interactive_brokers_platform.application import v2_pilot_status

@@ -8,16 +8,16 @@ from flask import request
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.markets.sessions import resolve_market_session
 
-from ..entrypoints.v2_pilot_live import run_pilot_live
-from ..entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
-from .v2_paper_execute_route import PAPER_PORTS, _utc_now
-from .v2_pilot_assembly import build_pilot_runtime
-from .v2_pilot_facts import _ET
-from .v2_pilot_rehearsal import PilotCycleReceipt
-from .v2_pilot_route_auth import _publish, authenticate_scheduler, paper_service_bound
-from .v2_pilot_signal_inputs import signal_date_for
-from .v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
-from .v2_pilot_wiring_config import PREFIX, load_deployment
+from .v2_pilot_live import run_pilot_live
+from .v2_pilot_rehearsal import run_pilot_rehearsal
+from ..application.v2_paper_execute_route import PAPER_PORTS, _utc_now
+from ..application.v2_pilot_assembly import build_pilot_runtime
+from ..application.v2_pilot_facts import _ET
+from ..application.v2_pilot_rehearsal import PilotCycleReceipt
+from ..application.v2_pilot_route_auth import _publish, authenticate_scheduler, paper_service_bound
+from ..application.v2_pilot_signal_inputs import signal_date_for
+from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
+from ..application.v2_pilot_wiring_config import PREFIX, load_deployment
 
 
 def _enabled_mode(main) -> str | None:
