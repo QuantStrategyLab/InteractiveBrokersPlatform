@@ -167,7 +167,12 @@ def initial_signal(day=DAY, nav=1000.0, regime=True, *, peak_index=1.0):
 
 
 class Harness:
-    def __init__(self, monkeypatch, *, paper=False, streaming=False):
+    def __init__(self, monkeypatch, *, paper=False, streaming=False, smoke_complete=False):
+        if smoke_complete:
+            # Ordinary-order tests start after the account's verified smoke fill.
+            from interactive_brokers_platform.application import v2_pilot_live_factory
+
+            monkeypatch.setattr(v2_pilot_live_factory, "smoke_pending", lambda session: False)
         self.objects = Objects()
         if not streaming:
             monkeypatch.setattr(

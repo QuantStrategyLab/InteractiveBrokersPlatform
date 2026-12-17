@@ -42,7 +42,7 @@ from tests.test_v2_pre_submit_guard import (
 
 @pytest.fixture
 def live(monkeypatch):
-    fixture = Harness(monkeypatch)
+    fixture = Harness(monkeypatch, smoke_complete=True)
     fixture.initialize()
     return fixture
 
@@ -232,11 +232,12 @@ def test_cumulative_loss_is_persisted_before_order_checks(live):
     assert not live.ib.writes and not live.ib.qualified
 
 
-def test_duplicate_cycle_claim_prevents_a_second_grant(live):
+def test_claimed_symbol_is_skipped_after_a_pre_submit_refusal(live):
     live.halt = None
     assert live.run().status == "blocked"
     live.halt = _clear_marker()
-    assert live.run().reasons == ("PILOT_EXECUTION_CLAIM_DENIED",)
+    receipt = live.run()
+    assert receipt.status == "completed" and receipt.evidence and receipt.evidence.submitted == 0
     assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
 
 
@@ -267,8 +268,10 @@ def test_second_order_cannot_ignore_new_pause(live):
 
     live.on_control = pause
     receipt = live.run()
-    assert receipt.status == "unknown"
-    assert receipt.reasons == ("PILOT_STOP_ACTIVE", "PILOT_RECONCILIATION_REQUIRED")
+    assert receipt.status == "completed" and live.reads == 2
+    with pytest.raises(PilotControlRejected) as stopped:
+        live.run()
+    assert stopped.value.reason == "PILOT_STOP_ACTIVE"
     assert len(live.ib.writes) == 1
 
 

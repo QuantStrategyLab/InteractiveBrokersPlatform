@@ -144,6 +144,7 @@ class PilotCycleEvidence:
     unresolved: int
     reconciliation: PilotReconciliation
     alerts: tuple[str, ...]
+    smoke: bool = False
 
 
 @dataclass(frozen=True)

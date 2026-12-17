@@ -48,7 +48,7 @@ class AckIB(TradingIB):
 @pytest.fixture
 def live_with(monkeypatch):
     def make(*script):
-        live = Harness(monkeypatch)
+        live = Harness(monkeypatch, smoke_complete=True)
         ib: Any = live.ib
         ib.__class__ = AckIB  # same synthetic account state, SDK-ordered order events
         ib.script = list(script)
@@ -152,7 +152,7 @@ def test_wait_is_bounded_by_configured_deadline_with_fixed_ceiling(configured, e
     assert clock[0] - 100.0 <= expected and sum(waited) <= expected * 2
 
 
-def test_confirmed_first_order_lets_the_batch_continue(live_with):
+def test_confirmed_first_order_ends_the_call(live_with):
     live = live_with("PreSubmitted")
     live.plan = replace(live.plan, orders=(live.order, replace(live.order, quantity=1)))
     original = live.ib.waitOnUpdate
@@ -166,7 +166,6 @@ def test_confirmed_first_order_lets_the_batch_continue(live_with):
 
     live.ib.waitOnUpdate = confirm_and_publish
     receipt = live.run()
-    # The second order reaches its target guard after the first submission.
-    assert receipt.status == "unknown"
-    assert receipt.reasons == ("PILOT_TARGET_MISMATCH", "PILOT_RECONCILIATION_REQUIRED")
+    assert receipt.status == "completed" and not receipt.reasons
+    assert receipt.evidence.submitted == 1
     assert len(live.ib.writes) == 1 and _certainty(live) == "KNOWN_PENDING"

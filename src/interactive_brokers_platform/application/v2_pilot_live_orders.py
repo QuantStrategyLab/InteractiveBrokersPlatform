@@ -58,7 +58,7 @@ def check_order(cycle: _PilotCycle, order: OrderIntent, *, bound: bool) -> None:
         if pending.symbol == symbol:
             _require(pending.side == order.side, "PILOT_TARGET_MISMATCH")
             remaining -= pending.quantity
-    _require(remaining == order.quantity, "PILOT_TARGET_MISMATCH")
+    _check_quantity(cycle.smoke_order, order, remaining, bound=bound)
     buys = sum((p.notional_bound for p in uncovered if p.side == "buy"), Decimal(0))
     if order.side == "buy":
         buys += decision.notional_bound
@@ -68,7 +68,25 @@ def check_order(cycle: _PilotCycle, order: OrderIntent, *, bound: bool) -> None:
     _require(capital <= limits.cap_record.max_capital, "PILOT_CAP_LIMIT")
     if bound:
         item = next(p for p in state.pending if p.reservation_id == cycle.risk.reservation_id)
+        if cycle.smoke_order is not None:
+            _check_smoke_binding(cycle, item, cycle.smoke_order)
         _require(decision.notional_bound <= item.order.notional_bound, "PILOT_RESERVATION_EXCEEDED")
+
+
+def _check_quantity(smoke: OrderIntent | None, order: OrderIntent, remaining: Decimal, *, bound: bool) -> None:
+    if smoke is None:
+        _require(remaining == order.quantity, "PILOT_TARGET_MISMATCH")
+        return
+    # QPK deep-copies the selected intent before dispatch. A metadata flag alone grants no exception.
+    selected = order == smoke if bound else order is smoke
+    _require(selected and order.side == "buy" and order.quantity == 1 <= remaining, "PILOT_TARGET_MISMATCH")
+
+
+def _check_smoke_binding(cycle: _PilotCycle, item: Any, smoke: OrderIntent) -> None:
+    grant = cycle.risk.grant
+    _require(item.attempt_id == grant.attempt_id and item.intent_id == grant.intent_id
+             and item.order_sha256 == grant.order_sha256 == cycle.risk.session._order(smoke)[0],
+             "PILOT_TARGET_MISMATCH")
 
 
 def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:

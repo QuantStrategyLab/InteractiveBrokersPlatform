@@ -21,7 +21,7 @@ from tests.test_v2_pilot_facts import DAY, fill, report
 NEXT = DAY + timedelta(days=1)
 
 
-def _harness(monkeypatch, paper=False):
+def _harness(monkeypatch, paper=False, *, smoke_complete=False):
     expiry = "2026-12-12T00:00:00Z"
     record = json.loads(CAP)
     record["steps"][0]["max_loss"] = "10"
@@ -30,11 +30,11 @@ def _harness(monkeypatch, paper=False):
     monkeypatch.setattr(support, "LIMITS", LIMITS | dict(
         valid_until=expiry, cap_record_digest=parse_pilot_cap_record(cap).digest, max_daily_loss_usd="5",
     ))
-    return support.Harness(monkeypatch, paper=paper)
+    return support.Harness(monkeypatch, paper=paper, smoke_complete=smoke_complete)
 
 
 def _pilot(monkeypatch, paper=False):
-    pilot = _harness(monkeypatch, paper)
+    pilot = _harness(monkeypatch, paper, smoke_complete=True)
     pilot.initialize()
     return pilot
 
