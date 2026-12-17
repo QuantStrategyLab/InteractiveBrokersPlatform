@@ -347,7 +347,15 @@ def test_pre_submit_halt_and_post_ack_state_timeout(monkeypatch, service, halt):
     payload = check_call(service.blob, response, "execute-" + service.mode, "blocked" if halt else "unknown",
                          mode=service.mode, artifact=service.mode + "/receipts/")
     receipt = json.loads(payload)
+    call = json.loads(service.blob.return_value.upload_from_string.call_args.args[0])
+    evidence = receipt["evidence"]
+    assert receipt["call_id"] == call["call_id"] == evidence["decision"]["decision_id"]
+    assert "accepted" not in receipt
+    assert receipt["submitted"] is (not halt)
+    assert not receipt["broker_terminal"] and not receipt["reconciled"]
     if halt:
+        assert evidence["place_calls"] == evidence["reserved"] == evidence["cancel_calls"] == 0
+        assert evidence["decision"]["attempt_id"] is None
         assert response.status_code == 200 and response.json["status"] == receipt["status"] == "blocked"
         assert response.json["reasons"] == ["CENTRAL_HALT"] and not pilot.ib.writes
         assert pilot.ns.account_id in receipt["reasons"][0] and pilot.ns.account_id.encode() not in response.data
@@ -356,7 +364,10 @@ def test_pre_submit_halt_and_post_ack_state_timeout(monkeypatch, service, halt):
         [attempt] = pilot.risk.session.read_state()["attempts"].values()
         assert attempt["certainty"] == "KNOWN_PENDING"
         assert response.status_code == 500 and response.json["error"] == "execute_outcome_unknown"
-        assert response.json["status"] == receipt["status"] == "unknown" and receipt["evidence"] is None
+        assert response.json["status"] == receipt["status"] == "unknown"
+        assert evidence["submitted"] == evidence["place_calls"] == evidence["reserved"] == 1
+        assert evidence["count_states"]["unresolved"] == "unknown"
+        assert evidence["decision"]["attempt_id"] == pilot.ib.writes[0][1].orderRef
         assert response.json["reasons"] == receipt["reasons"] == ["STATE_UNAVAILABLE", "PILOT_RECONCILIATION_REQUIRED"]
 
 

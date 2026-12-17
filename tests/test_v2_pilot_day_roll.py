@@ -100,6 +100,11 @@ def test_first_entry_only_recovers_then_next_cycle_can_run(monkeypatch, paper):
     assert not pilot.ib.writes and not pilot.ib.qualified
     [(facts, proof, stored, (staged, version))] = calls
     assert staged.baseline == old.baseline and staged.staged and version == 2
+    evidence = receipt.evidence
+    assert evidence and evidence.close_proofs == ((DAY, staged.staged.evidence_sha256),)
+    assert list(vars(evidence.reconciliation).values()) == ["matched"] * 6
+    assert evidence.unresolved == evidence.place_calls == evidence.cancel_calls == 0
+    assert evidence.count_states["planned"] == "not_checked"
     assert staged.staged.old_watermark == proof.previous_watermark == prior.watermark
     assert facts.continuous_since == old.baseline.observed_at < prior.watermark
     assert proof.previous_review_version == stored.review_version > 0 and proof.gap_reconciled
@@ -236,7 +241,9 @@ def test_recover_failure_and_normal_return_without_roll_both_block(monkeypatch):
     failing = Mock(side_effect=[TimeoutError(), Mock(reasons=())])
     monkeypatch.setattr(PilotReservationGuard, "recover", failing)
     for _ in range(2):
-        assert run_pilot_rehearsal(signal_date=DAY, runtime=pilot.runtime).reasons == (REVIEW,)
+        receipt = run_pilot_rehearsal(signal_date=DAY, runtime=pilot.runtime)
+        assert receipt.reasons == (REVIEW,)
+        assert receipt.evidence and list(vars(receipt.evidence.reconciliation).values()) == ["matched"] * 6
         saved, version = _saved(pilot)
         assert saved.staged and version == 2 and pilot.risk.read_state().trade_date == DAY
     pilot.ib.reports = [fill()]

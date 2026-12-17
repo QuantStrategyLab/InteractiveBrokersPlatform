@@ -12,6 +12,7 @@ from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 from .v2_pilot_facts import PilotBaseline
 from .v2_pilot_live_outcomes import _WorkingAttempts
 from .v2_pilot_run_lease import PilotSession
+from .v2_pilot_trade_evidence import TradeEvidence
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -28,11 +29,31 @@ class _BoundGuard(PilotReservationGuard):
     grant: AccountSubmissionGrant
     reservation_id: str
     working: _WorkingAttempts
+    trade: TradeEvidence
+    admitting = False
+
+    def read_state(self):
+        self.trade.pending_checked = True
+        self.trade.unresolved = None
+        state = super().read_state()
+        self.trade.unresolved = len(state.pending)
+        return state
 
     def _save(self, state, version, *, confirm: bool = False) -> bool:
         # Observation-only CAS checks the lease in QPK but also needs M6 ownership.
         self.session.require_writer_authority()
-        return super()._save(state, version, confirm=confirm)
+        self.trade.unresolved = None
+        candidate = self.admitting and state.pending and self.trade.decision.reservation_id is None
+        if candidate:
+            self.trade.reserved = None
+        saved = super()._save(state, version, confirm=confirm)
+        if saved:
+            self.trade.unresolved = len(state.pending)
+        if candidate:
+            self.trade.reserved = int(saved)
+            if saved:
+                self.trade.decision.reservation_id = state.pending[-1].reservation_id
+        return saved
 
     def _evaluate_loss(self, facts, now, state=None, *, initializing=False):
         if isinstance(facts, FlexCloseFacts):
@@ -62,5 +83,6 @@ class _BoundGuard(PilotReservationGuard):
         return super()._merge(state, facts, fills, journal, reconciliation, amounts, bound_attempt)
 
     def bind_submission(self, *, reservation_id: str, grant: AccountSubmissionGrant) -> None:
+        self.trade.decision.attempt_id = grant.attempt_id
         super().bind_submission(reservation_id=reservation_id, grant=grant)
         self.grant, self.reservation_id = grant, reservation_id

@@ -24,6 +24,8 @@
     "src/interactive_brokers_platform/application/v2_pilot_market.py",
     "tests/test_v2_pilot_market.py",
     "src/interactive_brokers_platform/application/v2_pilot_rehearsal.py",
+    "src/interactive_brokers_platform/application/v2_pilot_trade_evidence.py",
+    "tests/test_v2_pilot_trade_evidence.py",
     "src/interactive_brokers_platform/entrypoints/v2_pilot_rehearsal.py",
     "tests/pilot_rehearsal_support.py",
     "src/interactive_brokers_platform/application/v2_pilot_live_factory.py",

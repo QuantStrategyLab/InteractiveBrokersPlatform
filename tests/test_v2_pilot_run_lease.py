@@ -50,6 +50,10 @@ def test_overlapping_delivery_stops_before_identity_or_any_write(monkeypatch, pa
             with ThreadPoolExecutor(max_workers=1) as executor:
                 other = executor.submit(entry, signal_date=DAY, runtime=second).result(timeout=5)
             assert other.status == "blocked" and other.reasons == ("PILOT_RUN_LEASE_UNAVAILABLE",)
+            assert other.evidence and other.evidence.count_states == {
+                "planned": "not_checked", "reserved": "measured_zero", "submitted": "measured_zero",
+                "cancelled": "measured_zero", "rejected": "measured_zero", "unresolved": "not_checked",
+            }
             assert _state(first) == before
         return identity()
 
