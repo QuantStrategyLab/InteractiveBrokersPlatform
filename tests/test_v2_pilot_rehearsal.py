@@ -193,6 +193,7 @@ def test_08_unknown_after_write_blocks_replay_and_restored_backup(cycle, tmp_pat
     ib = cycle.ib
     ib.timeout = True
     evidence = drill(cycle, "submit-timeout", REVIEW, status="unknown", submissions=1)
+    assert evidence.decision and evidence.decision.pre_trade.facts_age_seconds.result == "unknown"
     attempt = evidence.orders[0]
     assert attempt.outcome == "UNKNOWN" and evidence.unresolved == 1
     assert evidence.reconciliation.orders is None

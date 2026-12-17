@@ -48,8 +48,8 @@ def _paper(
         rehearsal = PilotRehearsalRuntime(runtime.guard, approval, runtime.live_namespace, cycle)
     except Exception:
         reasons = ("PILOT_FACTS_INCOMPLETE",)
-        return PilotCycleReceipt("blocked", reasons, trade.evidence(reasons), signal_date, limits.approval_id,
-                                 limits.strategy_version, limits.risk_tier, limits.calendar_version, None)
+        return PilotCycleReceipt("blocked", reasons, trade.evidence(reasons, interrupted=True), signal_date,
+                                 limits.approval_id, limits.strategy_version, limits.risk_tier, limits.calendar_version, None)
     return _rehearse(signal_date, rehearsal, trade)
 
 
@@ -57,13 +57,15 @@ def _rehearse(
     signal_date: date, runtime: PilotRehearsalRuntime, trade: TradeEvidence, *, injected=False,
 ) -> PilotCycleReceipt:
     limits = runtime.approval.limits
+    interrupted = False
     try:
         reasons = runtime.paper_errors()
     except Exception:
         reasons = ("PILOT_FACTS_INCOMPLETE",)
+        interrupted = True
 
     if reasons:
-        result = PilotCycleResult("blocked", reasons, trade.evidence(reasons))
+        result = PilotCycleResult("blocked", reasons, trade.evidence(reasons, interrupted=interrupted))
     else:
         try:
             result = runtime.strict_cycle.run(
@@ -71,10 +73,10 @@ def _rehearse(
             )
         except Exception:
             reasons = ("PILOT_RECONCILIATION_REQUIRED",)
-            result = PilotCycleResult("unknown", reasons, trade.evidence(reasons, unobserved=injected))
+            result = PilotCycleResult("unknown", reasons, trade.evidence(reasons, interrupted=True, unobserved=injected))
         else:
             if injected:
-                result = replace(result, evidence=trade.injected_evidence(result.evidence, result.reasons))
+                result = replace(result, evidence=trade.injected_evidence(result))
 
     return PilotCycleReceipt(
         result.status, result.reasons, result.evidence, signal_date, limits.approval_id,

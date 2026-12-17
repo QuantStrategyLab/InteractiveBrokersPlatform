@@ -291,7 +291,7 @@ def test_registration_refuses_changed_bytes_or_another_session(monkeypatch, serv
     assert result.json["status"] == "blocked" and result.json["reasons"] == [REVIEW]
     payload = check_call(service.blob, result, "register-register", "blocked", artifact="paper/receipts/")
     assert json.loads(payload)["status"] == "blocked"
-    assert json.loads(payload)["evidence"]["count_states"]["unresolved"] == "not_checked"
+    assert json.loads(payload)["evidence"]["count_states"]["unresolved"] == "unknown"
     assert service.pilot.ib.refreshes == reads
     assert not service.bucket.documents and not service.pilot.ib.writes
 

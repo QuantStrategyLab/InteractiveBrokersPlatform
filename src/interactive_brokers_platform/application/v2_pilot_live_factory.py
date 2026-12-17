@@ -346,7 +346,7 @@ class _PilotCycle:
                 result = self._execute(signal_date)
         except Exception:
             if self.cancel_attempted:
-                return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,)))
+                return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,), interrupted=True))
             # A disconnect can also break cancellation after an unknown submission.
             if result is None or result.status != "unknown":
                 raise
@@ -422,7 +422,7 @@ class _PilotCycle:
             self.cancel_attempted = True
             self.trade.cancel_calls += 1
             if self.r.ib.cancelOrder(order) is None:
-                return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,)))
+                return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,), interrupted=True))
         return self._cancel_pending(request)
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
@@ -547,10 +547,10 @@ class _PilotCycle:
     def _failed_order(self, outcome: str, reasons: tuple[str, ...]) -> PilotCycleResult:
         try:
             self._record(outcome)
-            evidence = self._evidence(reasons)
+            evidence = self._evidence(reasons, interrupted=True)
         except PilotCapRejected as exc:
             reasons = tuple(dict.fromkeys((*reasons, *exc.reasons)))
-            evidence = self.trade.evidence(reasons)
+            evidence = self.trade.evidence(reasons, interrupted=True)
         return PilotCycleResult("unknown" if outcome == "Unknown" else "blocked", reasons, evidence)
 
     def _record(self, status: str) -> None:
@@ -566,8 +566,8 @@ class _PilotCycle:
             str(self.permit.stop_revision) if self.checked_at else None, self.checked_at, status,
         ))
 
-    def _evidence(self, alerts: tuple[str, ...]) -> PilotCycleEvidence:
-        return full_evidence(self, alerts)
+    def _evidence(self, alerts: tuple[str, ...], *, interrupted=False) -> PilotCycleEvidence:
+        return full_evidence(self, alerts, interrupted=interrupted)
 
     def run(self, *, signal_date: date, approval: PaperApproval, guard: V2PreSubmitGuardConfig) -> PilotCycleResult:
         _require(guard == self.r.guard and approval == self.r.paper_approval)
@@ -581,7 +581,7 @@ class _PilotCycle:
         except PilotCapRejected as exc:
             try:
                 record = self._evidence if self.reconciliation.orders == "unresolved" else self.trade.evidence
-                evidence = record(exc.reasons)
+                evidence = record(exc.reasons, interrupted=True)
             except PilotCapRejected as unavailable:
                 result = self.trade.blocked(tuple(dict.fromkeys((*exc.reasons, *unavailable.reasons))))
             else:
@@ -589,7 +589,7 @@ class _PilotCycle:
         except AccountSubmissionError:
             status = "unknown" if self.submitted else "blocked"
             reasons = ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",)
-            result = PilotCycleResult(status, reasons, self.trade.evidence(reasons))
+            result = PilotCycleResult(status, reasons, self.trade.evidence(reasons, interrupted=True))
         except V2PreSubmitBlocked as exc:
             result = self.trade.blocked(exc.reason_codes)
         except (PilotControlRejected, PilotFuseRejected, SessionGuardRejected) as exc:

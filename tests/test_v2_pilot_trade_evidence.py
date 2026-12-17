@@ -8,8 +8,10 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 
 from interactive_brokers_platform.application import v2_pilot_live_orders as orders
+from interactive_brokers_platform.application.v2_pilot_bound_guard import _BoundGuard
 from interactive_brokers_platform.application.v2_pilot_rehearsal import PilotCheck
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.pilot_live_support import Harness
@@ -55,6 +57,7 @@ def test_guard_operands_and_two_distinct_fuse_reads(live, monkeypatch):
     assert e.decision.approval_id == receipt.approval_id
     assert reads.call_count == live.reads == 2 and live.runtime.fuse.gcs_reader is reads
     assert e.decision.pre_trade.fuse_sha256 == sha256(payload).hexdigest()
+    assert e.decision.final_check_completed and not e.decision.final_check_reasons
     final = e.decision.final
     assert final.fuse_sha256 == sha256(payload + b" ").hexdigest()
     assert (final.control_revision, final.risk_revision, final.stop_revision) == (7, 8, 9)
@@ -87,7 +90,9 @@ def test_paper_build_refusal_is_measured_before_any_attempt(monkeypatch, fault):
     e = receipt.evidence
     assert e and e.decision and e.decision.decision_id == receipt.call_id == "test-call"
     assert e.decision.attempt_id is e.decision.final is None
-    assert e.count_states == dict(planned="not_checked", unresolved="not_checked", reserved="measured_zero",
+    missing = "not_checked" if fault == "approval" else "unknown"
+    assert e.decision.pre_trade.facts_age_seconds.result == missing
+    assert e.count_states == dict(planned=missing, unresolved=missing, reserved="measured_zero",
                                   cancelled="measured_zero", submitted="measured_zero", rejected="measured_zero")
     if fault == "fuse":
         assert e.decision.pre_trade.fuse_sha256 == sha256(json.dumps(p.fuse).encode()).hexdigest()
@@ -113,7 +118,7 @@ def test_pre_trade_refusal_has_no_grant_or_final_checks(live):
     assert e and e.decision and e.planned == 1
     assert e.decision.attempt_id is e.decision.final is None
     _assert_check(e.decision.pre_trade.order_notional_usd, 150, 100, "failed")
-    assert e.decision.pre_trade.daily_turnover_usd == PilotCheck("150.00", "300", "not_checked")
+    assert e.decision.pre_trade.daily_turnover_usd == PilotCheck("150.00", "300", "unknown")
     assert e.reserved == e.place_calls == e.cancel_calls == e.rejected == e.unresolved == 0
     assert not live.risk.session.read_state()["attempts"]
 
@@ -127,8 +132,56 @@ def test_cash_refusal_retains_the_failed_final_operand(live):
     assert e.decision.attempt_id == e.orders[0].attempt_id
     assert e.rejected == e.reserved == 1 and e.place_calls == 0
     _assert_check(e.decision.final.settled_cash_usd, 100, 99, "failed")
-    assert e.decision.final.capital_usd.result == "not_checked"
+    assert e.decision.final.capital_usd.result == "unknown"
+    assert not e.decision.final_check_completed and e.decision.final_check_reasons == ("PILOT_SETTLED_CASH",)
     assert e.decision.final.fuse_sha256 is None and live.reads == 1
+
+
+@pytest.mark.parametrize("seconds,reasons", [
+    (11, ("PILOT_QUOTE_INVALID",)),
+    (31, ("PILOT_RECONCILIATION_REQUIRED", "PILOT_FACTS_INCOMPLETE", "FACTS_STALE")),
+])
+def test_bound_refusal_distinguishes_the_earlier_quote_sample(live, monkeypatch, seconds, reasons):
+    save = _BoundGuard._save
+
+    def delay_write(guard, state, version, *, confirm=False):
+        if guard.trade.decision.final is not None:
+            monkeypatch.setattr(_BoundGuard, "_save", save)
+            live.ib.now += timedelta(seconds=seconds)
+        return save(guard, state, version, confirm=confirm)
+
+    monkeypatch.setattr(_BoundGuard, "_save", delay_write)
+    receipt = live.run()
+    assert receipt.status == "blocked" and receipt.reasons == reasons
+    assert receipt.evidence and receipt.evidence.decision
+    decision = receipt.evidence.decision
+    assert decision.attempt_id and decision.final
+    assert not decision.final_check_completed and decision.final_check_reasons == reasons
+    _assert_check(decision.final.quote_age_seconds["QLD.quote"], 1, 10)
+    assert decision.final.facts_age_seconds.result == "unknown"
+    assert receipt.evidence.rejected == 1 and not live.ib.writes
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_final_bound_error_exposes_only_public_codes(live, monkeypatch, timeout):
+    bound = _BoundGuard.require_bound
+    reason = "CENTRAL_HALT:review " + live.ns.account_id
+
+    def refuse(guard, **kwargs):
+        if guard.trade.decision.final is not None:
+            if timeout:
+                raise TimeoutError(reason)
+            raise PilotCapRejected(reason)
+        return bound(guard, **kwargs)
+
+    monkeypatch.setattr(_BoundGuard, "require_bound", refuse)
+    receipt = live.run()
+    assert receipt.status == "blocked" and not live.ib.writes
+    assert receipt.reasons == (("PILOT_FACTS_INCOMPLETE",) if timeout else (reason,))
+    e = receipt.evidence
+    assert e and e.decision and not e.decision.final_check_completed
+    assert e.alerts == e.decision.final_check_reasons == ("PILOT_FACTS_INCOMPLETE" if timeout else "CENTRAL_HALT",)
+    assert live.ns.account_id not in json.dumps(asdict(e), default=str)
 
 
 def test_quote_age_uses_the_last_guard_clock(live):

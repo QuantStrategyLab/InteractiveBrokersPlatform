@@ -14,7 +14,7 @@ from quant_platform_kit.risk.pilot_execution_limits import LimitDecision, PilotE
 
 from .v2_pilot_rehearsal import (
     PilotCheck, PilotChecks, PilotCycleEvidence, PilotCycleResult, PilotDecision, PilotOrderResult, PilotReconciliation,
-    PilotSettlement,
+    PilotSettlement, public_reason,
 )
 
 if TYPE_CHECKING:
@@ -98,45 +98,66 @@ class TradeEvidence:
         return self.decision.final or self.decision.pre_trade
 
     def blocked(self, reasons: tuple[str, ...]) -> PilotCycleResult:
-        return PilotCycleResult("blocked", reasons, self.evidence(reasons))
+        return PilotCycleResult("blocked", reasons, self.evidence(reasons, interrupted=True))
 
-    def injected_evidence(self, evidence: PilotCycleEvidence | None, reasons: tuple[str, ...]) -> PilotCycleEvidence:
+    def injected_evidence(self, result: PilotCycleResult) -> PilotCycleEvidence:
+        evidence = result.evidence
         if evidence is None:
-            return self.evidence(reasons, unobserved=True)
+            return self.evidence(result.reasons, unobserved=True)
+        if result.status == "unknown":
+            _mark_unknown(self.decision.pre_trade)
         counts = dict(
             planned=_state(evidence.planned), reserved=_state(evidence.reserved),
             submitted=_state(evidence.submitted), cancelled=_state(evidence.cancel_calls),
             rejected=_state(evidence.rejected), unresolved=_state(evidence.unresolved),
         )
-        return replace(evidence, place_calls=evidence.submitted, decision=self.decision, count_states=counts)
+        return replace(evidence, place_calls=evidence.submitted, decision=self.decision, count_states=counts,
+                       alerts=tuple(public_reason(reason) for reason in evidence.alerts))
 
-    def evidence(self, alerts: tuple[str, ...] = (), *, unobserved=False) -> PilotCycleEvidence:
+    def evidence(self, alerts: tuple[str, ...] = (), *, interrupted=False, unobserved=False) -> PilotCycleEvidence:
+        missing = "unknown" if interrupted or unobserved else "not_checked"
+        if missing == "unknown":
+            for checks in (self.decision.pre_trade, self.decision.final):
+                if checks is not None:
+                    _mark_unknown(checks)
         # An injected rehearsal can fail without exposing its broker boundaries.
         places = None if unobserved else self.place_calls
         cancels = None if unobserved else self.cancel_calls
         reserved = None if unobserved else self.reserved
-        rejected = None if unobserved else int(self.decision.outcome == "Rejected")
+        rejected = _rejected(self.decision, unobserved)
         counts = dict(
-            planned=_state(self.planned, "unknown" if unobserved else "not_checked"),
+            planned=_state(self.planned, missing),
             reserved=_state(reserved), submitted=_state(places), cancelled=_state(cancels),
             rejected=_state(rejected),
-            unresolved=_state(self.unresolved, "unknown" if self.pending_checked or unobserved else "not_checked"),
+            unresolved=_state(self.unresolved, "unknown" if self.pending_checked else missing),
         )
         return PilotCycleEvidence(
             self.intent_id, self.day, self.planned, reserved, places, rejected, None, None, None, None, None,
-            tuple(self.orders), self.unresolved, self.reconciliation, alerts,
+            tuple(self.orders), self.unresolved, self.reconciliation, tuple(public_reason(reason) for reason in alerts),
             smoke=self.smoke, place_calls=places, cancel_calls=cancels, count_states=counts, decision=self.decision,
             settlements=tuple(self.settlements), close_proofs=tuple(self.close_proofs),
         )
 
 
-def full_evidence(cycle: _PilotCycle, alerts: tuple[str, ...]) -> PilotCycleEvidence:
+def _mark_unknown(checks: PilotChecks) -> None:
+    for name, item in vars(checks).items():
+        if isinstance(item, PilotCheck) and item.result == "not_checked":
+            setattr(checks, name, replace(item, result="unknown"))
+
+
+def _rejected(decision: PilotDecision, unobserved: bool) -> int | None:
+    if unobserved or (decision.attempt_id is not None and decision.outcome in (None, "Unknown")):
+        return None
+    return int(decision.outcome == "Rejected")
+
+
+def full_evidence(cycle: _PilotCycle, alerts: tuple[str, ...], *, interrupted=False) -> PilotCycleEvidence:
     facts, offset = cycle.current.risk, cycle.market.clock_offset
     checked = cycle.checked_at
     trade = cycle.trade
     trade.unresolved = len(cycle.risk.read_state().pending)
     return replace(
-        trade.evidence((*alerts, *cycle.child_alerts)),
+        trade.evidence((*alerts, *cycle.child_alerts), interrupted=interrupted),
         facts_from=facts.continuous_since, facts_through=facts.account.observed_at,
         quote_age_seconds=max((checked - q.as_of).total_seconds() for q in cycle.market.quotes.values()) if checked else None,
         clock_skew_seconds=offset.total_seconds() if offset is not None else None,

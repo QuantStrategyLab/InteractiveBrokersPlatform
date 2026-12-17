@@ -139,8 +139,8 @@ def register(runtime: PilotRuntime, *, call_id: str | None = None) -> PilotCycle
         try:
             _register(verified_cycle(runtime, lease, registration=True, trade=trade))
         except Exception:
-            return PilotCycleReceipt("blocked", (REVIEW,), trade.evidence((REVIEW,)), day, runtime.approval_id, "",
-                                     runtime.risk_tier, "", None)
+            return PilotCycleReceipt("blocked", (REVIEW,), trade.evidence((REVIEW,), interrupted=True), day,
+                                     runtime.approval_id, "", runtime.risk_tier, "", None)
         return PilotCycleReceipt("completed", (), trade.evidence(), day, runtime.approval_id, "",
                                  runtime.risk_tier, "", None)
 

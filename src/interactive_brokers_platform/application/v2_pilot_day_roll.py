@@ -145,6 +145,6 @@ def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard,
         _roll(r, config, guard, day, saved, version)
         return PilotCycleResult("completed", (), guard.trade.evidence())
     except SignalError as exc:
-        return PilotCycleResult("blocked", exc.reasons, guard.trade.evidence(exc.reasons))
+        return PilotCycleResult("blocked", exc.reasons, guard.trade.evidence(exc.reasons, interrupted=True))
     except Exception:
-        return PilotCycleResult("blocked", (REVIEW,), guard.trade.evidence((REVIEW,)))
+        return PilotCycleResult("blocked", (REVIEW,), guard.trade.evidence((REVIEW,), interrupted=True))

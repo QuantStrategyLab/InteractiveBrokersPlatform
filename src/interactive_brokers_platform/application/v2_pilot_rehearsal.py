@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import astuple, dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
+import re
 from typing import Literal, Protocol
 
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
@@ -125,6 +126,11 @@ class PilotReconciliation:
     corporate_actions: str | None = None
 
 
+def public_reason(reason: str) -> str:
+    code = reason.partition(":")[0]
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "PILOT_REASON_REDACTED"
+
+
 @dataclass(frozen=True)
 class PilotCheck:
     value: str | None = None
@@ -160,6 +166,8 @@ class PilotDecision:
     pre_trade: PilotChecks = field(default_factory=PilotChecks)
     final: PilotChecks | None = None
     outcome: str | None = None
+    final_check_completed: bool = False
+    final_check_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

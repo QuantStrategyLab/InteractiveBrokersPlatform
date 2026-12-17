@@ -118,8 +118,8 @@ def _manager(runtime: PilotRuntime, purpose: str) -> AccountRunLease:
 def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
                    invoke: Callable[[Lease], PilotCycleReceipt], trade: TradeEvidence) -> PilotCycleReceipt:
     def blocked(reason: str) -> PilotCycleReceipt:
-        return PilotCycleReceipt("blocked", (reason,), trade.evidence((reason,)), signal_date, runtime.approval_id, "",
-                                 runtime.risk_tier, "", None)
+        return PilotCycleReceipt("blocked", (reason,), trade.evidence((reason,), interrupted=True), signal_date,
+                                 runtime.approval_id, "", runtime.risk_tier, "", None)
 
     try:
         manager = _manager(runtime, purpose)

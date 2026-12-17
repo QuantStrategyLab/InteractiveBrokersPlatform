@@ -334,7 +334,8 @@ def test_unreadable_cap_preserves_failure_receipt(live, monkeypatch, rejected):
     assert receipt.reasons[0] == ("STATE_CONFLICT" if rejected else "PILOT_RECONCILIATION_REQUIRED")
     assert "STATE_UNAVAILABLE" in receipt.reasons and receipt.evidence is not None
     assert receipt.evidence.place_calls == receipt.evidence.submitted == int(not rejected)
-    assert receipt.evidence.reserved == 1 and receipt.evidence.rejected == int(rejected)
+    assert receipt.evidence.reserved == 1 and receipt.evidence.rejected == (1 if rejected else None)
+    assert receipt.evidence.count_states["rejected"] == ("measured" if rejected else "unknown")
     assert receipt.evidence.count_states["unresolved"] == "unknown"
     assert receipt.evidence.decision.attempt_id in live.risk.session.read_state()["attempts"]
     assert len(live.ib.writes) == (0 if rejected else 1)

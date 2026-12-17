@@ -27,7 +27,7 @@ from .v2_pilot_live_outcomes import _REVIEW, _identity
 from .v2_pilot_market import PLACEMENT_CLOSED
 from .v2_pilot_quotes import check_contract
 from .v2_pilot_runtime import _require
-from .v2_pilot_rehearsal import PilotChecks
+from .v2_pilot_rehearsal import PilotChecks, public_reason
 from .v2_pilot_trade_evidence import check, exposure_checks
 from .v2_pre_submit_guard import V2PreSubmitBlocked
 
@@ -155,6 +155,7 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     except PilotLimitError as exc:
         raise SessionGuardRejected(exc.code) from exc
     cycle.checked_at = now
+    cycle.trade.decision.final_check_completed = True
 
 
 def _place(cycle: _PilotCycle, contract, broker_order):
@@ -199,18 +200,28 @@ def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
         return [contract]
 
     def pre_place() -> None:
+        decision = cycle.trade.decision
         try:
             cycle._final(order)
             _require(not cycle.market.placement_closed(r.now()), PLACEMENT_CLOSED)
-        except (SessionGuardRejected, AccountSubmissionError):
+        except SessionGuardRejected as exc:
+            if not decision.final_check_completed:
+                decision.final_check_reasons = (public_reason(exc.reason),)
+            raise
+        except AccountSubmissionError:
+            decision.final_check_reasons = ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",)
             raise
         except PilotCapRejected as exc:
+            decision.final_check_reasons = tuple(public_reason(reason) for reason in exc.reasons)
             raise SessionGuardRejected(exc.reasons[0]) from exc
         except (PilotControlRejected, PilotFuseRejected) as exc:
+            decision.final_check_reasons = (public_reason(exc.reason),)
             raise SessionGuardRejected(exc.reason) from exc
         except V2PreSubmitBlocked as exc:
+            decision.final_check_reasons = (public_reason(exc.reason_codes[0]),)
             raise SessionGuardRejected(exc.reason_codes[0]) from exc
         except Exception as exc:
+            decision.final_check_reasons = ("PILOT_FACTS_INCOMPLETE",)
             raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
 
     def submit(ib: Any) -> ExecutionReport:
