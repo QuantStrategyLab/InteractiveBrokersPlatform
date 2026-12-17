@@ -23,7 +23,9 @@ from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 from .v2_pilot_rehearsal import PilotNamespace
 
 PREFIX = "IBKR_V2_PILOT_"
-# Route switches belong to the routing PR; they are tolerated here, never read.
+_OBSERVE_ENV = frozenset(PREFIX + suffix for suffix in (
+    "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS",
+))
 _ROUTE_SWITCHES = frozenset({PREFIX + "PAPER_ENABLED", PREFIX + "LIVE_ENABLED"})
 LEGACY_PAPER_ROUTE_FLAGS = ("IBKR_V2_PAPER_AUTONOMOUS_ENABLED", "IBKR_V2_PAPER_EXECUTE_ENABLED")
 LEGACY_PAPER_URIS = (
@@ -93,6 +95,7 @@ class PilotDeployment:
     lease_state: str
     max_observation_gap: timedelta
     registration_sha256: str | None
+    observe_reports: str | None
 
     def __post_init__(self) -> None:
         # Direct construction and dataclasses.replace() both land here and are refused.
@@ -198,6 +201,8 @@ def _check_resources(env: Mapping[str, str], raw: Mapping[str, str], mode: str,
     own = _resources(namespace) + [raw[key] for key in (
         "approval_prefix", "fuse_uri", "halt_marker_uri", "writer_namespace", "writer_generation",
     )]
+    if "reports" in raw:
+        own.append(raw["reports"])
     other = _resources(peer)
     _check_isolation(env, mode, own, other)
     # QPK stores exactly one lease below the account journal prefix. Only this
@@ -213,7 +218,7 @@ def _check_resources(env: Mapping[str, str], raw: Mapping[str, str], mode: str,
 def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment:
     """Parse the whole wiring configuration or raise ``PilotWiringError``."""
     env = os.environ if environ is None else environ
-    unexpected = sorted(name for name in env if name.startswith(PREFIX) and name not in ENV_NAMES)
+    unexpected = sorted(name for name in env if name.startswith(PREFIX) and name not in ENV_NAMES | _OBSERVE_ENV)
     if unexpected:
         raise PilotWiringError("unexpected_variable", unexpected[0])
     raw = {name: _read(env, suffix, pattern) for name, suffix, pattern in _FIELDS}
@@ -222,6 +227,12 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
     mode = SERVICE_MODES.get(raw["service_name"])
     if mode is None:
         raise PilotWiringError("service_name_invalid", PREFIX + "SERVICE_NAME")
+    if env.get(PREFIX + "OBSERVE_ENABLED") == "true":
+        if mode != "paper":
+            raise PilotWiringError("readonly_paper_required")
+        raw["reports"] = _read(env, "OBSERVE_REPORTS", _GCS)
+        if not raw["reports"].endswith("/"):
+            raise PilotWiringError("malformed", PREFIX + "OBSERVE_REPORTS")
     namespace = _namespace({key: raw[key] for key in _NAMESPACE_KEYS}, mode)
     peer = _peer(raw["peer_namespace"], mode)
     prefix = raw["approval_prefix"]
@@ -249,5 +260,5 @@ def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: P
         tuple(pins),
         raw["fuse_uri"], raw["fuse_spec_digest"], raw["fuse_producer_version"], raw["halt_marker_uri"],
         DeploymentWriterIdentity(raw["writer_namespace"], raw["service_name"], raw["writer_generation"]),
-        raw["lease_state"], timedelta(seconds=int(raw["gap"])), raw.get("registration"),
+        raw["lease_state"], timedelta(seconds=int(raw["gap"])), raw.get("registration"), raw.get("reports"),
     )

@@ -155,9 +155,9 @@ def _index(links: list[_Link]) -> OrderKeys:
     return result
 
 
-def order_key_reader(
+def order_readers(
     deployment: PilotDeployment, ib: Any, now: Callable[[], datetime],
-) -> Callable[[], OrderKeys]:
+) -> tuple[Callable[[], OrderKeys], Callable[[], dict[str, Any]]]:
     ns, profile = deployment.namespace, deployment.binding.strategy_id
     markers = _ReceiptMarkers(local_dir=None, cloud_prefix_uri=ns.execution_marker)
     reader_id = submission_binding_digest({"read": "pilot-order-keys", "profile": profile})
@@ -186,4 +186,13 @@ def order_key_reader(
             _supplement(ib, ns.account_id, missing, now())
         return _index(links)
 
-    return read_order_keys
+    def read_journal() -> dict[str, Any]:
+        return session.read_state()
+
+    return read_order_keys, read_journal
+
+
+def order_key_reader(
+    deployment: PilotDeployment, ib: Any, now: Callable[[], datetime],
+) -> Callable[[], OrderKeys]:
+    return order_readers(deployment, ib, now)[0]

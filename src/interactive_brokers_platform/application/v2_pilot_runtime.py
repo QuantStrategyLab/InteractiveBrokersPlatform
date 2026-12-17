@@ -28,7 +28,7 @@ from .v2_pilot_coverage import TradeConfirmations
 from .v2_pilot_facts import OrderKeys, PilotSnapshot
 from .v2_pilot_live_outcomes import _REVIEW, _WorkingAttempts
 from .v2_pilot_market import BrokerQuote
-from .v2_pilot_quotes import build_quote_reader
+from .v2_pilot_quotes import QuoteEvidence, build_quote_reader
 from .v2_pilot_rehearsal import PaperApproval, PaperIdentity, PilotNamespace, PilotReconciliation
 from .v2_pre_submit_guard import V2PreSubmitGuardConfig, validate_v2_pre_submit_guard_config
 
@@ -87,10 +87,11 @@ class PilotRuntime:
     paper_permit: Callable[[], PilotControlPermit] | None = None
     paper_approval: PaperApproval | None = None
     live_namespace: PilotNamespace | None = None
+    quote_evidence: QuoteEvidence = field(default_factory=QuoteEvidence, compare=False, repr=False)
     _working: _WorkingAttempts = field(default_factory=dict, compare=False, repr=False)
 
     def open_quotes(self, limits: PilotExecutionLimits) -> AbstractContextManager[Callable[[str], BrokerQuote]]:
-        return build_quote_reader(self.ib, limits=limits, source=self.quote_source)
+        return build_quote_reader(self.ib, limits=limits, source=self.quote_source, evidence=self.quote_evidence)
 
     def approved(self) -> PilotRuntimeConfig:
         return load_pilot_config(
