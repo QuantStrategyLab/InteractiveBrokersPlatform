@@ -9,13 +9,13 @@ import os
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.markets.sessions import resolve_market_session
 
-from .v2_pilot_execute_route import handle_pilot_call
+from .v2_pilot_execute_route import finish_call
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_facts import _ET
 from ..application.v2_pilot_registration import capture, register
 from ..application.v2_pilot_route_auth import (
-    _publish, account_bound, bound_mode, public_summary, publish_json,
+    _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
 )
 from ..application.v2_pilot_run_lease import PilotStore, _manager
 from ..application.v2_pilot_runtime import PilotRuntime
@@ -38,7 +38,7 @@ def _capture(runtime: PilotRuntime, day: date, prefix: str, call: dict):
         manager.assert_held(lease)
         initial = fresh_start(day, runtime.approved().limits)
         payload = capture(runtime, initial).encode("utf-8")
-        call["cycle_receipt_key"] = publish_json(prefix, payload)
+        call["artifact"] = ("register-capture", prefix, publish_json(prefix, payload))
         return {"status": "captured", "digest": sha256(payload).hexdigest()}, 200
     finally:
         manager.release(lease)
@@ -60,7 +60,8 @@ def _run(main, deployment, day: date, call: dict):
         if capturing:
             return _capture(runtime, day, deployment.registration_candidates, call)
         receipt = register(runtime)
-        call["cycle_receipt_key"] = _publish(deployment.receipts, asdict(receipt))
+        key = _publish(deployment.receipts, asdict(receipt))
+        call["artifact"] = ("register-register", deployment.receipts, key)
         return public_summary(receipt), 200
     finally:
         wiring.broker().disconnect()
@@ -91,9 +92,6 @@ def register_registration_route(main) -> None:
     if mode is not None:
         @main.app.post("/v2-pilot-register")
         def pilot_register():
-            received_at = _utc_now()
-            operation = "register-register" if PREFIX + "REGISTRATION_SHA256" in os.environ else "register-capture"
-            return handle_pilot_call(
-                main, operation, received_at, read_gcs_object, partial(_registration, main, mode),
-                enabled=lambda: _enabled_mode(main) == mode,
-            )
+            received_at, call = _utc_now(), {}
+            response = handle_bound_request(main, mode, "register", _enabled_mode, partial(_registration, call=call))
+            return finish_call(main, received_at, response, call)

@@ -117,18 +117,18 @@ Outside the regular XNYS session, execution returns `skipped` without connecting
 
 ### Pilot call receipts
 
-Each authenticated execution, observation or registration request creates one `pilot-call-receipt.v1` object at `<prefix>/calls/<YYYY-MM-DD>/<call_id>.json`. The date is the New York calendar date at receipt, including weekends and holidays. Execution and both registration steps use `IBKR_V2_PILOT_RECEIPTS`. Observation uses `IBKR_V2_PILOT_OBSERVE_REPORTS`. Keep account identifiers out of all object paths, including candidate paths. Unauthenticated requests write nothing.
+After publishing a full artifact, the service writes one create-only `pilot-call-receipt.v1` object at `<prefix>/calls/<YYYY-MM-DD>/<call_id>.json`. The date is the New York calendar date when the request arrived. The call receipt shares the artifact's bucket and prefix. Keep account identifiers out of all object paths, including candidate paths.
 
-Each call gets a fresh UUID, even for a repeated schedule time. The receipt records the bound service, operation, UTC `received_at`, HTTP status, public reason codes and any caught exception's class name. A valid `X-CloudScheduler-ScheduleTime` supplies `scheduled_at` for monitoring only. Missing or malformed timestamps produce null. When publication succeeds, `cycle_receipt_key` points to the full execution or registration receipt, observation report or capture candidate in its original bucket. Otherwise the field is null.
+| Full artifact | Prefix | Call outcome |
+| --- | --- | --- |
+| Execution receipt | `IBKR_V2_PILOT_RECEIPTS` | `completed`, `blocked`, `unknown` |
+| Observation report | `IBKR_V2_PILOT_OBSERVE_REPORTS` | `completed`, `blocked` |
+| Capture candidate | `IBKR_V2_PILOT_REGISTRATION_CANDIDATES` | `captured`, `error` |
+| Registration receipt | `IBKR_V2_PILOT_RECEIPTS` | `registered`, `blocked`, `error` |
 
-| Call result | `outcome` |
-| --- | --- |
-| Skipped or refused before work | `skipped_not_session`, `busy`, `bad_request`, `config_invalid`, `not_started` |
-| Execution or observation | `completed`, `blocked`, `unknown` |
-| Registration | `captured`, `registered`, `already_registered`, `blocked` |
-| Other failure | `error` |
+Each call receipt has a fresh UUID, even for a repeated schedule time. It records the bound service, operation, UTC `received_at`, HTTP status, public reason codes and any caught exception's class name. The `cycle_receipt_key` field references the full artifact. A valid `X-CloudScheduler-ScheduleTime` supplies `scheduled_at` for monitoring only. Missing or malformed timestamps produce null.
 
-If the create-only call receipt cannot be published, an otherwise successful HTTP 200 becomes HTTP 500 with `receipt_publish_failed`. Other responses keep their status. The service never retries or reconstructs a call receipt. The independent ops monitor detects missing receipts by comparing expected calls with stored records.
+Requests that publish no artifact leave no call receipt. This includes session skips, busy or rejected requests, repeat registrations and failed artifact uploads. If the call receipt upload fails after publication, HTTP 200 becomes HTTP 500 with `receipt_publish_failed`. Other responses keep their status. The service never retries or reconstructs a call receipt. The independent ops monitor compares scheduled calls with stored records to detect gaps.
 
 ### PAPER observation
 

@@ -1,7 +1,6 @@
 """Synthetic Scheduler, Gateway and create-only report publication."""
 
 from hashlib import sha256
-from importlib.metadata import version
 import json
 import logging
 import re
@@ -15,14 +14,13 @@ import pandas_market_calendars
 
 import pytest
 from quant_platform_kit.ibkr import connection
-from quant_platform_kit.risk.pilot_live_cap import parse_pilot_cap_record
 
 from interactive_brokers_platform.application import v2_pilot_quotes
 from interactive_brokers_platform.application import v2_pilot_route_auth as auth
 from interactive_brokers_platform.entrypoints import v2_pilot_observe_route as route
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from tests.test_v2_paper_execute_route import _env, _group, _target
-from tests.test_v2_pilot_config import ACCOUNT, CAP, LIMITS, NOW
+from tests.test_v2_pilot_config import ACCOUNT, NOW
 from tests.test_v2_pilot_flex import SECRETS, _session
 from tests.test_v2_pilot_observe import _runtime
 from tests.test_v2_pilot_wiring import B, LIVE_ACCOUNT, env, live_env
@@ -35,47 +33,29 @@ HEADERS = {"Authorization": "Bearer synthetic"}
 CLAIMS = {"iss": "https://accounts.google.com", "sub": "scheduler"}
 
 
-def pin_route_approvals(monkeypatch, module, mode="paper", *, fuse_source=None, extended=False):
-    dates = dict(signed_at="2026-09-01T00:00:00Z", valid_until="2027-01-01T00:00:00Z") if extended else {}
-    cap = json.dumps(json.loads(CAP) | dates)
-    limits = LIMITS | dates | dict(
-        fuse_source=fuse_source or B + mode + "/fuse", calendar_version=version("pandas_market_calendars"),
-        cap_record_digest=parse_pilot_cap_record(cap).digest,
-    )
-    docs = {"pilot-live-cap.v1": cap.encode(), "pilot-execution-limits.v1": json.dumps(limits).encode()}
-    monkeypatch.setenv(PREFIX + "CAP_SHA256", sha256(docs["pilot-live-cap.v1"]).hexdigest())
-    monkeypatch.setenv(PREFIX + "LIMITS_SHA256", sha256(docs["pilot-execution-limits.v1"]).hexdigest())
-    reader = Mock(side_effect=lambda uri: docs[uri.rsplit("/", 1)[1]])
-    monkeypatch.setattr(module, "read_gcs_object", reader)
-    return reader
-
-
-def check_call(blob, response, operation, outcome, *, mode="paper", artifact=None, received=NOW,
-               scheduled=None, exception=None, failed=False):
+def check_call(blob, response, operation, outcome, *, artifact, mode="paper", received=NOW,
+               scheduled=None, exception=None):
     upload = blob.return_value.upload_from_string
-    assert blob.call_count == upload.call_count == 1 + int(artifact is not None)
+    assert blob.call_count == upload.call_count == 2
     options = {"content_type": "application/json", "if_generation_match": 0}
+    assert upload.call_args_list[0].kwargs == options
     assert upload.call_args.kwargs == {**options, "retry": None}
-    cycle_key = None
-    if artifact:
-        assert upload.call_args_list[0].kwargs == options
-        cycle_key = blob.call_args_list[0].args[0]
-        assert re.fullmatch(artifact + r"[a-f0-9]{32}\.json", cycle_key)
+    cycle_key = blob.call_args_list[0].args[0]
+    assert re.fullmatch(artifact + r"[a-f0-9]{32}\.json", cycle_key)
     payload = upload.call_args.args[0]
     for private in (ACCOUNT, LIVE_ACCOUNT, PILOT_ACCOUNT, "private", "Bearer", "synthetic"):
         assert private not in payload
     receipt = json.loads(payload)
     call_id = receipt["call_id"]
     assert UUID(call_id).version == 4 and UUID(call_id).hex == call_id
-    prefix = "reports" if operation == "observe" else mode + "/receipts"
     day = received.astimezone(ZoneInfo("America/New_York")).date()
-    assert blob.call_args.args[0] == f"{prefix}/calls/{day}/{call_id}.json"
+    assert blob.call_args.args[0] == f"{artifact}calls/{day}/{call_id}.json"
     body = response.json
     expected = dict(
         schema_version="pilot-call-receipt.v1", call_id=call_id, service="pilot-" + mode, operation=operation,
         received_at=received.isoformat(), scheduled_at=scheduled, http_status=response.status_code,
         outcome=outcome, reasons=body.get("reasons", [body["error"]] if "error" in body else []),
-        cycle_receipt_key=None if failed else cycle_key,
+        cycle_receipt_key=cycle_key,
     )
     if exception:
         expected["exception"] = exception
@@ -131,7 +111,6 @@ def authorized(monkeypatch, strategy_module_factory):
     storage = Mock()
     monkeypatch.setattr(auth.storage, "Client", storage)
     monkeypatch.setattr(route, "_utc_now", lambda: NOW)
-    pin_route_approvals(monkeypatch, route)
     return main, main.app.test_client(), verifier, storage
 
 
@@ -158,21 +137,15 @@ def test_body_lock_and_service_recheck(monkeypatch, authorized):
     blocked = Mock(side_effect=AssertionError)
     monkeypatch.setattr(route, "_observe", blocked)
     assert client.get(PATH).status_code == 405
-    blob = storage.return_value.bucket.return_value.blob
-    for path, body in [(PATH, None), (PATH, {"account_id": ACCOUNT}), (PATH + "?target=other", {})]:
-        response = client.post(path, json=body, headers=HEADERS)
-        assert response.status_code == 400
-        check_call(blob, response, "observe", "bad_request")
-        blob.reset_mock()
+    assert client.post(PATH, headers=HEADERS).status_code == 400
+    assert client.post(PATH, json={"account_id": ACCOUNT}, headers=HEADERS).status_code == 400
+    assert client.post(PATH+"?target=other", json={}, headers=HEADERS).status_code == 400
     with main.STRATEGY_RUN_LOCK:
-        response = client.post(PATH, json={}, headers=HEADERS)
-        assert response.status_code == 409
-        check_call(blob, response, "observe", "busy")
-        blob.reset_mock()
+        assert client.post(PATH, json={}, headers=HEADERS).status_code == 409
     monkeypatch.setenv("K_SERVICE", "pilot-live")
     assert client.post(PATH, json={}, headers=HEADERS).status_code == 404
     blocked.assert_not_called()
-    blob.assert_not_called()
+    storage.assert_not_called()
 
 
 @pytest.fixture
@@ -203,8 +176,10 @@ def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inpu
     bucket = storage.return_value.bucket
     blob = bucket.return_value.blob
     upload = blob.return_value.upload_from_string
+    reader = Mock(wraps=route.read_gcs_object)
+    monkeypatch.setattr(route, "read_gcs_object", reader)
     if failure == "upload":
-        upload.side_effect = [TimeoutError(ACCOUNT + "private"), None]
+        upload.side_effect = TimeoutError(ACCOUNT + "private")
     if failure == "pin":
         monkeypatch.setenv(PREFIX + "CAP_SHA256", "0"*64)
     if failure == "account":
@@ -219,14 +194,12 @@ def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inpu
     if failure:
         assert result.status_code == 503
         if failure == "upload":
-            payload = check_call(blob, result, "observe", "error", artifact="reports/", failed=True,
-                                 exception="TimeoutError")
-            assert json.loads(payload)["status"] == "observed"
-        elif failure == "pin":
-            storage.assert_not_called()
+            upload.assert_called_once()
+            assert json.loads(upload.call_args.args[0])["status"] == "observed"
         else:
-            check_call(blob, result, "observe", "error", exception="PilotWiringError")
+            storage.assert_not_called()
         return
+    assert reader.call_count == 2
     assert result.status_code == 200 and result.json["status"] == "observed", result.json
     assert [c.args for c in bucket.call_args_list] == [(B[5:-1],)] * 2
     assert json.loads(check_call(blob, result, "observe", "completed", artifact="reports/")) == result.json
@@ -266,8 +239,7 @@ def test_observe_rejects_client_before_host_lookup(monkeypatch, authorized, clie
     monkeypatch.setattr(connection, "probe_tcp_endpoint", preflight)
     result = client.post(PATH, json={}, headers=HEADERS)
     assert result.status_code == 503
-    check_call(storage.return_value.bucket.return_value.blob, result, "observe", "error",
-               exception="PilotWiringError")
+    storage.assert_not_called()
     host.assert_not_called()
     preflight.assert_not_called()
     assert not main.STRATEGY_RUN_LOCK.locked()
@@ -434,6 +406,20 @@ def test_observe_call_outcomes(monkeypatch, authorized, failure):
         assert result.status_code == 503
         if failure == "account":
             connect.assert_not_called()
-            check_call(blob, result, "observe", "config_invalid")
-        else:
-            check_call(blob, result, "observe", "error", exception="TimeoutError")
+        storage.assert_not_called()
+
+
+def test_call_partition_uses_new_york_date_at_arrival(monkeypatch, authorized):
+    _, client, _, storage = authorized
+    arrival = NOW.replace(hour=1)
+    monkeypatch.setattr(route, "_utc_now", lambda: arrival)
+
+    def observe(main, deployment):
+        monkeypatch.setattr(route, "_utc_now", lambda: NOW)
+        return {"status": "observed", "reasons": []}
+
+    monkeypatch.setattr(route, "_observe", observe)
+    result = client.post(PATH, json={}, headers=HEADERS)
+    assert result.status_code == 200
+    check_call(storage.return_value.bucket.return_value.blob, result, "observe", "completed",
+               artifact="reports/", received=arrival)

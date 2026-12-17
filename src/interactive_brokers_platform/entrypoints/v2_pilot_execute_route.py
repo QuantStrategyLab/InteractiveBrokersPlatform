@@ -18,7 +18,7 @@ from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_pilot_runtime
 from ..application.v2_pilot_facts import _ET
 from ..application.v2_pilot_route_auth import (
-    _publish, account_bound, authenticate_scheduler, bound_mode, public_summary, publish_json,
+    _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
 )
 from ..application.v2_pilot_signal_inputs import signal_date_for
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
@@ -37,85 +37,35 @@ def _scheduled_at() -> str | None:
     return value
 
 
-def _receipt_destination(main, operation: str, received_at: datetime, read_object) -> str | None:
-    try:
-        deployment = load_deployment()
-        prefix = deployment.observe_reports if operation == "observe" else deployment.receipts
-        artifact = deployment.registration_candidates if operation == "register-capture" else prefix
-        if not prefix or not artifact:
-            return None
-        accounts = (deployment.namespace.account_id, deployment.peer_namespace.account_id, *main.ACCOUNT_IDS)
-        if any(account.casefold() in path.casefold() for account in accounts for path in (prefix, artifact)):
-            return None
-        limits = PilotWiring(deployment, read_object).load_config(received_at).limits
-        if deployment.fuse_uri != limits.fuse_source:
-            return None
-        return prefix
-    except Exception:
-        return None
-
-
-def _outcome(body: dict, status: int, operation: str) -> str:
-    error = body.get("error", "")
-    if error == "already_registered":
-        return error
-    if error == "execute_outcome_unknown":
-        return "unknown"
-    if error.endswith("_not_started"):
-        return "not_started"
-    if error.endswith("_configuration_invalid") or status == 404:
-        return "config_invalid"
-    if status in (400, 409):
-        return "bad_request" if status == 400 else "busy"
-    return {
-        "skipped": "skipped_not_session", "observed": "completed", "captured": "captured",
-        "completed": "registered" if operation == "register-register" else "completed",
-        "blocked": "blocked", "unknown": "unknown",
-    }.get(body.get("status", ""), "error")
-
-
-def _finish_call(main, operation: str, received_at: datetime, call: dict, response, destination: str | None):
+def finish_call(main, received_at: datetime, response, call: dict):
+    # Cleanup can change the HTTP response after the artifact was published.
+    if "artifact" not in call:
+        return response
+    operation, prefix, key = call["artifact"]
     body, status = response
-    outcome = _outcome(body, status, operation)
-    if outcome == "already_registered":
-        operation = "register-already"
+    outcome = body.get("status", "error")
+    if body.get("error") == "execute_outcome_unknown":
+        outcome = "unknown"
+    elif outcome == "observed":
+        outcome = "completed"
+    elif operation == "register-register" and outcome == "completed":
+        outcome = "registered"
     call_id = uuid4().hex
-    call.update(
+    receipt = dict(
         schema_version="pilot-call-receipt.v1", call_id=call_id, received_at=received_at.isoformat(),
         service=main.SERVICE_NAME, operation=operation, scheduled_at=_scheduled_at(),
         http_status=status, outcome=outcome, reasons=body.get("reasons", [body["error"]] if "error" in body else []),
-        cycle_receipt_key=call.get("cycle_receipt_key"),
+        cycle_receipt_key=key,
     )
-    if destination is not None:
-        day = received_at.astimezone(_ET).date()
-        try:
-            publish_json(f"{destination}calls/{day}/", json.dumps(call), call_id=call_id)
-            return response
-        except Exception:
-            pass
-    if status == 200:
-        return {"error": "receipt_publish_failed"}, 500
+    if "exception" in call:
+        receipt["exception"] = call["exception"]
+    day = received_at.astimezone(_ET).date()
+    try:
+        publish_json(f"{prefix}calls/{day}/", json.dumps(receipt), call_id=call_id)
+    except Exception:
+        if status == 200:
+            return {"error": "receipt_publish_failed"}, 500
     return response
-
-
-def handle_pilot_call(main, operation: str, received_at: datetime, read_object, run, *, enabled=None):
-    route = operation.partition("-")[0]
-    if not authenticate_scheduler():
-        return {"error": f"{route}_unauthorized"}, 403
-    destination = _receipt_destination(main, operation, received_at, read_object)
-    call = {}
-    if request.args or request.get_json(silent=True) != {}:
-        response = {"error": f"{route}_empty_object_required"}, 400
-    elif enabled is not None and not enabled():
-        response = {"error": f"{route}_disabled"}, 404
-    elif not main.STRATEGY_RUN_LOCK.acquire(blocking=False):
-        response = {"error": f"{route}_busy"}, 409
-    else:
-        try:
-            response = run(call)
-        finally:
-            main.STRATEGY_RUN_LOCK.release()
-    return _finish_call(main, operation, received_at, call, response, destination)
 
 
 def _enabled_mode(main) -> str | None:
@@ -140,8 +90,7 @@ def _execute(main, mode: str, call: dict):
             return {"error": "execute_configuration_invalid"}, 503
         require_client_id(main.IB_CLIENT_ID)
         host = main.get_ib_host()
-    except Exception as exc:
-        call["exception"] = type(exc).__name__
+    except Exception:
         return {"error": "execute_not_started"}, 503
 
     # Even a failed handshake can mean the Gateway was reached.
@@ -156,7 +105,8 @@ def _execute(main, mode: str, call: dict):
             runtime = build_pilot_runtime(wiring, now=_utc_now, strategy_release=release)
             run = run_pilot_rehearsal if mode == "paper" else run_pilot_live
             receipt = run(signal_date=signal_date, runtime=runtime)
-            call["cycle_receipt_key"] = _publish(deployment.receipts, asdict(receipt))
+            key = _publish(deployment.receipts, asdict(receipt))
+            call["artifact"] = ("execute-" + mode, deployment.receipts, key)
             summary = public_summary(receipt)
             if receipt.status == "unknown":
                 return {**summary, "error": "execute_outcome_unknown"}, 500
@@ -176,7 +126,6 @@ def register_execute_route(main) -> None:
     if mode is not None:
         @main.app.post("/v2-pilot-" + mode)
         def pilot_execute():
-            return handle_pilot_call(
-                main, "execute-" + mode, _utc_now(), read_gcs_object, partial(_execute, main, mode),
-                enabled=lambda: _enabled_mode(main) == mode,
-            )
+            received_at, call = _utc_now(), {}
+            response = handle_bound_request(main, mode, "execute", _enabled_mode, partial(_execute, call=call))
+            return finish_call(main, received_at, response, call)
