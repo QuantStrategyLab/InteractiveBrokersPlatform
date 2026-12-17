@@ -9,13 +9,13 @@ import os
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.markets.sessions import resolve_market_session
 
-from .v2_pilot_execute_route import finish_call, record_exception
+from .v2_pilot_execute_route import handle_pilot_call
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_facts import _ET
 from ..application.v2_pilot_registration import capture, register
 from ..application.v2_pilot_route_auth import (
-    _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
+    _publish, account_bound, bound_mode, public_summary, publish_json,
 )
 from ..application.v2_pilot_run_lease import PilotStore, _manager
 from ..application.v2_pilot_runtime import PilotRuntime
@@ -82,7 +82,7 @@ def _registration(main, mode: str, call: dict):
             return {"status": "skipped", "reasons": ["NOT_A_SESSION"]}, 200
         return _run(main, deployment, now.astimezone(_ET).date(), call)
     except Exception as exc:
-        record_exception(call, exc)
+        call["exception"] = type(exc).__name__
         return {"error": "registration_failed"}, 503
 
 
@@ -91,7 +91,9 @@ def register_registration_route(main) -> None:
     if mode is not None:
         @main.app.post("/v2-pilot-register")
         def pilot_register():
-            received_at, call = _utc_now(), {}
+            received_at = _utc_now()
             operation = "register-register" if PREFIX + "REGISTRATION_SHA256" in os.environ else "register-capture"
-            response = handle_bound_request(main, mode, "register", _enabled_mode, partial(_registration, call=call))
-            return finish_call(main, operation, received_at, call, response)
+            return handle_pilot_call(
+                main, operation, received_at, read_gcs_object, partial(_registration, main, mode),
+                enabled=lambda: _enabled_mode(main) == mode,
+            )

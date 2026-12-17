@@ -1,6 +1,7 @@
 """Synthetic Scheduler, Gateway and create-only report publication."""
 
 from hashlib import sha256
+from importlib.metadata import version
 import json
 import logging
 import re
@@ -14,13 +15,14 @@ import pandas_market_calendars
 
 import pytest
 from quant_platform_kit.ibkr import connection
+from quant_platform_kit.risk.pilot_live_cap import parse_pilot_cap_record
 
 from interactive_brokers_platform.application import v2_pilot_quotes
 from interactive_brokers_platform.application import v2_pilot_route_auth as auth
 from interactive_brokers_platform.entrypoints import v2_pilot_observe_route as route
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from tests.test_v2_paper_execute_route import _env, _group, _target
-from tests.test_v2_pilot_config import ACCOUNT, NOW
+from tests.test_v2_pilot_config import ACCOUNT, CAP, LIMITS, NOW
 from tests.test_v2_pilot_flex import SECRETS, _session
 from tests.test_v2_pilot_observe import _runtime
 from tests.test_v2_pilot_wiring import B, LIVE_ACCOUNT, env, live_env
@@ -31,6 +33,21 @@ REPORTS = B + "reports/"
 AUDIENCE = "https://synthetic.invalid"
 HEADERS = {"Authorization": "Bearer synthetic"}
 CLAIMS = {"iss": "https://accounts.google.com", "sub": "scheduler"}
+
+
+def pin_route_approvals(monkeypatch, module, mode="paper", *, fuse_source=None, extended=False):
+    dates = dict(signed_at="2026-09-01T00:00:00Z", valid_until="2027-01-01T00:00:00Z") if extended else {}
+    cap = json.dumps(json.loads(CAP) | dates)
+    limits = LIMITS | dates | dict(
+        fuse_source=fuse_source or B + mode + "/fuse", calendar_version=version("pandas_market_calendars"),
+        cap_record_digest=parse_pilot_cap_record(cap).digest,
+    )
+    docs = {"pilot-live-cap.v1": cap.encode(), "pilot-execution-limits.v1": json.dumps(limits).encode()}
+    monkeypatch.setenv(PREFIX + "CAP_SHA256", sha256(docs["pilot-live-cap.v1"]).hexdigest())
+    monkeypatch.setenv(PREFIX + "LIMITS_SHA256", sha256(docs["pilot-execution-limits.v1"]).hexdigest())
+    reader = Mock(side_effect=lambda uri: docs[uri.rsplit("/", 1)[1]])
+    monkeypatch.setattr(module, "read_gcs_object", reader)
+    return reader
 
 
 def check_call(blob, response, operation, outcome, *, mode="paper", artifact=None, received=NOW,
@@ -114,6 +131,7 @@ def authorized(monkeypatch, strategy_module_factory):
     storage = Mock()
     monkeypatch.setattr(auth.storage, "Client", storage)
     monkeypatch.setattr(route, "_utc_now", lambda: NOW)
+    pin_route_approvals(monkeypatch, route)
     return main, main.app.test_client(), verifier, storage
 
 
@@ -204,9 +222,10 @@ def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inpu
             payload = check_call(blob, result, "observe", "error", artifact="reports/", failed=True,
                                  exception="TimeoutError")
             assert json.loads(payload)["status"] == "observed"
+        elif failure == "pin":
+            storage.assert_not_called()
         else:
-            exception = "PilotLimitError" if failure == "pin" else "PilotWiringError"
-            check_call(blob, result, "observe", "error", exception=exception)
+            check_call(blob, result, "observe", "error", exception="PilotWiringError")
         return
     assert result.status_code == 200 and result.json["status"] == "observed", result.json
     assert [c.args for c in bucket.call_args_list] == [(B[5:-1],)] * 2
@@ -342,12 +361,11 @@ def test_overlapping_reports_return_refusal_without_upload(monkeypatch, authoriz
     storage.assert_not_called()
 
 
-@pytest.mark.parametrize("reports,matched,reason", [
-    (REPORTS, False, "fuse_binding_mismatch"),
-    (B + "protected-fuse/", False, "fuse_binding_mismatch"),
-    (B + "protected-fuse/", True, "namespace_overlap"),
+@pytest.mark.parametrize("reports,matched,disconnect_error", [
+    (REPORTS, False, False), (B + "protected-fuse/", False, False), (B + "protected-fuse/", True, False),
+    (REPORTS, False, True), (B + "protected-fuse/", False, True),
 ])
-def test_fuse_binding_and_parent_prefix_never_publish_report_on_refusal(monkeypatch, authorized, inputs, reports, matched, reason):
+def test_fuse_refusal_never_publishes(monkeypatch, authorized, inputs, reports, matched, disconnect_error):
     main, client, _, storage = authorized
     p, _ = inputs
     name = "pilot-execution-limits.v1"
@@ -357,10 +375,16 @@ def test_fuse_binding_and_parent_prefix_never_publish_report_on_refusal(monkeypa
     monkeypatch.setenv(PREFIX + "OBSERVE_REPORTS", reports)
     if matched:
         monkeypatch.setenv(PREFIX + "FUSE_URI", pinned)
+    if disconnect_error:
+        p.ib.disconnect.side_effect = OSError()
     monkeypatch.setattr(route, "connect_ib", Mock(return_value=p.ib))
     result = client.post(PATH, json={}, headers=HEADERS)
-    assert result.status_code == 503 and result.json["status"] == "blocked"
-    assert result.json["reasons"] == [reason]
+    assert result.status_code == 503
+    if disconnect_error:
+        assert result.json == {"error": "observe_read_or_publish_failed"}
+    else:
+        assert result.json["status"] == "blocked"
+        assert result.json["reasons"] == ["namespace_overlap" if matched else "fuse_binding_mismatch"]
     assert pinned.encode() not in result.data and ACCOUNT.encode() not in result.data
     storage.assert_not_called()
     assert p.ib.disconnect.call_count == int(not matched)

@@ -29,7 +29,7 @@ from tests.pilot_live_support import Harness, initial_signal
 from tests.test_v2_paper_execute_route import _group
 from tests.test_v2_pilot_config import LIMITS, NOW
 from tests.test_v2_pilot_execute_route import _settings
-from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, REPORTS, check_call
+from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, REPORTS, check_call, pin_route_approvals
 from tests.test_v2_pilot_wiring import B, DOCS, _lease
 from tests.test_v2_pre_submit_guard import _FakeGcsBucket
 
@@ -187,9 +187,7 @@ def test_candidates_must_be_isolated(monkeypatch, service, prefix):
     assert result.status_code == 503
     if prefix is not None and prefix.endswith("/"):
         assert caught.value.reason in {"namespace_overlap", "legacy_namespace_overlap"}
-        service.upload.assert_not_called()
-    else:
-        check_call(service.blob, result, "register-capture", "error", exception="PilotWiringError")
+    service.upload.assert_not_called()
     service.connect.assert_not_called()
 
 
@@ -207,6 +205,7 @@ def test_existing_baseline_stops_before_lease_or_gateway(monkeypatch, service, p
 
 
 def test_first_session_after_weekend_refuses_capture(monkeypatch, service):
+    pin_route_approvals(monkeypatch, route, extended=True)
     monkeypatch.setattr(route, "_utc_now", lambda: NOW.replace(month=11, day=2))
     result = service.post()
     assert result.json == {"status": "blocked", "reasons": ["PILOT_REGISTRATION_MONTH_START"]}
@@ -385,3 +384,28 @@ def test_capture_call_receipt_failure_keeps_candidate(monkeypatch, service, fail
     assert json.loads(service.upload.call_args_list[0].args[0])["initial_signal"]
     service.connect.assert_called_once()
     assert not service.bucket.documents
+
+
+@pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
+@pytest.mark.parametrize("peer", [False, True])
+def test_lowercase_account_in_candidate_suppresses_only_call(monkeypatch, service, peer):
+    namespace = service.deployment.peer_namespace if peer else service.deployment.namespace
+    candidate = "candidates/" + namespace.account_id.lower() + "/"
+    monkeypatch.setenv(CANDIDATES, B + candidate)
+    result = service.post()
+    assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
+    service.upload.assert_called_once()
+    assert service.blob.call_args.args[0].startswith(candidate)
+    assert json.loads(service.upload.call_args.args[0])["initial_signal"]
+
+
+@pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
+def test_capture_fuse_mismatch_survives_disconnect_error(monkeypatch, service):
+    parent = B + "protected-fuse/"
+    pin_route_approvals(monkeypatch, route, service.deployment.mode, fuse_source=parent + "current.json")
+    monkeypatch.setenv(PREFIX + "RECEIPTS", parent)
+    service.pilot.ib.disconnect.side_effect = OSError()
+    result = service.post()
+    assert result.status_code == 503 and result.json == {"error": "registration_failed"}
+    service.pilot.ib.disconnect.assert_called_once()
+    service.upload.assert_not_called()

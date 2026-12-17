@@ -18,14 +18,11 @@ from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_pilot_runtime
 from ..application.v2_pilot_facts import _ET
 from ..application.v2_pilot_route_auth import (
-    _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
+    _publish, account_bound, authenticate_scheduler, bound_mode, public_summary, publish_json,
 )
 from ..application.v2_pilot_signal_inputs import signal_date_for
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
-from ..application.v2_pilot_wiring_config import (
-    LEGACY_PAPER_URIS, PREFIX, SERVICE_MODES, PilotWiringError, _ACCOUNT, _output_prefix, _overlap,
-    _peer, _read, _resources, load_deployment,
-)
+from ..application.v2_pilot_wiring_config import PREFIX, load_deployment
 
 
 def _scheduled_at() -> str | None:
@@ -40,26 +37,22 @@ def _scheduled_at() -> str | None:
     return value
 
 
-def _call_prefix(main, suffix: str, cycle_key: str | None) -> str:
-    # Early refusals cannot depend on a valid deployment. Check the destination
-    # against both accounts and the other protected objects independently.
-    prefix = _output_prefix(os.environ, suffix)
-    mode = SERVICE_MODES[main.SERVICE_NAME]
-    peer = _peer(os.environ[PREFIX + "PEER_NAMESPACE_JSON"], mode)
-    account = _read(os.environ, "ACCOUNT_ID", _ACCOUNT[mode])
-    accounts = (account, peer.account_id, *main.ACCOUNT_IDS)
-    if any(identifier in prefix or identifier in (cycle_key or "") for identifier in accounts):
-        raise PilotWiringError("account_in_receipt_key")
-    protected = [value for name, value in os.environ.items()
-                 if name != PREFIX + suffix and (name.startswith(PREFIX) or name in LEGACY_PAPER_URIS)]
-    protected.extend(_resources(peer))
-    protected.extend((
-        os.getenv(PREFIX + "CAPITAL_STATE", "") + ".initialized",
-        os.getenv("IBKR_V2_PAPER_STATE_GCS_URI", "") + ".scaling.json",
-    ))
-    if any(_overlap(prefix, other) for other in protected):
-        raise PilotWiringError("namespace_overlap")
-    return prefix
+def _receipt_destination(main, operation: str, received_at: datetime, read_object) -> str | None:
+    try:
+        deployment = load_deployment()
+        prefix = deployment.observe_reports if operation == "observe" else deployment.receipts
+        artifact = deployment.registration_candidates if operation == "register-capture" else prefix
+        if not prefix or not artifact:
+            return None
+        accounts = (deployment.namespace.account_id, deployment.peer_namespace.account_id, *main.ACCOUNT_IDS)
+        if any(account.casefold() in path.casefold() for account in accounts for path in (prefix, artifact)):
+            return None
+        limits = PilotWiring(deployment, read_object).load_config(received_at).limits
+        if deployment.fuse_uri != limits.fuse_source:
+            return None
+        return prefix
+    except Exception:
+        return None
 
 
 def _outcome(body: dict, status: int, operation: str) -> str:
@@ -81,19 +74,8 @@ def _outcome(body: dict, status: int, operation: str) -> str:
     }.get(body.get("status", ""), "error")
 
 
-def record_exception(call: dict, exc: Exception) -> None:
-    call["exception"] = type(exc).__name__
-    if isinstance(exc, PilotWiringError) and exc.reason in {
-        "namespace_overlap", "legacy_namespace_overlap", "fuse_binding_mismatch",
-        "lease_binding_mismatch", "account_in_receipt_key",
-    }:
-        call["isolation_refused"] = True
-
-
-def finish_call(main, operation: str, received_at: datetime, call: dict, response):
+def _finish_call(main, operation: str, received_at: datetime, call: dict, response, destination: str | None):
     body, status = response
-    if status == 403 or call.get("isolation_refused"):
-        return response
     outcome = _outcome(body, status, operation)
     if outcome == "already_registered":
         operation = "register-already"
@@ -104,15 +86,36 @@ def finish_call(main, operation: str, received_at: datetime, call: dict, respons
         http_status=status, outcome=outcome, reasons=body.get("reasons", [body["error"]] if "error" in body else []),
         cycle_receipt_key=call.get("cycle_receipt_key"),
     )
-    try:
-        suffix = "OBSERVE_REPORTS" if operation == "observe" else "RECEIPTS"
-        prefix = _call_prefix(main, suffix, call["cycle_receipt_key"])
+    if destination is not None:
         day = received_at.astimezone(_ET).date()
-        publish_json(f"{prefix}calls/{day}/", json.dumps(call), call_id=call_id)
-    except Exception:
-        if status == 200:
-            return {"error": "receipt_publish_failed"}, 500
+        try:
+            publish_json(f"{destination}calls/{day}/", json.dumps(call), call_id=call_id)
+            return response
+        except Exception:
+            pass
+    if status == 200:
+        return {"error": "receipt_publish_failed"}, 500
     return response
+
+
+def handle_pilot_call(main, operation: str, received_at: datetime, read_object, run, *, enabled=None):
+    route = operation.partition("-")[0]
+    if not authenticate_scheduler():
+        return {"error": f"{route}_unauthorized"}, 403
+    destination = _receipt_destination(main, operation, received_at, read_object)
+    call = {}
+    if request.args or request.get_json(silent=True) != {}:
+        response = {"error": f"{route}_empty_object_required"}, 400
+    elif enabled is not None and not enabled():
+        response = {"error": f"{route}_disabled"}, 404
+    elif not main.STRATEGY_RUN_LOCK.acquire(blocking=False):
+        response = {"error": f"{route}_busy"}, 409
+    else:
+        try:
+            response = run(call)
+        finally:
+            main.STRATEGY_RUN_LOCK.release()
+    return _finish_call(main, operation, received_at, call, response, destination)
 
 
 def _enabled_mode(main) -> str | None:
@@ -138,7 +141,7 @@ def _execute(main, mode: str, call: dict):
         require_client_id(main.IB_CLIENT_ID)
         host = main.get_ib_host()
     except Exception as exc:
-        record_exception(call, exc)
+        call["exception"] = type(exc).__name__
         return {"error": "execute_not_started"}, 503
 
     # Even a failed handshake can mean the Gateway was reached.
@@ -161,7 +164,7 @@ def _execute(main, mode: str, call: dict):
         finally:
             wiring.broker().disconnect()
     except Exception as exc:
-        record_exception(call, exc)
+        call["exception"] = type(exc).__name__
         failure = {"error": "execute_outcome_unknown", "reasons": ["PILOT_RECONCILIATION_REQUIRED"]}
         if receipt is not None:
             failure["status"] = receipt.status
@@ -173,6 +176,7 @@ def register_execute_route(main) -> None:
     if mode is not None:
         @main.app.post("/v2-pilot-" + mode)
         def pilot_execute():
-            received_at, call = _utc_now(), {}
-            response = handle_bound_request(main, mode, "execute", _enabled_mode, partial(_execute, call=call))
-            return finish_call(main, "execute-" + mode, received_at, call, response)
+            return handle_pilot_call(
+                main, "execute-" + mode, _utc_now(), read_gcs_object, partial(_execute, main, mode),
+                enabled=lambda: _enabled_mode(main) == mode,
+            )
