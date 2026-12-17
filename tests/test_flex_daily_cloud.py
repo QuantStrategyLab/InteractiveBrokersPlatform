@@ -239,8 +239,11 @@ def test_due_windows_without_any_report_is_incomplete_and_nonzero():
     assert pull_outcome({'blocked': 'ip_restricted', 'last_run': {}}) == ('blocked', 2)
 
 
-def test_pull_prints_codes_and_counts_only(monkeypatch, capsys):
+def test_pull_prints_codes_and_counts_only(monkeypatch, capsys, request):
+    import logging
     import sys
+    # main() disables logging process-wide; restore it so later tests still see log records.
+    request.addfinalizer(lambda: logging.disable(logging.NOTSET))
     class Store:
         def __init__(self, bucket):
             pass
