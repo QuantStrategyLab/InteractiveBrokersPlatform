@@ -13,6 +13,7 @@ import pytest
 from quant_platform_kit.ibkr import connection
 
 from interactive_brokers_platform.application import v2_pilot_quotes
+from interactive_brokers_platform.application import v2_pilot_route_auth as auth
 from interactive_brokers_platform.entrypoints import v2_pilot_observe_route as route
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from tests.test_v2_paper_execute_route import _env, _group, _target
@@ -69,10 +70,10 @@ def authorized(monkeypatch, strategy_module_factory):
     monkeypatch.setitem(sys.modules, "ib_insync", ib_insync)
     monkeypatch.setattr(v2_pilot_quotes, "_last_request", {})
     verifier = Mock(return_value=CLAIMS)
-    monkeypatch.setattr(route.id_token, "verify_oauth2_token", verifier)
+    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", verifier)
     monkeypatch.setattr(main, "get_ib_host", lambda: "synthetic")
     monkeypatch.setattr(main, "IB_CONNECT_TIMEOUT_SECONDS", 2)
-    monkeypatch.setattr(route, "Request", Mock())
+    monkeypatch.setattr(auth, "Request", Mock())
     return main, main.app.test_client(), verifier
 
 
@@ -126,7 +127,7 @@ def inputs(monkeypatch, authorized):
     ).items():
         monkeypatch.setenv(PREFIX + key, value)
     storage = Mock()
-    monkeypatch.setattr(route.storage, "Client", storage)
+    monkeypatch.setattr(auth.storage, "Client", storage)
     return p, stream, storage
 
 
@@ -212,6 +213,7 @@ def _partial_login(monkeypatch, ib, sdk):
 
 @pytest.mark.parametrize("port", [4002, 7497])
 def test_positive_login_no_binding_and_timeout_is_redacted(monkeypatch, authorized, inputs, capsys, caplog, port):
+    caplog.set_level(logging.WARNING)
     main, client, _ = authorized
     p, stream, storage = inputs
     monkeypatch.setattr(main, "IB_PORT", port)
@@ -238,6 +240,7 @@ def test_positive_login_no_binding_and_timeout_is_redacted(monkeypatch, authoriz
 
 
 def test_connection_filters_redact_formatted_arguments_and_exceptions(caplog):
+    caplog.set_level(logging.WARNING)
     account = "F" + "2" * 7
     other = "U" + "3" * 7
 

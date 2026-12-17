@@ -17,6 +17,7 @@ from quant_platform_kit.markets.sessions import resolve_market_session
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits
 
 from .v2_pilot_facts import _ET
+from .v2_pilot_route_auth import authenticate_scheduler
 from .v2_pilot_status import session_state
 from .v2_pilot_wiring import PilotWiring
 from .v2_pilot_wiring_config import PilotWiringError, load_deployment
@@ -115,6 +116,8 @@ def publish(wiring: PilotWiring, now: datetime) -> None:
 
 
 def handle_pilot_fuse() -> tuple[str, int]:
+    if not authenticate_scheduler():
+        return "Forbidden", 403
     try:
         publish(PilotWiring(load_deployment()), _utc_now())
     except Exception:

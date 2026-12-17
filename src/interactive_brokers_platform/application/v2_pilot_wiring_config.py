@@ -23,8 +23,8 @@ from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 from .v2_pilot_rehearsal import PilotNamespace
 
 PREFIX = "IBKR_V2_PILOT_"
-_OBSERVE_ENV = frozenset(PREFIX + suffix for suffix in (
-    "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS",
+_ROUTE_ENV = frozenset(PREFIX + suffix for suffix in (
+    "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS", "RECEIPTS",
 ))
 _ROUTE_SWITCHES = frozenset({PREFIX + "PAPER_ENABLED", PREFIX + "LIVE_ENABLED"})
 LEGACY_PAPER_ROUTE_FLAGS = ("IBKR_V2_PAPER_AUTONOMOUS_ENABLED", "IBKR_V2_PAPER_EXECUTE_ENABLED")
@@ -96,6 +96,7 @@ class PilotDeployment:
     max_observation_gap: timedelta
     registration_sha256: str | None
     observe_reports: str | None
+    receipts: str | None
 
     def __post_init__(self) -> None:
         # Direct construction and dataclasses.replace() both land here and are refused.
@@ -201,8 +202,7 @@ def _check_resources(env: Mapping[str, str], raw: Mapping[str, str], mode: str,
     own = _resources(namespace) + [raw[key] for key in (
         "approval_prefix", "fuse_uri", "halt_marker_uri", "writer_namespace", "writer_generation",
     )]
-    if "reports" in raw:
-        own.append(raw["reports"])
+    own.extend(raw[key] for key in ("reports", "receipts") if key in raw)
     other = _resources(peer)
     _check_isolation(env, mode, own, other)
     # QPK stores exactly one lease below the account journal prefix. Only this
@@ -215,10 +215,29 @@ def _check_resources(env: Mapping[str, str], raw: Mapping[str, str], mode: str,
         raise PilotWiringError("lease_binding_mismatch", PREFIX + "LEASE_STATE")
 
 
+def _output_prefix(env: Mapping[str, str], suffix: str) -> str:
+    prefix = _read(env, suffix, _GCS)
+    if not prefix.endswith("/"):
+        raise PilotWiringError("malformed", PREFIX + suffix)
+    return prefix
+
+
+def _output_prefixes(env: Mapping[str, str], mode: str) -> dict[str, str]:
+    prefixes = {}
+    observe = env.get(PREFIX + "OBSERVE_ENABLED") == "true"
+    if observe and mode != "paper":
+        raise PilotWiringError("readonly_paper_required")
+    if observe or PREFIX + "OBSERVE_REPORTS" in env:
+        prefixes["reports"] = _output_prefix(env, "OBSERVE_REPORTS")
+    if env.get(PREFIX + mode.upper() + "_ENABLED") == "true" or PREFIX + "RECEIPTS" in env:
+        prefixes["receipts"] = _output_prefix(env, "RECEIPTS")
+    return prefixes
+
+
 def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment:
     """Parse the whole wiring configuration or raise ``PilotWiringError``."""
     env = os.environ if environ is None else environ
-    unexpected = sorted(name for name in env if name.startswith(PREFIX) and name not in ENV_NAMES | _OBSERVE_ENV)
+    unexpected = sorted(name for name in env if name.startswith(PREFIX) and name not in ENV_NAMES | _ROUTE_ENV)
     if unexpected:
         raise PilotWiringError("unexpected_variable", unexpected[0])
     raw = {name: _read(env, suffix, pattern) for name, suffix, pattern in _FIELDS}
@@ -227,12 +246,7 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
     mode = SERVICE_MODES.get(raw["service_name"])
     if mode is None:
         raise PilotWiringError("service_name_invalid", PREFIX + "SERVICE_NAME")
-    if env.get(PREFIX + "OBSERVE_ENABLED") == "true":
-        if mode != "paper":
-            raise PilotWiringError("readonly_paper_required")
-        raw["reports"] = _read(env, "OBSERVE_REPORTS", _GCS)
-        if not raw["reports"].endswith("/"):
-            raise PilotWiringError("malformed", PREFIX + "OBSERVE_REPORTS")
+    raw.update(_output_prefixes(env, mode))
     namespace = _namespace({key: raw[key] for key in _NAMESPACE_KEYS}, mode)
     peer = _peer(raw["peer_namespace"], mode)
     prefix = raw["approval_prefix"]
@@ -261,4 +275,5 @@ def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: P
         raw["fuse_uri"], raw["fuse_spec_digest"], raw["fuse_producer_version"], raw["halt_marker_uri"],
         DeploymentWriterIdentity(raw["writer_namespace"], raw["service_name"], raw["writer_generation"]),
         raw["lease_state"], timedelta(seconds=int(raw["gap"])), raw.get("registration"), raw.get("reports"),
+        raw.get("receipts"),
     )

@@ -45,6 +45,39 @@ For PAPER, set `IBKR_V2_PILOT_STOP_OBJECT` to an isolated protected GCS object a
 
 The first execution entry on a later trading day only reconciles and recovers. It needs an Activity Flex report through the prior NYSE close with execution commissions, ending USD cash, summary positions with unrealized P&L, equity for each session, funds, cash events and corporate actions. QPK checks each Flex close during recovery. Only ordinary execution cycles sample intraday losses. The roll resumes any verified stage and advances one session at a time. A staged roll prevents ordinary execution until QPK confirms the new day. On `PILOT_BASELINE_OWNER_REVIEW_REQUIRED`, preserve all objects and review the broker and journal evidence before retrying. An uncertain registration or roll write leaves the account lease held. Only the Owner-approved stale release can free it after revision deletion and journal reconciliation. Use only `v2_pilot_registration.release_stale_pilot_lease(...)` for stale release. It rewrites the baseline, capital and signal objects at their current generations before releasing the lease, so a pending write from the old holder cannot commit later. Never call QPK `release_stale` directly for a pilot account. If the release refuses, keep everything as is, re-reconcile and start a fresh release. Do not fall back to a bare QPK release. Never recapture over history.
 
+### Pilot services and Scheduler
+
+Use one private Cloud Run service per physical cash account, with a positive Gateway client ID and a pinned `strategy_release` in `RUNTIME_TARGET_JSON`. Each service exposes only its pilot routes. The execution and observation switches default off and accept only the exact value `true`.
+
+| Setting | PAPER service | LIVE service |
+| --- | --- | --- |
+| `IBKR_V2_PILOT_SERVICE_NAME` and Cloud Run `K_SERVICE` | `pilot-paper` | `pilot-live` |
+| `IB_GATEWAY_MODE` and `IB_GATEWAY_PORT` | `paper`, 4002 or 7497 | `live`, approved non-PAPER port |
+| Runtime target `execution_environment` | `paper` or `dry_run` | `live` |
+| `IBKR_V2_PILOT_ACCOUNT_ID` | Sole PAPER account in the group | Sole LIVE account in the group |
+| `IBKR_V2_PILOT_OIDC_AUDIENCE` | PAPER service URL | LIVE service URL |
+| `IBKR_V2_PILOT_CALLER_SUBJECTS` | PAPER Scheduler invoker's OIDC `sub` | LIVE Scheduler invoker's OIDC `sub` |
+| `IBKR_V2_PILOT_OBSERVE_REPORTS` | `gs://<bucket>/paper-observations/` | Unset |
+| `IBKR_V2_PILOT_RECEIPTS` | `gs://<bucket>/paper-receipts/` | `gs://<bucket>/live-receipts/` |
+| `IBKR_V2_PILOT_OBSERVE_ENABLED` | Enable first | Off |
+| `IBKR_V2_PILOT_PAPER_ENABLED` | Enable after reviewing observation | Off |
+| `IBKR_V2_PILOT_LIVE_ENABLED` | Off | Keep off until explicit Owner approval |
+
+Give only the Scheduler service account `roles/run.invoker`. For each enabled job use that identity's Google OIDC token with the destination service URL as audience, excluding the route path. Send `POST` with `Content-Type: application/json`, body `{}` and no query parameters. Set the time zone to `America/New_York` and retries to **0** for every job.
+
+| Job | Service and path | Monday through Friday, ET | Cron |
+| --- | --- | --- | --- |
+| FUSE | Each service at `/v2-pilot-fuse` | Every 5 minutes from 09:00 through 16:59 | `*/5 9-16 * * 1-5` |
+| Observe | PAPER at `/v2-pilot-observe` | 09:45 | `45 9 * * 1-5` |
+| Day roll | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | 10:00 | `0 10 * * 1-5` |
+| Execute | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | 10:05 | `5 10 * * 1-5` |
+
+Schedule two separate jobs on the same execution route. When the baseline is still on the prior session, the first call only reconciles and rolls the day. It returns after the roll, so ordinary execution needs the second call. If the roll is still pending at 10:05, that call continues recovery. The approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` must exceed the gap between the two calls plus Scheduler and connection delay (at least 420 seconds for the 10:00/10:05 pair). With a smaller approved value the second call refuses with `PILOT_RECONCILIATION_REQUIRED` and places nothing. Do not shorten the gap below the measured roll duration: overlapping calls return HTTP 409 and that session does not trade.
+
+Enable observation first and review the protected report before enabling PAPER execution. Leave LIVE execution and its two execution jobs off until the Owner approves. Each enabled execution route requires its own create-only receipt prefix with a trailing slash. Keep it separate from approvals, both accounts' state and any configured report prefix, even when observation is off.
+
+Outside the regular XNYS session, execution returns `skipped` without connecting. During the session the server selects the preceding XNYS close. HTTP 200 carries a `completed` or `blocked` receipt summary with `status`, `reasons` (codes only), `signal_date` and `risk_tier`. An `unknown` receipt returns HTTP 500 with the same summary and `error` set to `execute_outcome_unknown`. The protected receipt retains the approval ID, original reasons and full evidence. HTTP 503 means execution did not start. A publication failure returns HTTP 500 with the receipt status. Reconcile before any further execution after HTTP 500. Never infer zero submissions from a missing receipt.
+
 ### PAPER observation
 
 `POST /v2-pilot-observe` accepts JSON `{}` with no query parameters. Each request opens a read-only Gateway connection and one set of pinned quote streams. The report shows Activity finality, trade-confirmation coverage, contract qualification, BidAsk and trade type callbacks and timestamps, Gateway error codes, and any refusal reasons. With a registered baseline and signal checkpoint it also previews session rolls, V2 targets and proposed limit orders. A preview grants no execution authority. The observer cannot claim a cycle, acquire the account lease, reserve funds, submit orders or update pilot state.
@@ -57,7 +90,7 @@ A successful request returns the same JSON report it creates in protected storag
 2. Configure `IBKR_V2_PILOT_APPROVAL_PREFIX` and pin `IBKR_V2_PILOT_CAP_SHA256`, `IBKR_V2_PILOT_LIMITS_SHA256` and the registered baseline digest `IBKR_V2_PILOT_REGISTRATION_SHA256`. Use the approved quote source and contract pins. Mount `IBKR_FLEX_TOKEN`, `IBKR_FLEX_QUERY_ID`, `IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID` and `TIINGO_API_KEY` from protected secrets.
 3. Set `IBKR_V2_PILOT_OBSERVE_REPORTS` to an isolated prefix such as `gs://<bucket>/paper-observations/`, including the trailing slash. Give the service identity read access to the approved inputs and journal, and object creation only under the report prefix. Keep both accounts' state, approvals and legacy objects outside that prefix.
 4. Grant `roles/run.invoker` only to the Scheduler service account. Set `IBKR_V2_PILOT_OIDC_AUDIENCE` to the service URL and `IBKR_V2_PILOT_CALLER_SUBJECTS` to the Scheduler account's OIDC subject. Enable the route with exactly `IBKR_V2_PILOT_OBSERVE_ENABLED=true`. The LIVE service never registers it.
-5. Configure one Scheduler POST per NYSE session at about **10:00 ET** (`America/New_York`), with retries set to **0**, that service account's OIDC token, the matching audience, `Content-Type: application/json` and body `{}`. Review the protected report before scheduling any execution.
+5. Configure the FUSE and observation jobs from the Scheduler table above. Review the protected report before scheduling any execution.
 
 ## Legacy V2 PAPER automated execution
 

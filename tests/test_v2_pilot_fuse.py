@@ -17,6 +17,7 @@ from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, Pilot
 from quant_platform_kit.risk.pilot_live_cap import _parse_state
 
 from interactive_brokers_platform.application import v2_pilot_fuse as fuse
+from interactive_brokers_platform.application import v2_pilot_route_auth as auth
 from interactive_brokers_platform.application.v2_pilot_wiring import PilotWiring
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from tests.pilot_live_support import Harness, Objects
@@ -231,6 +232,7 @@ def session_close(request, pilot, monkeypatch):
 
 @pytest.mark.parametrize("delay_seconds", [1, 2])
 def test_guard_read_reaching_or_crossing_close_skips_cas(session_close, monkeypatch, delay_seconds):
+    monkeypatch.setattr(fuse, "authenticate_scheduler", lambda: True)
     close, _ = session_close
     wiring = _wiring()
     monkeypatch.setattr(fuse, "load_deployment", lambda: wiring.deployment)
@@ -322,14 +324,22 @@ def test_write_requires_exact_readback_even_if_json_equivalent(pilot, monkeypatc
 @pytest.mark.parametrize("settings", [env, live_env])
 def test_pilot_post_uses_only_deployment_and_reports_uncertainty(strategy_module_factory, monkeypatch, settings):
     client = strategy_module_factory(**settings()).app.test_client()
+    monkeypatch.setenv(PREFIX + "OIDC_AUDIENCE", "https://synthetic.invalid")
+    monkeypatch.setenv(PREFIX + "CALLER_SUBJECTS", "scheduler")
+    verifier = Mock(return_value={"iss": "accounts.google.com", "sub": "scheduler"})
+    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", verifier)
+    headers = {"Authorization": "Bearer synthetic"}
     publish = Mock()
     monkeypatch.setattr(fuse, "publish", publish)
     assert client.get("/v2-pilot-fuse").status_code == 405
-    assert client.post("/v2-pilot-fuse", json={"fuse_uri": "other", "generated_at": "other"}).status_code == 200
+    assert client.post("/v2-pilot-fuse", json={}).status_code == 403
+    publish.assert_not_called()
+    body = {"fuse_uri": "other", "generated_at": "other"}
+    assert client.post("/v2-pilot-fuse", headers=headers, json=body).status_code == 200
     publish.assert_called_once()
     wiring, instant = publish.call_args.args
     assert wiring.deployment.fuse_uri == settings()[PREFIX + "FUSE_URI"]
     assert instant.tzinfo is timezone.utc
     publish.side_effect = TimeoutError("private detail")
-    response = client.post("/v2-pilot-fuse")
+    response = client.post("/v2-pilot-fuse", headers=headers)
     assert response.status_code == 503 and b"private detail" not in response.data

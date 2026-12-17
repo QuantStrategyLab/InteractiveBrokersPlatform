@@ -78,7 +78,8 @@ def test_lock_day_with_sells_and_buys_executes_only_the_sells(live, kind, buy_fi
     _lock(live, kind)
     receipt = live.run()
     assert _actions(live) == ["SELL"]
-    assert receipt.status == "blocked" and LOCKS[kind][2] <= set(receipt.reasons)
+    assert receipt.status == "unknown" and LOCKS[kind][2] <= set(receipt.reasons)
+    assert receipt.reasons[-1] == "PILOT_RECONCILIATION_REQUIRED"
 
 
 def test_unlocked_plan_submits_buy_first_and_stops_while_it_is_working(monkeypatch):
@@ -110,7 +111,8 @@ def test_unlocked_plan_submits_buy_first_and_stops_while_it_is_working(monkeypat
 
     live.ib.placeOrder = working
     receipt = live.run()
-    assert receipt.reasons == ("PILOT_WORKING_ORDER_OPEN",)
+    assert receipt.status == "unknown"
+    assert receipt.reasons == ("PILOT_WORKING_ORDER_OPEN", "PILOT_RECONCILIATION_REQUIRED")
     assert [(o.action, c.symbol, o.totalQuantity) for c, o in live.ib.writes] == [("BUY", "QNDX", 1)]
 
 
@@ -159,7 +161,7 @@ def test_two_sells_cannot_oversell_after_loss_lock(live):
     _hold(live, 3, _sell(), _sell())
     _lock(live, "daily")
     receipt = live.run()
-    assert receipt.status == "blocked"
+    assert receipt.status == "unknown" and receipt.reasons[-1] == "PILOT_RECONCILIATION_REQUIRED"
     assert _actions(live) == ["SELL"]
     [pending] = live.risk.read_state().pending
     assert pending.order.quantity == 2

@@ -198,6 +198,12 @@ from interactive_brokers_platform.http_routes import (
     health,
 )
 
+if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME") or SERVICE_NAME in ("pilot-paper", "pilot-live"):
+    # Never expose the general runtime's HTTP handlers on a pilot service.
+    from flask import Flask
+
+    app = Flask(__name__, static_folder=None)
+
 if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
     from interactive_brokers_platform.application.v2_pilot_fuse import handle_pilot_fuse
 
@@ -395,6 +401,11 @@ if os.environ.get("IBKR_V2_PILOT_OBSERVE_ENABLED") == "true":
     from interactive_brokers_platform.entrypoints.v2_pilot_observe_route import register_observe_route
 
     register_observe_route(sys.modules[__name__])
+
+if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
+    from interactive_brokers_platform.entrypoints.v2_pilot_execute_route import register_execute_route
+
+    register_execute_route(sys.modules[__name__])
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
