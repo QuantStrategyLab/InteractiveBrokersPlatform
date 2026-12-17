@@ -43,7 +43,7 @@ def _check_nav(cycle: _PilotCycle, measured: Decimal) -> None:
 
 def capture(runtime: PilotRuntime, initial_signal: SignalState) -> str:
     """Read only. Registration repeats every check under the account lease."""
-    cycle = verified_cycle(runtime, None, capture_only=True)
+    cycle = verified_cycle(runtime, None, registration=True, capture_only=True)
     ns, day = runtime.namespace, cycle.day
     journal = _manager(runtime, "capture").journal.read_state()
     require(not journal["generation"] and load(ns.baseline_state)[0] is None)
@@ -134,7 +134,7 @@ def register(runtime: PilotRuntime) -> PilotCycleReceipt:
 
     def invoke(lease: Lease) -> PilotCycleReceipt:
         try:
-            _register(verified_cycle(runtime, lease))
+            _register(verified_cycle(runtime, lease, registration=True))
         except Exception:
             return PilotCycleReceipt("blocked", (REVIEW,), None, day, runtime.approval_id, "", runtime.risk_tier, "", None)
         return PilotCycleReceipt("completed", (), None, day, runtime.approval_id, "", runtime.risk_tier, "", None)

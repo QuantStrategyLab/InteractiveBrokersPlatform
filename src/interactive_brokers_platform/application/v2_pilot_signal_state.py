@@ -9,19 +9,20 @@ from typing import Any
 
 from quant_platform_kit.common.jsonio import canonical_json_bytes, strict_json_loads
 from quant_platform_kit.risk import (
-    FlowAdjustedHwmState, V2PolicySpec, V2PortfolioTarget, advance_flow_adjusted_hwm,
-    compute_v2_bucket_a_target_weights, compute_v2_portfolio_target_weights, load_v2_policy,
+    FlowAdjustedHwmState, SmaHysteresisRegimeConfig, V2PolicySpec, V2PortfolioTarget, advance_flow_adjusted_hwm,
+    compute_v2_bucket_a_target_weights, compute_v2_portfolio_target_weights, evaluate_sma_hysteresis_regime, load_v2_policy,
 )
 from quant_platform_kit.risk.capital_scaling import (
     CapitalScalingState, RiskAction, advance_capital_scaling, nav_s_from_net_deposits,
 )
+from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits
 
 from .v2_pilot_baseline import require
 from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_facts import PilotBaseline
 from .v2_pilot_plan import PilotScalingState, scaling_decision
 from .v2_pilot_run_lease import PilotStore
-from .v2_pilot_signal_inputs import SYMBOLS, signal_date_for, signal_inputs
+from .v2_pilot_signal_inputs import SYMBOLS, registration_closes, signal_date_for, signal_inputs
 
 
 class SignalError(ValueError):
@@ -118,6 +119,30 @@ class SignalState:
         return canonical_json_bytes(dict(
             schema_version="pilot-signal-state.v1", registration_sha256=registration, **self.encode(),
         )).decode()
+
+
+def fresh_start(day: date, limits: PilotExecutionLimits) -> SignalState:
+    spec = load_v2_policy()
+    spec.require_frozen()
+    if spec.lambda_curve is None:
+        raise ValueError("NAV_S_UNAVAILABLE")
+    nav = float(limits.initial_nav_usd)
+    tier = limits.risk_tier
+    decision = advance_capital_scaling(
+        None, config=spec.capital_scaling_config(tier), curve=spec.lambda_curve,
+        nav_s=nav, twr_index=1.0, rebalance=True, initial_peak_index=1.0, initial_peak_nav_s=nav,
+    )
+    scaling = PilotScalingState(
+        decision.state, decision.action, decision.nav_s, decision.dd_eff_current,
+        decision.drawdown, decision.within_budget,
+    )
+    policy = spec.policy
+    regime = evaluate_sma_hysteresis_regime(
+        closes=registration_closes(day, policy.sma_window),
+        config=SmaHysteresisRegimeConfig(sma_window=policy.sma_window, hysteresis_band=policy.hysteresis_band),
+    )
+    require(regime.is_valid)
+    return SignalState(day, tier, FlowAdjustedHwmState(nav, nav), scaling, regime.risk_on, regime.risk_on, None, {})
 
 
 def advance(state: SignalState, candidate: PilotBaseline, *, ending_equity_usd: float) -> SignalState:

@@ -3,6 +3,7 @@
 from datetime import date
 import json
 import os
+import re
 from uuid import uuid4
 
 from flask import request
@@ -11,7 +12,8 @@ from google.cloud import storage
 from google.oauth2 import id_token
 
 from .v2_paper_execute_route import PAPER_PORTS
-from .v2_pilot_wiring_config import PREFIX
+from .v2_pilot_rehearsal import PilotCycleReceipt
+from .v2_pilot_wiring_config import PREFIX, PilotDeployment
 
 
 def paper_service_bound(main) -> bool:
@@ -23,6 +25,25 @@ def paper_service_bound(main) -> bool:
         and main.RUNTIME_SETTINGS.runtime_target.execution_environment in ("paper", "dry_run")
         and main.IB_PORT in PAPER_PORTS
     )
+
+
+def bound_mode(main) -> str | None:
+    if paper_service_bound(main):
+        return "paper"
+    if (
+        os.getenv(PREFIX + "SERVICE_NAME") == main.SERVICE_NAME == os.getenv("K_SERVICE") == "pilot-live"
+        and main.RUNTIME_SETTINGS.ib_gateway_mode == "live"
+        and main.RUNTIME_SETTINGS.runtime_target is not None
+        and main.RUNTIME_SETTINGS.runtime_target.execution_environment == "live"
+        and main.IB_PORT not in PAPER_PORTS
+    ):
+        return "live"
+    return None
+
+
+def account_bound(main, mode: str, deployment: PilotDeployment) -> bool:
+    return (deployment.mode == mode and bool(main.RUNTIME_SETTINGS.runtime_target.strategy_release)
+            and tuple(main.ACCOUNT_IDS) == (deployment.namespace.account_id,))
 
 
 def authenticate_scheduler() -> bool:
@@ -39,10 +60,41 @@ def authenticate_scheduler() -> bool:
         return False
 
 
+def handle_bound_request(main, mode: str, operation: str, enabled_mode, run):
+    if not authenticate_scheduler():
+        return {"error": f"{operation}_unauthorized"}, 403
+    if request.args or request.get_json(silent=True) != {}:
+        return {"error": f"{operation}_empty_object_required"}, 400
+    if enabled_mode(main) != mode:
+        return {"error": f"{operation}_disabled"}, 404
+    if not main.STRATEGY_RUN_LOCK.acquire(blocking=False):
+        return {"error": f"{operation}_busy"}, 409
+    try:
+        return run(main, mode)
+    finally:
+        main.STRATEGY_RUN_LOCK.release()
+
+
+def _public_reason(reason: str) -> str:
+    code = reason.partition(":")[0]
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "PILOT_REASON_REDACTED"
+
+
+def public_summary(receipt: PilotCycleReceipt) -> dict:
+    return {
+        "status": receipt.status, "reasons": [_public_reason(reason) for reason in receipt.reasons],
+        "signal_date": receipt.signal_date.isoformat(),
+        "risk_tier": receipt.risk_tier,
+    }
+
+
 def _publish(prefix: str, report: dict) -> None:
+    publish_json(prefix, json.dumps(report, allow_nan=False, default=_iso_date))
+
+
+def publish_json(prefix: str, payload: str | bytes) -> None:
     bucket, _, path = prefix.removeprefix("gs://").partition("/")
     blob = storage.Client().bucket(bucket).blob(path + uuid4().hex + ".json")
-    payload = json.dumps(report, allow_nan=False, default=_iso_date)
     blob.upload_from_string(payload, content_type="application/json", if_generation_match=0)
 
 

@@ -23,11 +23,9 @@ Pin `IBKR_V2_PILOT_LEASE_STATE` to QPK's exact account lease URI under `IBKR_V2_
 
 Set `IBKR_V2_PILOT_ACCOUNT_TYPE=cash` and the approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` in whole positive seconds. Give each account separate `IBKR_V2_PILOT_BASELINE_STATE` and `IBKR_V2_PILOT_SIGNAL_STATE` GCS objects. Include the other account's `baseline_state` and `signal_state` in `IBKR_V2_PILOT_PEER_NAMESPACE_JSON`. Keep these objects separate from all other pilot and legacy storage.
 
-During the first regular session, use `v2_pilot_registration.capture(runtime, initial_signal)` to read the account and produce the private `pilot-baseline-registration.v1` document. The Owner approves its exact bytes under the approval prefix and pins their SHA-256 in `IBKR_V2_PILOT_REGISTRATION_SHA256` before `register(runtime)`. Keep this pin for subsequent cycles. The measured NAV must be within the approved P&L tolerance. The initial loss basis is the exact approved NAV. Registration requires an empty broker day, no working orders and no journal attempts.
+Registration requires an empty broker day, no working orders and no journal attempts. Measured NAV must be within the approved P&L tolerance. The approved initial NAV sets the loss basis, high-water mark and OD-12 net deposits. Registration creates `pilot-signal-state.v1` only if absent. Day roll uses current broker `NetLiquidation` to advance HWM and OD-12 once per session before publishing the new baseline. The reconciled Flex close sets the daily loss baseline.
 
-Supply an explicit `v2_pilot_signal_state.SignalState` for that first session. The pinned registration includes the tier, HWM, OD-12 decision (including net deposits as `nav_s`), regime flags before and after the last rebalance, its signal date and its portfolio weights before scaling. For an approved start with no prior rebalance, specify equal regime flags, a null last rebalance date and empty weights. If registration falls on the first session of a month, include the approved decision for the previous month's final close. Registration creates `pilot-signal-state.v1` only if absent. Day roll uses current broker `NetLiquidation` to advance HWM and OD-12 once per session before publishing the new baseline. The reconciled Flex close sets the daily loss baseline.
-
-Supply `TIINGO_API_KEY` through protected configuration. Use the `build_scaling_reader` and `plan` ports from `PilotWiring.signals(now)` together. The signal date is the previous XNYS session. Only the first session of each month uses adjusted closes, both when advancing the checkpoint and when verifying the decision for execution. Missing history or a changed decision blocks trading. The pilot uses the observed NAV and execution asks for the whole-share fallback. All targets still require pilot limit approval. Other sessions check account health and plan zero orders without fetching history or changing regime.
+Supply `TIINGO_API_KEY` through protected configuration. Use the `build_scaling_reader` and `plan` ports from `PilotWiring.signals(now)` together. The signal date is the previous XNYS session. After registration, only the first session of each month uses adjusted closes, both when advancing the checkpoint and when verifying the decision for execution. Missing history or a changed decision blocks trading. The pilot uses the observed NAV and execution asks for the whole-share fallback. All targets still require pilot limit approval. Other sessions check account health and plan zero orders without fetching history or changing regime.
 
 Supply the protected `IBKR_FLEX_TOKEN`, numeric Activity query ID `IBKR_FLEX_QUERY_ID` and a distinct numeric `IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID` to the pilot status readers. Both XML queries must cover only the pilot account. Configure execution detail, US Eastern times, execution IDs, trade dates, symbols, sides, signed quantities, prices and USD commissions for trade confirmations.
 
@@ -47,7 +45,7 @@ The first execution entry on a later trading day only reconciles and recovers. I
 
 ### Pilot services and Scheduler
 
-Use one private Cloud Run service per physical cash account, with a positive Gateway client ID and a pinned `strategy_release` in `RUNTIME_TARGET_JSON`. Each service exposes only its pilot routes. The execution and observation switches default off and accept only the exact value `true`.
+Use one private Cloud Run service per physical cash account with maximum instances set to **1**, a positive Gateway client ID and a pinned `strategy_release` in `RUNTIME_TARGET_JSON`. Each service exposes only its pilot routes. The registration, execution and observation switches default off and accept only the exact value `true`.
 
 | Setting | PAPER service | LIVE service |
 | --- | --- | --- |
@@ -57,13 +55,30 @@ Use one private Cloud Run service per physical cash account, with a positive Gat
 | `IBKR_V2_PILOT_ACCOUNT_ID` | Sole PAPER account in the group | Sole LIVE account in the group |
 | `IBKR_V2_PILOT_OIDC_AUDIENCE` | PAPER service URL | LIVE service URL |
 | `IBKR_V2_PILOT_CALLER_SUBJECTS` | PAPER Scheduler invoker's OIDC `sub` | LIVE Scheduler invoker's OIDC `sub` |
+| `IBKR_V2_PILOT_REGISTER_ENABLED` | Enable only during registration | Enable only during registration |
+| `IBKR_V2_PILOT_REGISTRATION_CANDIDATES` | `gs://<bucket>/paper-candidates/` | `gs://<bucket>/live-candidates/` |
 | `IBKR_V2_PILOT_OBSERVE_REPORTS` | `gs://<bucket>/paper-observations/` | Unset |
 | `IBKR_V2_PILOT_RECEIPTS` | `gs://<bucket>/paper-receipts/` | `gs://<bucket>/live-receipts/` |
-| `IBKR_V2_PILOT_OBSERVE_ENABLED` | Enable first | Off |
+| `IBKR_V2_PILOT_OBSERVE_ENABLED` | Enable before execution | Off |
 | `IBKR_V2_PILOT_PAPER_ENABLED` | Enable after reviewing observation | Off |
 | `IBKR_V2_PILOT_LIVE_ENABLED` | Off | Keep off until explicit Owner approval |
 
 Give only the Scheduler service account `roles/run.invoker`. For each enabled job use that identity's Google OIDC token with the destination service URL as audience, excluding the route path. Send `POST` with `Content-Type: application/json`, body `{}` and no query parameters. Set the time zone to `America/New_York` and retries to **0** for every job.
+
+### Owner registration
+
+Use a paused Scheduler job for `POST /v2-pilot-register` with the OIDC identity and empty JSON object above. Run it manually only. Keep execution switches off. Set `IBKR_V2_PILOT_REGISTER_ENABLED=true` and configure isolated, create-only candidate and receipt prefixes with trailing slashes. Keep both prefixes separate from approvals, reports, both accounts' state and legacy storage.
+
+Complete both calls in **one regular XNYS session**. Choose a fresh start with no prior rebalance. Capture on the first session of a month returns `PILOT_REGISTRATION_MONTH_START`.
+
+1. Leave `IBKR_V2_PILOT_REGISTRATION_SHA256` unset and run the paused job to capture. The response contains only the status and SHA-256 digest.
+2. Review the exact bytes under `IBKR_V2_PILOT_REGISTRATION_CANDIDATES`. Check the bound account, session, NAV, tier, HWM and OD-12 decision. Capture uses adjusted SPY closes through the previous session to set both regime flags to the same value. Inside the hysteresis band, both flags use the QPK default of `true` for a fresh start. The last rebalance date must be null and weights empty.
+3. If approved, copy those bytes unchanged to `pilot-baseline-registration.v1` under `IBKR_V2_PILOT_APPROVAL_PREFIX`. Verify the digest and pin it in `IBKR_V2_PILOT_REGISTRATION_SHA256`.
+4. Run the same paused job again to register. Check for `completed` and review the full receipt under `IBKR_V2_PILOT_RECEIPTS`. Disable the registration route and retain the digest for subsequent cycles.
+
+Registration never places orders. An existing baseline returns HTTP 409 `already_registered` without changing state. If initialization was interrupted, preserve the objects for Owner review.
+
+### Recurring pilot jobs
 
 | Job | Service and path | Monday through Friday, ET | Cron |
 | --- | --- | --- | --- |
