@@ -12,11 +12,11 @@ from google.cloud import storage
 from google.oauth2 import id_token
 from quant_platform_kit.ibkr.connection import connect_ib
 
-from ..entrypoints.v2_pilot_observe import run_pilot_observe
-from .v2_paper_execute_route import PAPER_PORTS, _utc_now
-from .v2_pilot_observe import build_observe_runtime
-from .v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
-from .v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
+from .v2_pilot_observe import run_pilot_observe
+from ..application.v2_paper_execute_route import PAPER_PORTS, _utc_now
+from ..application.v2_pilot_observe import build_observe_runtime
+from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
+from ..application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 
 
 def _enabled(main) -> bool:

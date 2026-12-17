@@ -392,7 +392,7 @@ class _InteractiveBrokersMainFacade(types.ModuleType):
 sys.modules[__name__].__class__ = _InteractiveBrokersMainFacade
 
 if os.environ.get("IBKR_V2_PILOT_OBSERVE_ENABLED") == "true":
-    from interactive_brokers_platform.application.v2_pilot_observe_route import register_observe_route
+    from interactive_brokers_platform.entrypoints.v2_pilot_observe_route import register_observe_route
 
     register_observe_route(sys.modules[__name__])
 

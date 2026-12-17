@@ -12,7 +12,8 @@ import pandas_market_calendars
 import pytest
 from quant_platform_kit.ibkr import connection
 
-from interactive_brokers_platform.application import v2_pilot_observe_route as route, v2_pilot_quotes
+from interactive_brokers_platform.application import v2_pilot_quotes
+from interactive_brokers_platform.entrypoints import v2_pilot_observe_route as route
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from tests.test_v2_paper_execute_route import _env, _group, _target
 from tests.test_v2_pilot_config import ACCOUNT, NOW
