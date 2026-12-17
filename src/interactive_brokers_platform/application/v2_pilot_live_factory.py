@@ -43,7 +43,7 @@ from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt,
 from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_pending
 from .v2_pilot_status import session_state
 from .v2_pilot_settlement import _grant_gate, _lock_reasons, _reconcile_pilot_orders, _release_refused
-from .v2_pilot_market import read_pilot_market
+from .v2_pilot_market import PLACEMENT_CLOSED, read_pilot_market
 from .v2_pilot_quotes import contract_pin, qualify_pinned
 from .v2_pilot_rehearsal import (
     PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotOrderResult, PilotReconciliation,
@@ -351,7 +351,7 @@ class _PilotCycle:
                 raise
         return result
 
-    def _requote(self, signal_date: date) -> PilotCycleResult | None:
+    def _cancel_open(self, signal_date: date) -> PilotCycleResult | None:
         state = self.risk.read_state()
         if len(state.pending) != 1 or _lock_reasons(state):
             return None
@@ -359,13 +359,15 @@ class _PilotCycle:
         aid, order = item.attempt_id, item.order
         if aid is None or order.trade_date != self.day:
             return None
-        if self.settlement._read(aid, CANCEL_REQUEST) is not None:
-            return PilotCycleResult("completed", (), self._evidence(("PILOT_REQUOTE_PENDING",)))
-        ack = self.settlement._read(aid, "pilot_ack")
-        if not ack or not ack.get("acknowledged_at"):
-            return None
-        if self.r.now() - datetime.fromisoformat(ack["acknowledged_at"]) <= timedelta(seconds=300):
-            return None
+        request = self.settlement._read(aid, CANCEL_REQUEST)
+        if request is not None:
+            return self._cancel_pending(request)
+        if not self.market.placement_closed(self.r.now()):
+            ack = self.settlement._read(aid, "pilot_ack")
+            if not ack or not ack.get("acknowledged_at"):
+                return None
+            if self.r.now() - datetime.fromisoformat(ack["acknowledged_at"]) <= timedelta(seconds=300):
+                return None
         key = f"{self._marker_prefix(signal_date)}/{order.symbol}"
         if not ordinary_child(self.risk.session, key, item):
             return None
@@ -396,25 +398,36 @@ class _PilotCycle:
             raise SessionGuardRejected("CENTRAL_HALT_EVALUATION_FAILED") from None
         _require(not halt.halted, f"CENTRAL_HALT:{halt.reason}")
 
+    def _cancel_pending(self, request) -> PilotCycleResult:
+        alerts = () if request.get("end_of_day") else ("PILOT_REQUOTE_PENDING",)
+        return PilotCycleResult("completed", (), self._evidence(alerts))
+
     def _request_cancel(self, order, aid: str, symbol: str, key: str) -> PilotCycleResult:
-        request = {"symbol": symbol, "trade_date": self.day.isoformat()}
-        if sum(row[CANCEL_REQUEST] == request for row in self.settlement.records()) >= 3:
+        request: dict[str, object] = {"symbol": symbol, "trade_date": self.day.isoformat()}
+        if (not self.market.placement_closed(self.r.now())
+                and sum(row[CANCEL_REQUEST] == request for row in self.settlement.records()) >= 3):
             self.risk.session.require_writer_authority()
             self.store.claim_marker(f"{key}/requote-limit")
             reasons = ("PILOT_REQUOTE_LIMIT",)
             return PilotCycleResult("blocked", reasons, self._evidence(reasons))
         self._check_cancel_stops()
+        now, close = self.r.now(), self.market.market_close
+        assert close is not None
+        _require(now < close, "FUSE_SESSION_BLOCKED")
+        if self.market.placement_closed(now):
+            request["end_of_day"] = True
         if self.settlement._create(aid, CANCEL_REQUEST, request) is True:
+            _require(self.r.now() < close, "FUSE_SESSION_BLOCKED")
             self.cancel_attempted = True
             if self.r.ib.cancelOrder(order) is None:
                 return PilotCycleResult("unknown", (_REVIEW,), None)
-        return PilotCycleResult("completed", (), self._evidence(("PILOT_REQUOTE_PENDING",)))
+        return self._cancel_pending(request)
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
         r = self.r
         filled_intent = self._observe()
         if self.reconciliation.orders == "open":
-            if result := self._requote(signal_date):
+            if result := self._cancel_open(signal_date):
                 return result
             _require(self.reconciliation.fills != "unresolved", _REVIEW)
         settled = self.reconciliation.orders == "settled"
@@ -482,6 +495,8 @@ class _PilotCycle:
         else:
             order = replace(order, metadata={**order.metadata, "pilot_child_seq": self.child.seq})
         order = self._prepare(order)
+        if self.market.placement_closed(r.now()):
+            return PilotCycleResult("completed", (), self._evidence((PLACEMENT_CLOSED,)))
         self._claim(signal_date, f"{prefix}/{order.symbol}", order)
         return self._dispatch(order) or PilotCycleResult("completed", (), self._evidence(()))
 

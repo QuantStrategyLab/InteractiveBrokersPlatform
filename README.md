@@ -84,9 +84,11 @@ Registration never places orders. An existing baseline returns HTTP 409 `already
 | --- | --- | --- | --- |
 | FUSE | Each service at `/v2-pilot-fuse` | Every 5 minutes from 09:00 through 16:59 | `*/5 9-16 * * 1-5` |
 | Observe | PAPER at `/v2-pilot-observe` | 09:45 | `45 9 * * 1-5` |
-| Roll, settle or execute | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | Every 5 minutes from 10:00 through 11:55 | `*/5 10-11 * * 1-5` |
+| Roll, settle or execute | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | Every 5 minutes from 10:00 through 15:55 | `*/5 10-15 * * 1-5` |
 
 Schedule one execution job per service. The first call rolls a prior-session baseline forward and returns. Each later call can place one order or request one cancellation. A call that releases a reservation may continue to order selection only if the journal proves a complete fill of today's order for the same signal, allocation and profile. All other releases end the call. Set the approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` to at least 420 seconds to cover the five-minute cadence plus Scheduler and connection delays. Overlapping calls return HTTP 409.
+
+New placements and re-quotes stop 30 minutes before the XNYS calendar close. On a regular day the cutoff is 15:30 ET and the last scheduled placement opportunity is 15:25. On a half day with a 13:00 close the cutoff is 12:30 ET and the last opportunity is 12:25. Calls continue to observe and settle through 15:55 or 12:55 respectively. Calls outside the session skip.
 
 On both PAPER and LIVE, the account's first order must be a BUY. The pilot claims a one-share smoke order for the selected symbol at the ordinary ask limit. All checks and limits apply. Only the dispatching call records `smoke: true` in protected evidence. Once the journal confirms a terminal one-share fill for the claimed intent, the pilot recalculates the ordinary remainder from current holdings and frozen weights. It can submit that remainder in the call that settles the smoke order. The smoke claim persists across trading days.
 
@@ -94,12 +96,15 @@ The pilot splits each ordinary order into at most 20 children per symbol for the
 
 Before allocating cash, the pilot takes the smallest of the current whole-share delta from frozen weights, the unused part of the frozen share count and the shares that fit the approved order limit. Buys use the limit price. Sells use the higher of the limit and the ask. Working orders still consume cash and shares. The pilot checks the quantity and the rounded notional bound again before placement.
 
-An ordinary child with shares still open becomes eligible for a re-quote more than 300 seconds after broker acknowledgement. Partial fills do not restart the clock. The pilot skips smoke orders and older receipts without an acknowledgement time. It checks the working order identity and risk locks before recording and sending a cancellation request once.
+Before the cutoff, an ordinary child with shares still open becomes eligible for a re-quote more than 300 seconds after broker acknowledgement. Partial fills do not restart the clock. The pilot skips smoke orders and older receipts without an acknowledgement time. It checks the working order identity and risk locks before recording and sending a cancellation request once.
 
-The next child requires a complete fill or a broker-confirmed cancellation requested by the pilot. Both require journal proof matching the allocation intent and sequence-specific order digest. The cancellation settlement ends the call. A later call uses a fresh price and subtracts all filled shares from the frozen total. An external cancellation, rejection or unproven terminal outcome prevents further children for that symbol. A `completed` receipt covers one call and can leave more orders for later calls.
+From the cutoff until the close, the pilot requests cancellation of a verified working ordinary child once, regardless of age. The same identity and stop checks apply. An existing request prevents a second send. This end-of-day cancellation is separate from the re-quote limit and ends the symbol for the day. The pilot leaves a working smoke order for Owner review. Only a later call with independent broker proof can settle the cancellation. A reservation still pending at the next day's roll requires Owner review.
 
-- `PILOT_REQUOTE_PENDING` in protected evidence alerts means the pilot recorded a cancellation request. The reservation stays in place until independent broker evidence proves the terminal outcome.
-- `PILOT_REQUOTE_LIMIT` requires Owner review. The pilot allows three cancellation requests per symbol per trading day. On the fourth opportunity it leaves the working order in place.
+The next child requires a complete fill or a broker-confirmed cancellation requested for a re-quote. Both require journal proof matching the allocation intent and sequence-specific order digest. The cancellation settlement ends the call. A later call within the placement window uses a fresh price and subtracts all filled shares from the frozen total. An external cancellation, rejection or unproven terminal outcome prevents further children for that symbol. A `completed` receipt covers one call and can leave more orders for later calls.
+
+- `PILOT_PLACEMENT_WINDOW_CLOSED` in protected evidence alerts means the cutoff prevented an otherwise eligible placement.
+- `PILOT_REQUOTE_PENDING` in protected evidence alerts means the pilot recorded a cancellation request for a re-quote. The reservation stays in place until independent broker evidence proves the terminal outcome.
+- `PILOT_REQUOTE_LIMIT` requires Owner review. The pilot allows three re-quote requests per symbol per trading day. On the fourth opportunity it leaves the working order in place until a fill or end-of-day cleanup.
 - `PILOT_CHILD_LIMIT` in protected evidence alerts means the symbol reached its 20th ordinary claim. Other eligible symbols can still proceed.
 - `PILOT_WORKING_ORDER_OPEN` blocks a new submission while a previous order is working.
 - `PILOT_EXECUTION_CLAIM_DENIED` means the pilot could not claim ownership or the selected execution marker.
