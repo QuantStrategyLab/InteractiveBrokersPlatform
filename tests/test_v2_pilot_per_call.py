@@ -51,12 +51,12 @@ def _call(pilot, submissions, *, smoke=False, settled=False):
     return receipt.evidence
 
 
-def _fill_buy(pilot):
+def _fill_buy(pilot, quantity=None):
     ib = pilot.ib
     contract, order = ib.writes[-1]
     assert order.action == "BUY"
-    for _ in range(order.totalQuantity):
-        row = fill(f"fill-{len(ib.executions)}", fee=0)
+    for _ in range(order.totalQuantity if quantity is None else quantity):
+        row = fill(f"fill-{len(ib.executions)}", price=order.lmtPrice, fee=0)
         row.contract = contract
         ex = row.execution
         ex.acctNumber, ex.orderRef, ex.permId, ex.orderId = order.account, order.orderRef, order.permId, order.orderId
@@ -64,8 +64,8 @@ def _fill_buy(pilot):
     ib.active = []
     held = sum(row.contract.symbol == contract.symbol for row in ib.executions)
     ib.positions = [p for p in ib.positions if p.contract.symbol != contract.symbol]
-    ib.positions.append(Position(order.account, contract, held, 50))
-    cash = 1000 - 50 * len(ib.executions)
+    ib.positions.append(Position(order.account, contract, held, order.lmtPrice))
+    cash = 1000 - sum(Decimal(str(row.execution.price)) for row in ib.executions)
     ib.values["TotalCashValue"].value = str(cash)
     ib.values["SettledCash"].value = str(cash - 10)
 
@@ -347,8 +347,8 @@ def test_marker_scan_stops_at_first_unclaimed_symbol(monkeypatch):
 
     pilot = _three_symbols(monkeypatch)
     keys = []
-    has = factory.PilotJournalStore.has_marker
-    monkeypatch.setattr(factory.PilotJournalStore, "has_marker", lambda self, key: keys.append(key) or has(self, key))
+    read = factory.PilotJournalStore.read_marker
+    monkeypatch.setattr(factory.PilotJournalStore, "read_marker", lambda self, key: keys.append(key) or read(self, key))
     _call(pilot, 1, smoke=True)
     assert [key for key in keys if key.endswith("/1")] == [key for key in keys if key.endswith("/GLDM/1")]
     assert len([key for key in keys if key.endswith("/1")]) == 1

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 from types import MappingProxyType
@@ -25,6 +25,7 @@ from quant_platform_kit.risk.pilot_execution_limits import (
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from .v2_pilot_children import ChildLookup, PilotChild
 from .v2_pilot_facts import PilotSnapshot
 from .v2_pilot_runtime import PilotPlan
 
@@ -175,7 +176,7 @@ def _buy_budget(snapshot: PilotSnapshot, limits: PilotExecutionLimits) -> Decima
 
 def _orders(
     snapshot: PilotSnapshot, limits: PilotExecutionLimits, targets: Mapping[str, Decimal],
-    table: Mapping[str, str], claimed: Callable[[str], bool] | None,
+    table: Mapping[str, str], lookup: ChildLookup | None,
 ) -> tuple[OrderIntent, ...]:
     exposure = snapshot.risk.exposure
     symbols = targets.keys() | exposure.holdings.keys() | {item.symbol for item in exposure.working}
@@ -194,12 +195,27 @@ def _orders(
             deltas.append(order)
 
     deltas.sort(key=lambda item: item.side == "buy")
-    if claimed is None:
-        return tuple(_budget_orders(snapshot, limits, deltas))
-    # Only read through the first affordable, unclaimed order for this execution.
-    candidates = (order for order in deltas if not claimed(order.symbol))
-    first = next(_budget_orders(snapshot, limits, candidates), None)
+    candidates = _children(deltas, targets, exposure, limits, lookup)
+    affordable = _budget_orders(snapshot, limits, candidates)
+    if lookup is None:
+        return tuple(affordable)
+    first = next(affordable, None)
     return (first,) if first is not None else ()
+
+
+def _children(
+    deltas: Iterable[OrderIntent], targets: Mapping[str, Decimal], exposure: PilotExposureFacts,
+    limits: PilotExecutionLimits, lookup: ChildLookup | None,
+) -> Iterator[OrderIntent]:
+    for order in deltas:
+        child = lookup(order.symbol, order.side, targets) if lookup else PilotChild()
+        if child is None:
+            continue
+        ask = exposure.quotes[order.symbol].ask
+        assert ask is not None
+        size = child.size(order, Decimal(order.quantity), ask, limits.max_order_notional_usd)
+        if size > 0:
+            yield replace(order, quantity=size)
 
 
 def _budget_orders(
@@ -208,8 +224,7 @@ def _budget_orders(
     exposure = snapshot.risk.exposure
     budget = _buy_budget(snapshot, limits)
     for order in candidates:
-        # Never spend sale proceeds or clip an order to fit. The live factory
-        # requires the entire remaining delta, including on its final recheck.
+        # Never spend sale proceeds or shrink a child to fit the cash budget.
         if order.side == "buy":
             cost = order_notional_bound(order, quote=exposure.quotes[order.symbol])
             if cost > budget:
@@ -225,7 +240,7 @@ def build_pilot_planner(
     """Bind the adapter table to the cycle's verified limits before reading signals."""
     def plan(
         signal_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
-        scaling: CapitalScalingDecision, claimed: Callable[[str], bool] | None = None,
+        scaling: CapitalScalingDecision, lookup: ChildLookup | None = None,
     ) -> PilotPlan:
         if limits.substitution_digest == SUBSTITUTION_DIGEST:
             table = _TABLE
@@ -255,7 +270,7 @@ def build_pilot_planner(
         )
         if not decision.allowed:
             return PilotPlan(frozen, targets, False, decision.reasons, ())
-        orders = _orders(snapshot, limits, targets, table, claimed)
+        orders = _orders(snapshot, limits, targets, table, lookup)
         return PilotPlan(frozen, targets, True, (), orders)
 
     return plan
