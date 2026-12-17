@@ -71,7 +71,7 @@ Give only the Scheduler service account `roles/run.invoker`. For each enabled jo
 | Observe | PAPER at `/v2-pilot-observe` | 09:45 | `45 9 * * 1-5` |
 | Roll, settle or execute | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | Every 5 minutes from 10:00 through 11:55 | `*/5 10-11 * * 1-5` |
 
-Schedule one execution job per service. The first call rolls a prior-session baseline forward and returns. Later calls can place at most one order each. A call that releases a reservation may continue to order selection only if the journal proves a complete fill of today's order for the same signal, allocation and profile. All other releases end the call. Set the approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` to at least 420 seconds to cover the five-minute cadence plus Scheduler and connection delays. Overlapping calls return HTTP 409.
+Schedule one execution job per service. The first call rolls a prior-session baseline forward and returns. Each later call can place one order or request one cancellation. A call that releases a reservation may continue to order selection only if the journal proves a complete fill of today's order for the same signal, allocation and profile. All other releases end the call. Set the approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` to at least 420 seconds to cover the five-minute cadence plus Scheduler and connection delays. Overlapping calls return HTTP 409.
 
 On both PAPER and LIVE, the account's first order must be a BUY. The pilot claims a one-share smoke order for the selected symbol at the ordinary ask limit. All checks and limits apply. Only the dispatching call records `smoke: true` in protected evidence. Once the journal confirms a terminal one-share fill for the claimed intent, the pilot recalculates the ordinary remainder from current holdings and frozen weights. It can submit that remainder in the call that settles the smoke order. The smoke claim persists across trading days.
 
@@ -79,13 +79,17 @@ The pilot splits each ordinary order into at most 20 children per symbol for the
 
 Before allocating cash, the pilot takes the smallest of the current whole-share delta from frozen weights, the unused part of the frozen share count and the shares that fit the approved order limit. Buys use the limit price. Sells use the higher of the limit and the ask. Working orders still consume cash and shares. The pilot checks the quantity and the rounded notional bound again before placement.
 
-Only a complete journal fill matching the previous child's allocation intent and sequence-specific order digest permits the next child. A cancellation, rejection, partial terminal fill or missing proof ends that symbol for the day. A `completed` receipt covers one call and can leave more orders for later calls.
+An ordinary child with shares still open becomes eligible for a re-quote more than 300 seconds after broker acknowledgement. Partial fills do not restart the clock. The pilot skips smoke orders and older receipts without an acknowledgement time. It checks the working order identity and risk locks before recording and sending a cancellation request once.
 
+The next child requires a complete fill or a broker-confirmed cancellation requested by the pilot. Both require journal proof matching the allocation intent and sequence-specific order digest. The cancellation settlement ends the call. A later call uses a fresh price and subtracts all filled shares from the frozen total. An external cancellation, rejection or unproven terminal outcome prevents further children for that symbol. A `completed` receipt covers one call and can leave more orders for later calls.
+
+- `PILOT_REQUOTE_PENDING` in protected evidence alerts means the pilot recorded a cancellation request. The reservation stays in place until independent broker evidence proves the terminal outcome.
+- `PILOT_REQUOTE_LIMIT` requires Owner review. The pilot allows three cancellation requests per symbol per trading day. On the fourth opportunity it leaves the working order in place.
 - `PILOT_CHILD_LIMIT` in protected evidence alerts means the symbol reached its 20th ordinary claim. Other eligible symbols can still proceed.
 - `PILOT_WORKING_ORDER_OPEN` blocks a new submission while a previous order is working.
 - `PILOT_EXECUTION_CLAIM_DENIED` means the pilot could not claim ownership or the selected execution marker.
 - `PILOT_SMOKE_REVIEW` requires Owner review if the first order would sell, the smoke claim cannot be verified or the journal lacks proof of the fill after reconciliation. Preserve the claim. The pilot never resends the smoke order.
-- `PILOT_BROKER_ORDER_TERMINAL` reports a broker cancellation or rejection. An uncertain submission returns `unknown` with `PILOT_RECONCILIATION_REQUIRED`. Reconcile the broker and journal before proceeding.
+- `PILOT_BROKER_ORDER_TERMINAL` reports a broker cancellation or rejection. An uncertain submission or cancellation returns `unknown` with `PILOT_RECONCILIATION_REQUIRED`. Reconcile the broker and journal before proceeding.
 
 Enable observation first and review the protected report before enabling PAPER execution. Leave LIVE execution and its execution job off until the Owner approves. Each enabled execution route requires its own create-only receipt prefix with a trailing slash. Keep it separate from approvals, both accounts' state and any configured report prefix, even when observation is off.
 

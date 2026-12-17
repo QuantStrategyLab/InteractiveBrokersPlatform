@@ -114,6 +114,7 @@ class TradingIB(FakeIB):
             row.account = account
         self.archive = None
         self.writes = []
+        self.cancels = []
         self.on_qualify = lambda: None
 
     def reqExecutions(self, request):
@@ -144,6 +145,10 @@ class TradingIB(FakeIB):
         order.clientId = self.client.clientId
         order.orderId = 7
         return SimpleNamespace(order=order, orderStatus=SimpleNamespace(status="Submitted", filled=0))
+
+    def cancelOrder(self, order):
+        self.cancels.append(order)
+        return next(t for t in self.active if t.order is order)
 
     def reqCompletedOrders(self, apiOnly):
         assert not apiOnly and self.RaiseRequestErrors
