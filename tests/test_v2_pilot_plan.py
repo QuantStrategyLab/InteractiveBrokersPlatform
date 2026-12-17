@@ -295,7 +295,7 @@ def test_factory_uses_one_scaling_reader_for_plan_guard_and_final(monkeypatch):
         readers.append(read)
         return read
 
-    def plan(day, snapshot, limits, scaling):
+    def plan(day, snapshot, limits, scaling, claimed):
         seen.append(scaling)
         return harness.plan
 
@@ -318,3 +318,24 @@ def test_factory_uses_one_scaling_reader_for_plan_guard_and_final(monkeypatch):
     assert len(readers) == state.call_count == 2 and readers[1] is not readers[0]
     assert harness.run().reasons == ("PILOT_RECONCILIATION_REQUIRED",)
     assert len(readers) == state.call_count == 2
+
+
+@pytest.mark.parametrize("settled, count", [("144", 1), ("143.99", 0)])
+def test_claimed_working_buy_still_costs_cash_and_a_fee(settled, count):
+    weights = {"QQQ": 0.1, "SHY": 0.1}
+    snapshot = _snapshot(working=(_working("buy", 2),), settled=settled)
+    planner = build_pilot_planner(lambda *_: V2Weights(weights, weights, True, ()))
+    plan = planner(DAY, snapshot, LIMITS, SCALING, lambda symbol: symbol == "QNDX")
+    assert plan.targets == plan.frozen_targets == {"QNDX": D("0.1"), "SHY": D("0.1")}
+    assert [order.symbol for order in plan.orders] == ["SHY"] * count
+
+
+def test_claim_cannot_hide_an_invalid_target_or_working_order():
+    weights = {"QQQ": 0.1}
+    claimed = Mock(return_value=True)
+    invalid = build_pilot_planner(lambda *_: V2Weights({"QQQ": 0.05}, weights, True, ()))
+    assert invalid(DAY, _snapshot(), LIMITS, SCALING, claimed).reason_codes == ("PILOT_TARGET_LIMIT",)
+    claimed.assert_not_called()
+    planner = build_pilot_planner(lambda *_: V2Weights(weights, weights, True, ()))
+    with pytest.raises(PilotLimitError, match="TARGET_MISMATCH"):
+        planner(DAY, _snapshot(working=(_working("sell", 1),)), LIMITS, SCALING, claimed)

@@ -256,6 +256,7 @@ def test_orphan_recovery_requires_no_grant_and_no_broker_order(live, monkeypatch
         return
     # Releasing the abandoned reservation is settle-only: no order and no grant in that cycle.
     assert receipt.status == "completed", receipt.reasons
+    assert receipt.evidence.reconciliation.orders == "settled"
     assert not live.risk.read_state().pending and not live.ib.writes
     live.ib.now += timedelta(seconds=1)
     receipt = live.run()

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED
 from quant_platform_kit.common.pilot_reservations import (
-    PilotOrderEvidence, PilotRecovery, PilotReservationGuard, PilotRiskFacts, PilotUnknownResolution,
+    PilotOrderEvidence, PilotOrderReservation, PilotRecovery, PilotReservationGuard, PilotRiskFacts, PilotUnknownResolution,
     blocking, reducing_sell,
 )
 
@@ -54,7 +54,7 @@ def _lock_reasons(state) -> tuple[str, ...]:
 def _grant_gate(
     guard: PilotReservationGuard, *, released: bool, orders: str | None, order, facts: PilotRiskFacts,
 ) -> None:
-    """Checked at the one place a grant is requested: nothing released this cycle, nothing open, no lock.
+    """Checked at the one place a grant is requested: no settle-only release, open order or lock.
 
     Only a sell that QPK classifies as reducing ignores the two loss locks; every other reason still refuses.
     """
@@ -95,13 +95,8 @@ def _run(guard: PilotReservationGuard, facts: PilotRiskFacts, step: _Step) -> tu
     return ()
 
 
-def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAttempts) -> bool:
-    """The single release choke point. Returns True when this cycle released a reservation.
-
-    At most one attempt exists. A waiting or unproven attempt, or any lock, stop, block or review in a read
-    taken immediately before the one QPK call, means nothing is advanced or released. A cycle that returns True
-    is settle-only: the caller issues no grant and places no order.
-    """
+def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAttempts) -> str | None:
+    """The single release point. Return the sole reservation ID only after the pending set clears."""
     if plan.waiting:
         # Normal waiting is not a review stop; the observation keeps the gap closed.
         raise PilotCapRejected(*_locks(guard, plan), _REVIEW)
@@ -119,15 +114,15 @@ def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAtt
         # The reservation stays; the breach above is already latched and the next cycle decides again.
         raise PilotCapRejected(_REVIEW) from exc
     if step is None:
-        return False
-    start = len(guard.read_state().pending)
+        return None
+    start = guard.read_state().pending
     reasons = _run(guard, plan.facts, step)
     pending = guard.read_state().pending
     for attempt_id in plan.bound - {p.attempt_id for p in pending}:
         owners.pop(attempt_id, None)
     if reasons := blocking(reasons, True):
         raise PilotCapRejected(*reasons)
-    return len(pending) < start
+    return start[0].reservation_id if len(start) == 1 and not pending else None
 
 
 def _bound_plan(scan: _Scan) -> _Plan:
@@ -166,19 +161,38 @@ def _unbound_cycle(guard: PilotReservationGuard, facts: PilotRiskFacts, keys: Or
             raise PilotCapRejected(*reasons)
     if abandoned and guard.read_state().pending:
         return PilotReconciliation(orders="unresolved")
-    # Releasing an abandoned reservation is settle-only, like any other release.
+    # Abandoned reservations have no bound fill proof.
     return PilotReconciliation(orders="settled" if abandoned else "matched", fills="matched")
+
+
+def _filled_intent(
+    guard: PilotReservationGuard, item: PilotOrderReservation, released_id: str, facts: PilotRiskFacts,
+) -> str | None:
+    """Only the attempt bound before settlement can prove a complete fill."""
+    if item.reservation_id != released_id or item.order.trade_date != facts.exposure.trade_date:
+        return None
+    session = guard.session
+    attempt = session.read_state()["attempts"].get(item.attempt_id)
+    if not attempt or attempt["certainty"] != "TERMINAL":
+        return None
+    if (attempt["attempt_id"] == item.attempt_id
+            and attempt["owner_id"] == session.owner_id and attempt["profile"] == session.profile
+            and attempt["intent_id"] == item.intent_id and attempt["order_sha256"] == item.order_sha256
+            and attempt["observation"]["status"] == "Filled"
+            and attempt["filled_quantity"] == attempt["quantity"] == item.order.quantity):
+        return item.intent_id
+    return None
 
 
 def _reconcile_pilot_orders(
     guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, book: _OrderBook,
-) -> PilotReconciliation:
+) -> tuple[PilotReconciliation, str | None]:
     scan = _scan_pending(guard, facts, owners, book)
     if not scan.bound:
-        return _unbound_cycle(guard, scan.facts, book.keys)
-    released = _settle_cycle(guard, _bound_plan(scan), owners)
+        return _unbound_cycle(guard, scan.facts, book.keys), None
+    [item] = scan.bound.values()
+    released_id = _settle_cycle(guard, _bound_plan(scan), owners)
     result = PilotReconciliation(orders="matched", fills="matched")
-    # A cycle that released a reservation only settles. An order still open blocks any new submission.
-    if released:
-        return replace(result, orders="settled")
-    return replace(result, orders="open") if guard.read_state().pending else result
+    if released_id is not None:
+        return replace(result, orders="settled"), _filled_intent(guard, item, released_id, facts)
+    return (replace(result, orders="open") if guard.read_state().pending else result), None

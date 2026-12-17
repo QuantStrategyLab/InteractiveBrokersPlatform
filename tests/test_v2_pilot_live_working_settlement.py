@@ -100,6 +100,7 @@ def test_partial_fill_then_cancel_settles_fill_and_releases_remainder(live, rest
     _terminal_book(live, item, 1)
     receipt = live.run()
     assert receipt.status == "completed", receipt.reasons
+    assert receipt.evidence.reconciliation.orders == "settled"
     state = live.risk.read_state()
     assert not state.pending and not state.review_required and state.filled_turnover_usd == 50
     assert [f.execution_id for f in state.fills] == ["fill-0"]
