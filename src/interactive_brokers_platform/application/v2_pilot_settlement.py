@@ -186,6 +186,11 @@ def _reconcile_pilot_orders(
     if not scan.bound:
         return _unbound_cycle(guard, scan.facts, book.keys), None
     [item] = scan.bound.values()
+    if scan.advances and item.attempt_id not in owners:
+        # A new connection cannot journal a partial fill. Observe losses and retain the entire reservation.
+        if locks := _locks(guard, _Plan(scan.facts, None)):
+            raise PilotCapRejected(*locks, _REVIEW)
+        return PilotReconciliation(orders="open", fills="unresolved"), None
     released_id = _settle_cycle(guard, _bound_plan(scan), owners)
     result = PilotReconciliation(orders="matched", fills="matched")
     if released_id is not None:

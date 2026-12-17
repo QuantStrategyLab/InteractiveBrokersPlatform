@@ -23,6 +23,7 @@ from quant_platform_kit.common.runtime_control_client import (
 )
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardedExecutionPort, SessionGuardRejected
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
+from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.fuse_readback_store import (
     PilotFuseEvidence, PilotFuseRejected, load_pilot_fuse_readback,
 )
@@ -33,15 +34,15 @@ from .order_settlement import SettlementStore
 from . import v2_pilot_baseline as baselines
 from .v2_pilot_day_roll import prepare_day
 from .v2_pilot_bound_guard import _BoundGuard
-from .v2_pilot_children import CHILD_LIMIT, MAX_CHILDREN, ChildLookup, PilotChild, next_child
+from .v2_pilot_children import CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ChildLookup, PilotChild, next_child, ordinary_child
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
 from .v2_pilot_live_orders import check_order, final_check, submit_reserved
-from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt
+from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt, _identity
 from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_pending
 from .v2_pilot_status import session_state
-from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
+from .v2_pilot_settlement import _grant_gate, _lock_reasons, _reconcile_pilot_orders, _release_refused
 from .v2_pilot_market import read_pilot_market
 from .v2_pilot_quotes import contract_pin, qualify_pinned
 from .v2_pilot_rehearsal import (
@@ -90,6 +91,10 @@ class _PilotSettlementStore(SettlementStore):
     """The IB receipts are outside QPK's journal write checks."""
     session: PilotSession | None = None
 
+    def _apply_events(self, record, event):
+        super()._apply_events(record, event)
+        record[CANCEL_REQUEST] = event.get(CANCEL_REQUEST)
+
     def _create(self, attempt, suffix, data):
         if self.session is None:
             raise SessionGuardRejected("PILOT_RUN_LEASE_REQUIRED")
@@ -115,6 +120,7 @@ class _PilotCycle:
         self.checked_at: datetime | None = None
         self.planned = 0
         self.submitted = 0
+        self.cancel_attempted = False
         self.child_alerts: set[str] = set()
         self.smoke_order: OrderIntent | None = None
         self.acknowledged_ids: frozenset[str] = frozenset()
@@ -335,14 +341,79 @@ class _PilotCycle:
             with r.open_quotes(self.limits) as self.read_quote:
                 result = self._execute(signal_date)
         except Exception:
+            if self.cancel_attempted:
+                return PilotCycleResult("unknown", (_REVIEW,), None)
             # A disconnect can also break cancellation after an unknown submission.
             if result is None or result.status != "unknown":
                 raise
         return result
 
+    def _requote(self, signal_date: date) -> PilotCycleResult | None:
+        state = self.risk.read_state()
+        if len(state.pending) != 1 or _lock_reasons(state):
+            return None
+        [item] = state.pending
+        aid, order = item.attempt_id, item.order
+        if aid is None or order.trade_date != self.day:
+            return None
+        if self.settlement._read(aid, CANCEL_REQUEST) is not None:
+            return PilotCycleResult("completed", (), self._evidence(("PILOT_REQUOTE_PENDING",)))
+        ack = self.settlement._read(aid, "pilot_ack")
+        if not ack or not ack.get("acknowledged_at"):
+            return None
+        if self.r.now() - datetime.fromisoformat(ack["acknowledged_at"]) <= timedelta(seconds=300):
+            return None
+        key = f"{self._marker_prefix(signal_date)}/{order.symbol}"
+        if not ordinary_child(self.risk.session, key, item):
+            return None
+        return self._cancel_working(item, key)
+
+    def _cancel_working(self, item, key: str) -> PilotCycleResult | None:
+        aid, order = item.attempt_id, item.order
+        for trade in self.book.open_trades:
+            perm, client, number, ref = _identity(trade.order)
+            if (trade.order.account == self.config.account_id and client == self.r.ib.client.clientId
+                    and ref == aid and self.book.keys.get((perm, client, number)) == order.order_key
+                    and trade.orderStatus.status in _WORKING and trade.orderStatus.remaining > 0):
+                return self._request_cancel(trade.order, aid, order.symbol, key)
+        return None
+
+    def _check_cancel_stops(self) -> None:
+        self.control()
+        r = self.r
+        try:
+            marker = r.read_halt()
+        except Exception:
+            raise SessionGuardRejected("CENTRAL_HALT_LOAD_FAILED") from None
+        try:
+            halt = evaluate_central_halt(
+                marker, now=r.now(), max_age=r.guard.halt_max_age, clock_skew=r.guard.halt_clock_skew,
+            )
+        except Exception:
+            raise SessionGuardRejected("CENTRAL_HALT_EVALUATION_FAILED") from None
+        _require(not halt.halted, f"CENTRAL_HALT:{halt.reason}")
+
+    def _request_cancel(self, order, aid: str, symbol: str, key: str) -> PilotCycleResult:
+        request = {"symbol": symbol, "trade_date": self.day.isoformat()}
+        if sum(row[CANCEL_REQUEST] == request for row in self.settlement.records()) >= 3:
+            self.risk.session.require_writer_authority()
+            self.store.claim_marker(f"{key}/requote-limit")
+            reasons = ("PILOT_REQUOTE_LIMIT",)
+            return PilotCycleResult("blocked", reasons, self._evidence(reasons))
+        self._check_cancel_stops()
+        if self.settlement._create(aid, CANCEL_REQUEST, request) is True:
+            self.cancel_attempted = True
+            if self.r.ib.cancelOrder(order) is None:
+                return PilotCycleResult("unknown", (_REVIEW,), None)
+        return PilotCycleResult("completed", (), self._evidence(("PILOT_REQUOTE_PENDING",)))
+
     def _execute(self, signal_date: date) -> PilotCycleResult:
         r = self.r
         filled_intent = self._observe()
+        if self.reconciliation.orders == "open":
+            if result := self._requote(signal_date):
+                return result
+            _require(self.reconciliation.fills != "unresolved", _REVIEW)
         settled = self.reconciliation.orders == "settled"
         if settled and filled_intent is None:
             return PilotCycleResult("completed", (), self._evidence(()))
@@ -354,7 +425,7 @@ class _PilotCycle:
 
         @cache
         def child(symbol: str, side: str, intent: str) -> PilotChild | None:
-            return next_child(self.risk.session, f"{prefix}/{symbol}", symbol, side, intent, self.child_alerts)
+            return next_child(self.risk.session, f"{prefix}/{symbol}", symbol, side, intent, self.child_alerts, self.settlement)
 
         def lookup(symbol: str, side: str, targets: Mapping[str, Decimal]) -> PilotChild | None:
             return child(symbol, side, self._intent(signal_date, targets))

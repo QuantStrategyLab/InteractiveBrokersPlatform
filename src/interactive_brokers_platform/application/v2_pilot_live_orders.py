@@ -164,9 +164,11 @@ def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
         broker_order.orderRef = attempt_id
         cycle.submitted += 1
         trade = None
+        acknowledged_at = None
         try:
             trade = r.ib.placeOrder(contract, broker_order)
             cycle._await_ack(trade)
+            acknowledged_at = r.now().isoformat()
         finally:
             # Persist before report normalization or order binding can fail.
             # Even a timeout has an explicit empty receipt. A missing write
@@ -175,6 +177,7 @@ def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
             executions = [f.execution for f in getattr(trade, "fills", ())]
             cycle.acknowledged_ids = frozenset(ex.execId for ex in executions)
             cycle.settlement._create(attempt_id, "pilot_ack", {
+                **({"acknowledged_at": acknowledged_at} if acknowledged_at else {}),
                 "account": submitted.account, "order_ref": submitted.orderRef,
                 "identities": [list(_identity(row)) for row in
                                (submitted, getattr(trade, "orderStatus", None), *executions)],

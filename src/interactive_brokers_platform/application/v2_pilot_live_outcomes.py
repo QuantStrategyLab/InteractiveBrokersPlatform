@@ -127,7 +127,7 @@ def _prior_conflict(
 
 def _judge_open(
     book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
-    owner: _WorkingAttempt | None, filled: Decimal, previous: Decimal,
+    filled: Decimal, previous: Decimal,
 ) -> _Settlement:
     """A still-open order may only move to PartiallyFilled, after the same identity proof as a terminal one."""
     identity = _identity_verdict(book, facts, attempt_id, item, attempt, open_order=True)
@@ -135,7 +135,7 @@ def _judge_open(
         return _CONFLICT
     if filled == previous:
         return _NOOP
-    if identity is _Verdict.INSUFFICIENT or owner is None or filled == item.order.quantity:
+    if identity is _Verdict.INSUFFICIENT or filled == item.order.quantity:
         return _WAIT
     if _working_status(item.order, facts, filled) != "PartiallyFilled":
         return _CONFLICT
@@ -187,7 +187,7 @@ def _judge_working(
             or _prior_conflict(book, item, attempt, owner, fills, persisted, previous)):
         return _CONFLICT
     if any(o.order_key == order.order_key for o in facts.exposure.working):
-        return _judge_open(book, facts, attempt_id, item, attempt, owner, filled, previous)
+        return _judge_open(book, facts, attempt_id, item, attempt, filled, previous)
     return _judge_closed(book, facts, attempt_id, item, attempt, fills, filled)
 
 
@@ -197,6 +197,7 @@ class _OrderBook:
     ib: Any
     keys: OrderKeys
     settlement: SettlementStore
+    open_trades: tuple[Any, ...] = ()
     active: set[tuple[int, int, int, str]] = field(default_factory=set)
     active_orders: set[tuple[int, int, int, str]] = field(default_factory=set)
     executions: set[tuple[str, tuple[int, int, int, str], str, str]] = field(default_factory=set)
@@ -217,7 +218,9 @@ class _OrderBook:
         return trades
 
     def reqAllOpenOrders(self):
-        return self._open(self.ib.reqAllOpenOrders())
+        trades = self._open(self.ib.reqAllOpenOrders())
+        self.open_trades = tuple(trades)
+        return trades
 
     def openTrades(self):
         return self._open(self.ib.openTrades())
