@@ -19,7 +19,7 @@ from tests.test_v2_pilot_wiring import B, live_env
 
 @pytest.fixture
 def live(monkeypatch):
-    p = Harness(monkeypatch)
+    p = Harness(monkeypatch, smoke_complete=True)
     raw = live_env()
     for name in ("APPROVAL_PREFIX", "FUSE_URI", "HALT_MARKER_URI"):
         raw[PREFIX + name] = raw[PREFIX + name].replace(B + "live/", B + "protected/")

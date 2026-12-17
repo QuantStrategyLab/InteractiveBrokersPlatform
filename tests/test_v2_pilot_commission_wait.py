@@ -19,7 +19,7 @@ EVIDENCE = "PILOT_LOSS_EVIDENCE_STOP"
 
 @pytest.fixture
 def live(monkeypatch):
-    fixture = Harness(monkeypatch)
+    fixture = Harness(monkeypatch, smoke_complete=True)
     fixture.initialize()
     return fixture
 

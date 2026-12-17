@@ -82,7 +82,7 @@ def test_multisymbol_substitution_exact_floor_sells_first_and_no_double_scaling(
 
 
 def test_real_factory_checks_exact_quantity_on_initial_and_final_pass(monkeypatch):
-    harness = Harness(monkeypatch)
+    harness = Harness(monkeypatch, smoke_complete=True)
     harness.initialize()
     weights = V2Weights({"QLD": 0.12}, {"QLD": 0.1}, True, ())
     harness.runtime = replace(

@@ -1,4 +1,4 @@
-"""More than one attempt is an anomaly (review stop, nothing released), a same-batch second order and unknown proofs: one release choke point."""
+"""More than one attempt is an anomaly (review stop, nothing released), a second call and unknown proofs: one release choke point."""
 
 from dataclasses import replace
 from decimal import Decimal
@@ -15,7 +15,7 @@ from tests.test_v2_pre_submit_guard import PILOT_ACCOUNT
 
 @pytest.fixture
 def live(monkeypatch):
-    fixture = Harness(monkeypatch)
+    fixture = Harness(monkeypatch, smoke_complete=True)
     fixture.initialize()
     return fixture
 
@@ -113,14 +113,14 @@ def test_two_attempts_with_a_proven_first_order_is_an_anomaly_review_stop(live, 
     assert not reserves and len(live.ib.writes) == 1 and live.risk.read_state().review_required
 
 
-def test_second_order_in_a_batch_is_never_granted_after_the_first_settles(live, monkeypatch):
+def test_next_call_only_settles_even_if_cancelled_before_first_return(live, monkeypatch):
     original = live.ib.placeOrder
     live.runtime = replace(live.runtime, read_order_keys=lambda: {
         (21, 1, 7): p.order.order_key for p in live.risk.read_state().pending} if live.ib.writes else {})
 
     def place_then_cancel(contract, order):
         trade = original(contract, order)
-        # Between the two orders the broker reports the first one cancelled with no fill.
+        # The cancellation is already visible before the first call returns.
         _terminal_book(live, SimpleNamespace(attempt_id=order.orderRef), 0)
         return trade
 
@@ -129,6 +129,9 @@ def test_second_order_in_a_batch_is_never_granted_after_the_first_settles(live, 
     reserves = _count_reserves(monkeypatch)
     receipt = live.run()
     assert receipt.status == "completed", receipt.reasons
+    assert len(live.risk.read_state().pending) == 1
+    settled = live.run()
+    assert settled.status == "completed" and settled.evidence.reconciliation.orders == "settled"
     assert len(live.ib.writes) == 1 and len(reserves) == 1
     assert not live.risk.read_state().pending
     [attempt] = live.risk.session.read_state()["attempts"].values()

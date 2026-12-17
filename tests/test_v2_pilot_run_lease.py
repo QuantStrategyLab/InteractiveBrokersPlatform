@@ -337,7 +337,7 @@ def test_release_conflict_after_submission_raises_without_retry(monkeypatch):
 
 
 def test_new_lease_can_record_partial_without_reviving_old_session(monkeypatch):
-    live = Harness(monkeypatch)
+    live = Harness(monkeypatch, smoke_complete=True)
     live.initialize()
     assert live.run().status == "completed"
     [owner] = live.runtime._working.values()

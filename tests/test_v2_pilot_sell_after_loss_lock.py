@@ -23,7 +23,7 @@ LOCKS = {
 
 @pytest.fixture
 def live(monkeypatch):
-    fixture = Harness(monkeypatch)
+    fixture = Harness(monkeypatch, smoke_complete=True)
     fixture.initialize()
     return fixture
 
@@ -78,14 +78,14 @@ def test_lock_day_with_sells_and_buys_executes_only_the_sells(live, kind, buy_fi
     _lock(live, kind)
     receipt = live.run()
     assert _actions(live) == ["SELL"]
-    assert receipt.status == "unknown" and LOCKS[kind][2] <= set(receipt.reasons)
-    assert receipt.reasons[-1] == "PILOT_RECONCILIATION_REQUIRED"
+    assert receipt.status == "completed" and not receipt.reasons
+    assert live.risk.read_state().daily_latched_at
 
 
 def test_unlocked_plan_submits_buy_first_and_stops_while_it_is_working(monkeypatch):
     from ib_insync import OrderStatus, Trade
 
-    live = Harness(monkeypatch)
+    live = Harness(monkeypatch, smoke_complete=True)
     limits = json.loads(live.docs["pilot-execution-limits.v1"])
     limits["allowed_symbols"].append("QNDX")
     limits["max_position_usd_by_symbol"]["QNDX"] = "300"
@@ -111,8 +111,9 @@ def test_unlocked_plan_submits_buy_first_and_stops_while_it_is_working(monkeypat
 
     live.ib.placeOrder = working
     receipt = live.run()
-    assert receipt.status == "unknown"
-    assert receipt.reasons == ("PILOT_WORKING_ORDER_OPEN", "PILOT_RECONCILIATION_REQUIRED")
+    assert receipt.status == "completed" and not receipt.reasons
+    blocked = live.run()
+    assert blocked.status == "blocked" and blocked.reasons == ("PILOT_WORKING_ORDER_OPEN",)
     assert [(o.action, c.symbol, o.totalQuantity) for c, o in live.ib.writes] == [("BUY", "QNDX", 1)]
 
 
@@ -161,7 +162,7 @@ def test_two_sells_cannot_oversell_after_loss_lock(live):
     _hold(live, 3, _sell(), _sell())
     _lock(live, "daily")
     receipt = live.run()
-    assert receipt.status == "unknown" and receipt.reasons[-1] == "PILOT_RECONCILIATION_REQUIRED"
+    assert receipt.status == "completed" and not receipt.reasons
     assert _actions(live) == ["SELL"]
     [pending] = live.risk.read_state().pending
     assert pending.order.quantity == 2

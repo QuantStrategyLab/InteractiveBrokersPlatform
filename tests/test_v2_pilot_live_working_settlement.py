@@ -16,7 +16,7 @@ from tests.test_v2_pre_submit_guard import PILOT_ACCOUNT
 
 @pytest.fixture
 def live(monkeypatch):
-    fixture = Harness(monkeypatch)
+    fixture = Harness(monkeypatch, smoke_complete=True)
     fixture.initialize()
     return fixture
 

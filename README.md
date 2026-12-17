@@ -69,12 +69,20 @@ Give only the Scheduler service account `roles/run.invoker`. For each enabled jo
 | --- | --- | --- | --- |
 | FUSE | Each service at `/v2-pilot-fuse` | Every 5 minutes from 09:00 through 16:59 | `*/5 9-16 * * 1-5` |
 | Observe | PAPER at `/v2-pilot-observe` | 09:45 | `45 9 * * 1-5` |
-| Day roll | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | 10:00 | `0 10 * * 1-5` |
-| Execute | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | 10:05 | `5 10 * * 1-5` |
+| Roll, settle or execute | PAPER at `/v2-pilot-paper` or approved LIVE at `/v2-pilot-live` | Every 5 minutes from 10:00 through 11:55 | `*/5 10-11 * * 1-5` |
 
-Schedule two separate jobs on the same execution route. When the baseline is still on the prior session, the first call only reconciles and rolls the day. It returns after the roll, so ordinary execution needs the second call. If the roll is still pending at 10:05, that call continues recovery. The approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` must exceed the gap between the two calls plus Scheduler and connection delay (at least 420 seconds for the 10:00/10:05 pair). With a smaller approved value the second call refuses with `PILOT_RECONCILIATION_REQUIRED` and places nothing. Do not shorten the gap below the measured roll duration: overlapping calls return HTTP 409 and that session does not trade.
+Schedule one execution job per service. The first call rolls a prior-session baseline forward and returns. Later calls continue any pending recovery, settle an order or place at most one order. A call that releases a reservation ends there. Set the approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` to at least 420 seconds to cover the five-minute cadence plus Scheduler and connection delays. Overlapping calls return HTTP 409.
 
-Enable observation first and review the protected report before enabling PAPER execution. Leave LIVE execution and its two execution jobs off until the Owner approves. Each enabled execution route requires its own create-only receipt prefix with a trailing slash. Keep it separate from approvals, both accounts' state and any configured report prefix, even when observation is off.
+On both PAPER and LIVE, the account's first order must be a BUY. The pilot claims a one-share smoke order for the selected symbol at the ordinary ask limit. All checks and limits apply. Only the dispatching call records `smoke: true` in protected evidence. After settlement, the next call verifies a terminal one-share fill for the claimed intent in the journal and automatically recalculates the ordinary remainder from current holdings and the frozen weights. The smoke claim persists across trading days.
+
+Each ordinary symbol has a separate create-only marker for the signal and trade dates. The pilot skips claimed symbols, including cancelled, rejected and unfilled orders. A `completed` receipt covers one call and can leave more orders for later calls.
+
+- `PILOT_WORKING_ORDER_OPEN` blocks a new submission while a previous order is working.
+- `PILOT_EXECUTION_CLAIM_DENIED` means the pilot could not claim ownership or the selected execution marker.
+- `PILOT_SMOKE_REVIEW` requires Owner review if the first order would sell, the smoke claim cannot be verified or the journal lacks proof of the fill after reconciliation. Preserve the claim. The pilot never resends the smoke order.
+- `PILOT_BROKER_ORDER_TERMINAL` reports a broker cancellation or rejection. An uncertain submission returns `unknown` with `PILOT_RECONCILIATION_REQUIRED`. Reconcile the broker and journal before proceeding.
+
+Enable observation first and review the protected report before enabling PAPER execution. Leave LIVE execution and its execution job off until the Owner approves. Each enabled execution route requires its own create-only receipt prefix with a trailing slash. Keep it separate from approvals, both accounts' state and any configured report prefix, even when observation is off.
 
 Outside the regular XNYS session, execution returns `skipped` without connecting. During the session the server selects the preceding XNYS close. HTTP 200 carries a `completed` or `blocked` receipt summary with `status`, `reasons` (codes only), `signal_date` and `risk_tier`. An `unknown` receipt returns HTTP 500 with the same summary and `error` set to `execute_outcome_unknown`. The protected receipt retains the approval ID, original reasons and full evidence. HTTP 503 means execution did not start. A publication failure returns HTTP 500 with the receipt status. Reconcile before any further execution after HTTP 500. Never infer zero submissions from a missing receipt.
 

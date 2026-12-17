@@ -36,6 +36,7 @@ from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
 from .v2_pilot_live_orders import check_order, final_check, submit_reserved
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt
+from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_pending
 from .v2_pilot_status import session_state
 from .v2_pilot_settlement import _grant_gate, _reconcile_pilot_orders, _release_refused
 from .v2_pilot_market import read_pilot_market
@@ -112,6 +113,7 @@ class _PilotCycle:
         self.checked_at: datetime | None = None
         self.planned = 0
         self.submitted = 0
+        self.smoke_order: OrderIntent | None = None
         self.acknowledged_ids: frozenset[str] = frozenset()
 
     def read_identity(self, *, capture_only: bool = False) -> PaperIdentity:
@@ -230,12 +232,15 @@ class _PilotCycle:
         # A cycle that released a reservation is settle-only: it never requests a grant.
         self.released = self.released or self.reconciliation.orders == "settled"
 
-    def _wire(self, signal_date: date, plan: PilotPlan) -> None:
+    def _wire(self, signal_date: date, plan: PilotPlan, *, smoke: bool) -> None:
         r = self.r
         self.weights = dict(plan.targets)
         metadata = dict(signal_date=signal_date.isoformat(), trade_date=self.day.isoformat(),
                         allocation={symbol: str(weight) for symbol, weight in self.weights.items()})
-        self.risk = self._guard(submission_intent_digest(metadata, r.binding.strategy_id))
+        intent_id = submission_intent_digest(metadata, r.binding.strategy_id)
+        if smoke:
+            intent_id = submission_binding_digest({"intent_id": intent_id, "pilot_smoke": True})
+        self.risk = self._guard(intent_id)
         self.session_port = SessionGuardedExecutionPort(self, now=r.now)
         self.port = V2PreSubmitGuardedExecutionPort(
             self.session_port, r.guard, r.read_halt, r.read_heartbeats, self.read_scaling,
@@ -245,17 +250,28 @@ class _PilotCycle:
             now=r.now, strict_pilot=StrictPilotWiring(self.risk, lambda _: self.current.risk),
         )
 
-    def _claim(self, signal_date: date) -> None:
-        profile, account = self.r.binding.strategy_id, self.config.account_id
-        self.risk.session.require_writer_authority()
-        owner = claim_account_owner(self.store, broker="ibkr", account_id=account, owner_id=profile)
-        key = build_execution_marker_key(
-            platform="ibkr", strategy_profile=profile, account_scope=account,
+    def _marker_prefix(self, signal_date: date) -> str:
+        return build_execution_marker_key(
+            platform="ibkr", strategy_profile=self.r.binding.strategy_id, account_scope=self.config.account_id,
             execution_mode="live" if self.r.guard.mode == "pilot_live" else "paper",
             signal_date=signal_date, effective_date=self.day,
         )
-        self.risk.session.require_writer_authority()
-        _require(owner.allowed and self.store.claim_marker(key), "PILOT_EXECUTION_CLAIM_DENIED")
+
+    def _claim(self, signal_date: date, key: str) -> None:
+        session = self.risk.session
+        session.require_writer_authority()
+        owner = claim_account_owner(
+            self.store, broker="ibkr", account_id=self.config.account_id, owner_id=self.r.binding.strategy_id,
+        )
+        _require(owner.allowed, "PILOT_EXECUTION_CLAIM_DENIED")
+        session.require_writer_authority()
+        if self.smoke_order is not None:
+            claim_smoke(session, self.smoke_order, signal_date, self.day, self.r.now())
+            key += "/smoke"
+        else:
+            # Child orders of later stages append /2, /3, ...; this stage writes only /1.
+            key += "/1"
+        _require(self.store.claim_marker(key), "PILOT_EXECUTION_CLAIM_DENIED")
 
     def _check_order(self, order: OrderIntent, *, bound: bool) -> None:
         check_order(self, order, bound=bound)
@@ -266,13 +282,15 @@ class _PilotCycle:
         _require(status == "matched", _OPEN if status == "open" else _REVIEW)
         price = exact_decimal(order.limit_price, "price")
         _require(price == Decimal(str(float(price))), "ORDER_INVALID")
-        order = replace(order, account_id=self.config.account_id, quantity=int(order.quantity), limit_price=float(price))
+        prepared = replace(order, account_id=self.config.account_id, quantity=int(order.quantity), limit_price=float(price))
         self.pin = contract_pin(self.limits, order.symbol)
         try:
             self.contract = qualify_pinned(self.r.ib, order.symbol, self.pin)
         except PilotLimitError:
             raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
-        return order
+        if order is self.smoke_order:
+            self.smoke_order = prepared
+        return prepared
 
     def _final(self, order: OrderIntent) -> None:
         final_check(self, order)
@@ -313,6 +331,7 @@ class _PilotCycle:
         self._observe()
         if self.released:
             return PilotCycleResult("completed", (), self._evidence(()))
+        pending = self.reconciliation.orders == "matched" and smoke_pending(self.risk.session)
         self.read_scaling = r.build_scaling_reader()
         self.scaling = self.read_scaling()
         _require(isinstance(self.scaling, CapitalScalingDecision), "OD12_NO_NEW_RISK")
@@ -331,27 +350,26 @@ class _PilotCycle:
         )
         if not targets.allowed:
             raise PilotCapRejected(*targets.reasons)
-        self._wire(signal_date, plan)
-        if not plan.orders:
-            _require(self.reconciliation.orders != "unresolved", _REVIEW)
-        orders = plan.orders
+        self._wire(signal_date, plan, smoke=pending and bool(plan.orders))
+        prefix = self._marker_prefix(signal_date)
+        # A day-wide claim from a pre-v3 revision means this day already executed under the old rule.
+        _require(not self.store.has_marker(prefix), "PILOT_EXECUTION_CLAIM_DENIED")
+        orders = list(plan.orders)
         state = self.risk.read_state()
         if state.daily_latched_at or state.max_loss_latched_at:
-            orders = sorted(orders, key=lambda item: not reducing_sell(item, self.current.risk, state.pending))
-        for index, order in enumerate(orders):
-            if index:
-                self.control()
-                self._observe()
-                if self.released:
-                    return PilotCycleResult("completed", (), self._evidence(()))
-            order = self._prepare(order)
-            if not index:
-                self._claim(signal_date)
-            self.checked_at = None
-            failure = self._dispatch(order)
-            if failure is not None:
-                return failure
-        return PilotCycleResult("completed", (), self._evidence(()))
+            orders.sort(key=lambda item: not reducing_sell(item, self.current.risk, state.pending))
+        # Stop at the first unclaimed symbol: one storage read per claimed symbol, not one per planned order.
+        order = next((item for item in orders if not self.store.has_marker(f"{prefix}/{item.symbol}/1")), None)
+        if order is None:
+            _require(self.reconciliation.orders != "unresolved", _REVIEW)
+            return PilotCycleResult("completed", (), self._evidence(()))
+        if pending:
+            _require(order.side == "buy", SMOKE_REVIEW)
+            order = replace(order, quantity=1, metadata={**order.metadata, "pilot_smoke": True})
+            self.smoke_order = order
+        order = self._prepare(order)
+        self._claim(signal_date, f"{prefix}/{order.symbol}")
+        return self._dispatch(order) or PilotCycleResult("completed", (), self._evidence(()))
 
     def _dispatch(self, order: OrderIntent) -> PilotCycleResult | None:
         """Submit one order; return a blocking result for a refusal or unknown outcome, else None."""
@@ -423,6 +441,7 @@ class _PilotCycle:
             max((checked - q.as_of).total_seconds() for q in self.market.quotes.values()) if checked else None,
             offset.total_seconds() if offset is not None else None, self.fuse.generated_at if checked else None,
             tuple(self.orders), unresolved, self.reconciliation, alerts,
+            smoke=self.smoke_order is not None and self.submitted > 0,
         )
 
     def run(self, *, signal_date: date, approval: PaperApproval, guard: V2PreSubmitGuardConfig) -> PilotCycleResult:
