@@ -1,11 +1,13 @@
 """Consecutive scheduler calls against the pilot journal and synthetic IB books."""
 
+from contextlib import nullcontext
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 import json
 
 import pytest
-from ib_insync import OrderStatus, Position, Trade
+from ib_insync import OrderStatus, Position, Stock, Trade
 
 from interactive_brokers_platform.application.v2_pilot_order_keys import order_key_reader
 from interactive_brokers_platform.application.v2_pilot_plan import V2Weights, build_pilot_planner
@@ -13,6 +15,7 @@ from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_liv
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.pilot_live_support import Harness
 from tests.test_v2_pilot_facts import DAY, fill
+from tests.test_v2_pilot_live_working_settlement import _count_reserves
 
 
 def _configure(pilot, weights):
@@ -34,11 +37,13 @@ def _configure(pilot, weights):
 
 def _call(pilot, submissions, *, smoke=False, settled=False):
     before = len(pilot.ib.writes)
+    attempts = set(pilot.risk.session.read_state()["attempts"])
     entry = run_pilot_live if pilot.runtime.guard.mode == "pilot_live" else run_pilot_rehearsal
     receipt = entry(signal_date=DAY, runtime=pilot.runtime)
     assert receipt.status == "completed", receipt.reasons
     assert receipt.evidence is not None
     assert len(pilot.ib.writes) - before == receipt.evidence.submitted == submissions
+    assert len(set(pilot.risk.session.read_state()["attempts"]) - attempts) == submissions
     assert receipt.evidence.smoke is smoke
     if settled:
         assert receipt.evidence.reconciliation.orders == "settled"
@@ -83,14 +88,19 @@ def _three_symbols(monkeypatch):
 
 def test_three_symbols_one_submission_per_call_across_restart(monkeypatch):
     pilot = _three_symbols(monkeypatch)
+    grants = _count_reserves(monkeypatch)
     expected = [("GLDM", 1), ("GLDM", 1), ("QLD", 2), ("QNDX", 2)]
     for index, (symbol, size) in enumerate(expected):
         _call(pilot, 1, smoke=index == 0)
+        assert len(grants) == index + 1
+        [pending] = pilot.risk.read_state().pending
+        assert pending.attempt_id == pilot.ib.writes[-1][1].orderRef
         contract, order = pilot.ib.writes[-1]
         assert (contract.symbol, order.totalQuantity) == (symbol, size)
         _fill_buy(pilot)
         pilot.runtime = replace(pilot.runtime, _working={})
-        _call(pilot, 0, settled=True)
+    _call(pilot, 0)
+    assert not pilot.risk.read_state().pending and len(grants) == 4
     _call(pilot, 0)
     assert pilot.risk.read_state().filled_turnover_usd == 300
 
@@ -103,16 +113,16 @@ def test_one_share_smoke_then_equal_remainder(monkeypatch, paper):
     [(contract, order)] = pilot.ib.writes
     assert (contract.symbol, order.action, order.totalQuantity, order.lmtPrice) == ("QLD", "BUY", 1, 50)
     _fill_buy(pilot)
-    _call(pilot, 0, settled=True)
-    assert pilot.risk.read_state().filled_turnover_usd == 50
     second = _call(pilot, 1)
+    assert pilot.risk.read_state().filled_turnover_usd == 50
     assert pilot.ib.writes[-1][1].totalQuantity == 1
     attempts = pilot.risk.session.read_state()["attempts"]
     smoke, ordinary = (attempts[e.orders[0].attempt_id] for e in (first, second))
     assert smoke["intent_id"] != ordinary["intent_id"]
     assert smoke["order_sha256"] != ordinary["order_sha256"]
     _fill_buy(pilot)
-    _call(pilot, 0, settled=True)
+    _call(pilot, 0)
+    assert not pilot.risk.read_state().pending
     _call(pilot, 0)
 
 
@@ -125,7 +135,6 @@ def test_working_smoke_blocks_the_next_order_until_settlement(monkeypatch):
     assert receipt.status == "blocked" and receipt.reasons == ("PILOT_WORKING_ORDER_OPEN",)
     assert len(pilot.ib.writes) == 1 and len(pilot.risk.read_state().pending) == 1
     _fill_buy(pilot)
-    _call(pilot, 0, settled=True)
     _call(pilot, 1)
 
 
@@ -153,7 +162,6 @@ def test_ordinary_marker_skips_unfilled_symbol_after_restart(monkeypatch, status
     pilot = _three_symbols(monkeypatch)
     _call(pilot, 1, smoke=True)
     _fill_buy(pilot)
-    _call(pilot, 0, settled=True)
     assert not _terminal(pilot, status).smoke
     pilot.runtime = replace(pilot.runtime, _working={})
     _call(pilot, 1)
@@ -165,8 +173,6 @@ def _claims(pilot):
 
 
 def test_first_sell_claims_nothing(monkeypatch):
-    from ib_insync import Stock
-
     pilot = Harness(monkeypatch)
     pilot.initialize()
     pilot.ib.positions = [Position(pilot.ns.account_id, Stock("QLD", "SMART", "USD"), 4, 50)]
@@ -236,7 +242,11 @@ def test_claim_and_proof_survive_day_roll(monkeypatch):
         side="buy", quantity=1, limit_price=50, intent_id=first.cycle_id, created_at=pilot.ib.now.isoformat(),
     )
     _fill_buy(pilot)
-    _call(pilot, 0, settled=True)
+    # Leave the remainder for tomorrow by withholding settled cash today.
+    pilot.ib.values["SettledCash"].value = "100"
+    _call(pilot, 0)
+    assert not pilot.risk.read_state().pending
+    pilot.ib.values["SettledCash"].value = "940"
     _next(pilot, _report(pilot, shares=1, cash="950", trades=_trade(pilot, "fill-0")))
     pilot.halt = _clear_marker(pilot.ib.now)
     pilot.heartbeats = _healthy_observations(pilot.ib.now)
@@ -249,14 +259,11 @@ def test_claim_and_proof_survive_day_roll(monkeypatch):
 
 
 def test_loss_lock_between_calls_allows_only_a_reducing_sell(monkeypatch):
-    from ib_insync import Stock
-
     pilot = _three_symbols(monkeypatch)
     pilot.ib.positions = [Position(pilot.ns.account_id, Stock("QLD", "SMART", "USD"), 2, 50)]
     pilot.seed_baseline(positions={"QLD": 2})
     _call(pilot, 1, smoke=True)
     _fill_buy(pilot)
-    _call(pilot, 0, settled=True)
     pilot.ib.values["NetLiquidation"].value = "970"
     pilot.ib.values["UnrealizedPnL"].value = "-30"
     _terminal(pilot, "Cancelled")
@@ -272,12 +279,12 @@ def test_filled_attempt_with_a_different_intent_cannot_prove_smoke(monkeypatch):
     pilot = _three_symbols(monkeypatch)
     _call(pilot, 1, smoke=True)
     _fill_buy(pilot)
-    _call(pilot, 0, settled=True)
     account, _ = _claims(pilot)
     claim = json.loads(pilot.objects[account])
     claim["metadata"]["intent_id"] = "a" * 64
     pilot.objects[account] = json.dumps(claim)
     assert pilot.run().reasons == ("PILOT_SMOKE_REVIEW",)
+    assert not pilot.risk.read_state().pending
     assert len(_claims(pilot)) == 2 and len(pilot.ib.writes) == 1
 
 
@@ -327,13 +334,12 @@ def test_order_history_without_smoke_claim_requires_review(monkeypatch):
     _call(pilot, 1, smoke=True)
     _fill_buy(pilot)
     pilot.runtime = replace(pilot.runtime, _working={})
-    _call(pilot, 0, settled=True)
     root = pilot.risk.session.account_root
     [account] = [key for key in pilot.objects if key.endswith(f"/smoke/{root}.json")]
     del pilot.objects[account]
     receipt = run_pilot_live(signal_date=DAY, runtime=pilot.runtime)
     assert receipt.status == "blocked" and receipt.reasons == ("PILOT_SMOKE_REVIEW",)
-    assert len(pilot.ib.writes) == 1
+    assert not pilot.risk.read_state().pending and len(pilot.ib.writes) == 1
 
 
 def test_marker_scan_stops_at_first_unclaimed_symbol(monkeypatch):
@@ -346,3 +352,119 @@ def test_marker_scan_stops_at_first_unclaimed_symbol(monkeypatch):
     _call(pilot, 1, smoke=True)
     assert [key for key in keys if key.endswith("/1")] == [key for key in keys if key.endswith("/GLDM/1")]
     assert len([key for key in keys if key.endswith("/1")]) == 1
+
+@pytest.mark.parametrize("nav", [970, 940])
+def test_fill_latches_loss_before_next_buy(monkeypatch, nav):
+    pilot = _three_symbols(monkeypatch)
+    _call(pilot, 1, smoke=True)
+    _fill_buy(pilot)
+    pilot.ib.values["NetLiquidation"].value = str(nav)
+    pilot.ib.values["UnrealizedPnL"].value = str(nav - 1000)
+    grants = _count_reserves(monkeypatch)
+    receipt = pilot.run()
+    assert receipt.status == "blocked" and "PILOT_DAILY_LOSS_LATCHED" in receipt.reasons
+    state = pilot.risk.read_state()
+    assert state.daily_latched_at and bool(state.max_loss_latched_at) == (nav == 940)
+    assert not state.pending and state.filled_turnover_usd == 50
+    assert not grants and len(pilot.ib.writes) == 1
+
+
+@pytest.mark.parametrize("change", ["signal", "allocation"])
+def test_filled_order_from_another_intent_only_settles(monkeypatch, change):
+    pilot = _three_symbols(monkeypatch)
+    if change == "signal":
+        first = run_pilot_live(signal_date=DAY - timedelta(days=1), runtime=pilot.runtime)
+        assert first.evidence and first.evidence.smoke
+    else:
+        _call(pilot, 1, smoke=True)
+        weights = {"GLD": 0.1, "QLD": 0.1}
+        pilot.runtime = replace(pilot.runtime, plan=build_pilot_planner(lambda *_: V2Weights(weights, weights, True, ())))
+    _fill_buy(pilot)
+    _call(pilot, 0, settled=True)
+    _call(pilot, 1)
+
+
+def test_cancelled_buy_does_not_consume_cash_for_smoke_remainder(monkeypatch):
+    from tests import pilot_live_support as support
+
+    prices = {"GLDM": 34.13, "IEF": 79.62, "SHY": 79.24, "SCHD": 64.50, "QLD": 50.0}
+    held = {"GLDM": 4, "IEF": 1, "SHY": 7}
+    cash = Decimal("229.18")
+    monkeypatch.setattr(support, "PRIOR", replace(support.PRIOR, positions=held, cash_usd=cash))
+    pilot = Harness(monkeypatch)
+    name = "pilot-execution-limits.v1"
+    limits = json.loads(pilot.docs[name])
+    limits.update(allowed_symbols=list(prices), max_positions=5, max_order_notional_usd="300",
+                  max_daily_turnover_usd="600")
+    for pin, symbol in enumerate(prices, 130):
+        limits["max_position_usd_by_symbol"][symbol] = "800"
+        limits["nominal_caps"][symbol] = 0.8
+        limits["product_leverage_factors"][symbol] = 2 if symbol == "QLD" else 1
+        limits["execution_universe"][symbol] = dict(
+            signal_symbol="GLD" if symbol == "GLDM" else symbol, con_id=pin, primary_exchange="TEST")
+    pilot.docs[name] = json.dumps(limits)
+
+    def quote(symbol):
+        ask = prices[symbol]
+        return replace(pilot.quote, symbol=symbol, ask=ask, bid=round(ask - 0.01, 2), trade_price=ask)
+
+    monkeypatch.setattr(support.PilotRuntime, "open_quotes", lambda *_: nullcontext(quote))
+    ib = pilot.ib
+    ib.positions = [Position(pilot.ns.account_id, Stock(s, "SMART", "USD"), n, prices[s]) for s, n in held.items()]
+    for tag in ("TotalCashValue", "SettledCash"):
+        ib.values[tag].value = str(cash)
+    _configure(pilot, {"GLD": 0.17062499999999997, "IEF": 0.07962499999999999, "SCHD": 0.195, "SHY": 0.55475})
+    _call(pilot, 1, smoke=True)
+    _fill_buy(pilot)
+    ib.executions[0].execution.price = prices["SCHD"]
+    ib.positions[-1] = ib.positions[-1]._replace(avgCost=prices["SCHD"])
+    for tag in ("TotalCashValue", "SettledCash"):
+        ib.values[tag].value = "164.68"
+    prices["GLDM"] = 34.12
+    _terminal(pilot, "Cancelled")
+    _call(pilot, 1)
+    assert [(c.symbol, o.action, o.totalQuantity) for c, o in ib.writes] == [
+        ("SCHD", "BUY", 1), ("GLDM", "BUY", 1), ("SCHD", "BUY", 2),
+    ]
+
+
+def test_earlier_trade_date_fill_only_settles(monkeypatch):
+    from interactive_brokers_platform.application import v2_pilot_settlement as settlement
+
+    pilot = _three_symbols(monkeypatch)
+    _call(pilot, 1, smoke=True)
+    _fill_buy(pilot)
+    scan_pending = settlement._scan_pending
+
+    def earlier_order(*args):
+        scan = scan_pending(*args)
+        [item] = scan.bound.values()
+        scan.bound[item.attempt_id] = replace(item, order=replace(item.order, trade_date=DAY - timedelta(days=1)))
+        return scan
+
+    # Normal day roll refuses pending orders. Isolate the date check on the captured reservation.
+    monkeypatch.setattr(settlement, "_scan_pending", earlier_order)
+    _call(pilot, 0, settled=True)
+
+
+@pytest.mark.parametrize("field", [
+    "attempt_id", "owner_id", "profile", "intent_id", "order_sha256", "certainty", "filled_quantity", "quantity",
+])
+def test_mismatched_terminal_journal_cannot_authorize_the_next_order(monkeypatch, field):
+    from interactive_brokers_platform.application.v2_pilot_run_lease import PilotSession
+
+    pilot = _three_symbols(monkeypatch)
+    _call(pilot, 1, smoke=True)
+    _fill_buy(pilot)
+    read = PilotSession.read_state
+
+    def after_release(session):
+        journal = read(session)
+        if not pilot.risk.read_state().pending:
+            [attempt] = journal["attempts"].values()
+            assert attempt["observation"]["status"] == "Filled"
+            attempt[field] = 2 if field in ("quantity", "filled_quantity") else "unrelated"
+        return journal
+
+    monkeypatch.setattr(PilotSession, "read_state", after_release)
+    _call(pilot, 0, settled=True)

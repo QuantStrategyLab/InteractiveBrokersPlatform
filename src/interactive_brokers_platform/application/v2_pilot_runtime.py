@@ -70,7 +70,7 @@ class PilotRuntime:
     read_halt: Callable[[], object]
     read_heartbeats: Callable[[], Sequence[object]]
     build_scaling_reader: Callable[[], Callable[[], CapitalScalingDecision]]
-    plan: Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision], PilotPlan]
+    plan: Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision, Callable[[str], bool]], PilotPlan]
     fuse: PilotFuseSource
     max_observation_gap: timedelta
     now: Callable[[], datetime]

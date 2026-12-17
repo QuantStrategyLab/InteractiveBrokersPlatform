@@ -108,8 +108,8 @@ class PilotSignals:
 
     def plan(
         self, signal_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
-        scaling: CapitalScalingDecision,
+        scaling: CapitalScalingDecision, claimed: Callable[[str], bool] | None = None,
     ) -> PilotPlan:
         if self.table != limits.substitution_table or self.risk_tier != limits.risk_tier:
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
-        return build_pilot_planner(self.read_weights)(signal_date, snapshot, limits, scaling)
+        return build_pilot_planner(self.read_weights)(signal_date, snapshot, limits, scaling, claimed)

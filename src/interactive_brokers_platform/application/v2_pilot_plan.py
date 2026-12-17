@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -175,7 +175,7 @@ def _buy_budget(snapshot: PilotSnapshot, limits: PilotExecutionLimits) -> Decima
 
 def _orders(
     snapshot: PilotSnapshot, limits: PilotExecutionLimits, targets: Mapping[str, Decimal],
-    table: Mapping[str, str],
+    table: Mapping[str, str], claimed: Callable[[str], bool] | None,
 ) -> tuple[OrderIntent, ...]:
     exposure = snapshot.risk.exposure
     symbols = targets.keys() | exposure.holdings.keys() | {item.symbol for item in exposure.working}
@@ -187,15 +187,27 @@ def _orders(
     if not all(isinstance(v, Decimal) and v.is_finite() and v >= 0 for v in controls):
         raise PilotLimitError("PILOT_APPROVAL_INVALID")
 
-    candidates = []
+    deltas = []
     for symbol in sorted(symbols):
         order = _order(symbol, targets.get(symbol, _ZERO), exposure, limits)
         if order is not None:
-            candidates.append(order)
+            deltas.append(order)
 
+    deltas.sort(key=lambda item: item.side == "buy")
+    if claimed is None:
+        return tuple(_budget_orders(snapshot, limits, deltas))
+    # Only read through the first affordable, unclaimed order for this execution.
+    candidates = (order for order in deltas if not claimed(order.symbol))
+    first = next(_budget_orders(snapshot, limits, candidates), None)
+    return (first,) if first is not None else ()
+
+
+def _budget_orders(
+    snapshot: PilotSnapshot, limits: PilotExecutionLimits, candidates: Iterable[OrderIntent],
+) -> Iterator[OrderIntent]:
+    exposure = snapshot.risk.exposure
     budget = _buy_budget(snapshot, limits)
-    result = []
-    for order in sorted(candidates, key=lambda item: item.side == "buy"):
+    for order in candidates:
         # Never spend sale proceeds or clip an order to fit. The live factory
         # requires the entire remaining delta, including on its final recheck.
         if order.side == "buy":
@@ -203,18 +215,17 @@ def _orders(
             if cost > budget:
                 continue
             budget -= cost
-        result.append(order)
+        yield order
         budget -= limits.fee_buffer_usd
-    return tuple(result)
 
 
 def build_pilot_planner(
     read_weights: Callable[[date, CapitalScalingDecision, PilotSnapshot], V2Weights],
-) -> Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision], PilotPlan]:
+):
     """Bind the adapter table to the cycle's verified limits before reading signals."""
     def plan(
         signal_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
-        scaling: CapitalScalingDecision,
+        scaling: CapitalScalingDecision, claimed: Callable[[str], bool] | None = None,
     ) -> PilotPlan:
         if limits.substitution_digest == SUBSTITUTION_DIGEST:
             table = _TABLE
@@ -244,7 +255,7 @@ def build_pilot_planner(
         )
         if not decision.allowed:
             return PilotPlan(frozen, targets, False, decision.reasons, ())
-        orders = _orders(snapshot, limits, targets, table)
+        orders = _orders(snapshot, limits, targets, table, claimed)
         return PilotPlan(frozen, targets, True, (), orders)
 
     return plan

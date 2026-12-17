@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 from typing import Any
 
 from quant_platform_kit.common._account_run_lease import Lease
@@ -109,7 +110,6 @@ class _PilotCycle:
         self.batch: PilotControlPermit | None = None
         self.orders: list[PilotOrderResult] = []
         self.reconciliation = PilotReconciliation()
-        self.released = False
         self.checked_at: datetime | None = None
         self.planned = 0
         self.submitted = 0
@@ -217,7 +217,7 @@ class _PilotCycle:
         guard.working = r._working
         return guard
 
-    def _observe(self) -> None:
+    def _observe(self) -> str | None:
         try:
             self.current = self._snapshot()
         except SessionGuardRejected:
@@ -226,20 +226,26 @@ class _PilotCycle:
             self.risk.record_observation_gap()
             raise PilotCapRejected("PILOT_FACTS_INCOMPLETE", _REVIEW) from exc
         self.reconciliation = PilotReconciliation(orders="unresolved", fills="unresolved")
-        self.reconciliation = _reconcile_pilot_orders(
+        self.reconciliation, filled_intent = _reconcile_pilot_orders(
             self.risk, self.current.risk, self.r._working, self.book,
         )
-        # A cycle that released a reservation is settle-only: it never requests a grant.
-        self.released = self.released or self.reconciliation.orders == "settled"
+        return filled_intent
+
+    def _intent(self, signal_date: date, plan: PilotPlan) -> str:
+        metadata = dict(signal_date=signal_date.isoformat(), trade_date=self.day.isoformat(),
+                        allocation={symbol: str(weight) for symbol, weight in plan.targets.items()})
+        return submission_intent_digest(metadata, self.r.binding.strategy_id)
+
+    @staticmethod
+    def _smoke_intent(intent_id: str) -> str:
+        return submission_binding_digest({"intent_id": intent_id, "pilot_smoke": True})
 
     def _wire(self, signal_date: date, plan: PilotPlan, *, smoke: bool) -> None:
         r = self.r
         self.weights = dict(plan.targets)
-        metadata = dict(signal_date=signal_date.isoformat(), trade_date=self.day.isoformat(),
-                        allocation={symbol: str(weight) for symbol, weight in self.weights.items()})
-        intent_id = submission_intent_digest(metadata, r.binding.strategy_id)
+        intent_id = self._intent(signal_date, plan)
         if smoke:
-            intent_id = submission_binding_digest({"intent_id": intent_id, "pilot_smoke": True})
+            intent_id = self._smoke_intent(intent_id)
         self.risk = self._guard(intent_id)
         self.session_port = SessionGuardedExecutionPort(self, now=r.now)
         self.port = V2PreSubmitGuardedExecutionPort(
@@ -328,14 +334,33 @@ class _PilotCycle:
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
         r = self.r
-        self._observe()
-        if self.released:
+        filled_intent = self._observe()
+        settled = self.reconciliation.orders == "settled"
+        if settled and filled_intent is None:
             return PilotCycleResult("completed", (), self._evidence(()))
         pending = self.reconciliation.orders == "matched" and smoke_pending(self.risk.session)
         self.read_scaling = r.build_scaling_reader()
         self.scaling = self.read_scaling()
         _require(isinstance(self.scaling, CapitalScalingDecision), "OD12_NO_NEW_RISK")
-        plan = r.plan(signal_date, self.current, self.limits, self.scaling)
+        prefix = self._marker_prefix(signal_date)
+
+        @cache
+        def claimed(symbol: str) -> bool:
+            return self.store.has_marker(f"{prefix}/{symbol}/1")
+
+        plan = r.plan(signal_date, self.current, self.limits, self.scaling, claimed)
+        if settled:
+            if not plan.targets:
+                return PilotCycleResult("completed", (), self._evidence(()))
+            intent = self._intent(signal_date, plan)
+            if filled_intent not in (intent, self._smoke_intent(intent)):
+                return PilotCycleResult("completed", (), self._evidence(()))
+            self.reconciliation = replace(self.reconciliation, orders="matched")
+            pending = smoke_pending(self.risk.session)
+        return self._select(signal_date, plan, pending, prefix, claimed)
+
+    def _select(self, signal_date: date, plan: PilotPlan, pending: bool, prefix: str, claimed) -> PilotCycleResult:
+        r = self.r
         if plan.reason_codes:
             return PilotCycleResult("blocked", plan.reason_codes, self._evidence(plan.reason_codes))
         if not plan.rebalance:
@@ -351,7 +376,6 @@ class _PilotCycle:
         if not targets.allowed:
             raise PilotCapRejected(*targets.reasons)
         self._wire(signal_date, plan, smoke=pending and bool(plan.orders))
-        prefix = self._marker_prefix(signal_date)
         # A day-wide claim from a pre-v3 revision means this day already executed under the old rule.
         _require(not self.store.has_marker(prefix), "PILOT_EXECUTION_CLAIM_DENIED")
         orders = list(plan.orders)
@@ -359,7 +383,7 @@ class _PilotCycle:
         if state.daily_latched_at or state.max_loss_latched_at:
             orders.sort(key=lambda item: not reducing_sell(item, self.current.risk, state.pending))
         # Stop at the first unclaimed symbol: one storage read per claimed symbol, not one per planned order.
-        order = next((item for item in orders if not self.store.has_marker(f"{prefix}/{item.symbol}/1")), None)
+        order = next((item for item in orders if not claimed(item.symbol)), None)
         if order is None:
             _require(self.reconciliation.orders != "unresolved", _REVIEW)
             return PilotCycleResult("completed", (), self._evidence(()))
@@ -375,7 +399,8 @@ class _PilotCycle:
         """Submit one order; return a blocking result for a refusal or unknown outcome, else None."""
         # The only grant request of the pilot cycle (inside port.submit_order) sits behind this gate.
         _grant_gate(
-            self.risk, released=self.released, orders=self.reconciliation.orders, order=order, facts=self.current.risk,
+            self.risk, released=self.reconciliation.orders == "settled", orders=self.reconciliation.orders,
+            order=order, facts=self.current.risk,
         )
         before = self.submitted
         try:
