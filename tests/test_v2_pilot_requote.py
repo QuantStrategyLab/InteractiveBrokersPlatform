@@ -5,16 +5,21 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from ib_insync import IB, OrderState, OrderStatus, Trade
 import pytest
 
+from interactive_brokers_platform.application import v2_pilot_status
 from interactive_brokers_platform.application.v2_pilot_live_factory import _PilotCycle, _PilotSettlementStore
 from interactive_brokers_platform.application.v2_pilot_order_keys import order_key_reader
-from tests.pilot_live_support import TradingIB, sessions
-from tests.test_v2_pilot_children import _pilot, _price
-from tests.test_v2_pilot_live_working_settlement import _breach, _tick as _refresh
-from tests.test_v2_pilot_per_call import _call, _fill_buy
+from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
+from tests.pilot_live_support import Harness, TradingIB, sessions
+from tests.test_v2_pilot_children import _marker, _pilot, _price
+from tests.test_v2_pilot_facts import DAY
+from tests.test_v2_pilot_live_working_settlement import _breach, _count_reserves, _tick as _refresh
+from tests.test_v2_pilot_per_call import _call, _configure, _fill_buy
+from tests.test_v2_pilot_status import _text, _wiring, _write
 
 
 def _tick(pilot, seconds):
@@ -181,6 +186,68 @@ def test_reconnect_partial_cancel_requires_independent_proof_then_uses_remaining
     assert (order.lmtPrice, order.totalQuantity) == (9, 27)
 
 
+def _assert_cancel_blocked(pilot, result, reason, trade, item):
+    assert result.status == "blocked" and result.reasons == (reason,)
+    assert not _requests(pilot) and not pilot.ib.cancels
+    assert pilot.ib.active == [trade] and len(pilot.ib.writes) == 1
+    [retained] = pilot.risk.read_state().pending
+    assert (retained.reservation_id, retained.attempt_id) == (item.reservation_id, item.attempt_id)
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("paper", "PILOT_CONTROL_UNAVAILABLE"),
+    ("live", "PILOT_STOP_ACTIVE"),
+    ("timeout", "PILOT_CONTROL_UNAVAILABLE"),
+])
+def test_stop_during_observation_prevents_cancel(monkeypatch, fault, reason):
+    paper = fault == "paper"
+    pilot = Harness(monkeypatch, paper=paper, smoke_complete=True)
+    pilot.runtime = replace(pilot.runtime, max_observation_gap=timedelta(seconds=420))
+    _configure(pilot, {"QLD": 0.1})
+    _call(pilot, 1)
+    trade = _working(pilot)
+    [item] = pilot.risk.read_state().pending
+    _tick(pilot, 301)
+    if paper:
+        monkeypatch.setattr(v2_pilot_status, "_STOPS", {})
+        _write(_text())
+        permit = v2_pilot_status.paper_permit_reader(_wiring(pilot).deployment, pilot.runtime.now)
+        pilot.runtime = replace(pilot.runtime, paper_permit=permit)
+    positions = pilot.ib.reqPositions
+
+    def stop():
+        if paper:
+            _write(_text(2, False))
+        elif fault == "timeout":
+            pilot.timeout = True
+        else:
+            pilot.control.update(halted=True, stop_revision=2)
+        return positions()
+
+    pilot.ib.reqPositions = stop
+    result = run_pilot_rehearsal(signal_date=DAY, runtime=pilot.runtime) if paper else pilot.run()
+    _assert_cancel_blocked(pilot, result, reason, trade, item)
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("active", "CENTRAL_HALT:OWNER_HALT"),
+    ("missing", "CENTRAL_HALT:MISSING_MARKER"),
+    ("unreadable", "CENTRAL_HALT_LOAD_FAILED"),
+])
+def test_central_halt_prevents_cancel(monkeypatch, fault, reason):
+    pilot = _start(monkeypatch)
+    [item] = pilot.risk.read_state().pending
+    [trade] = pilot.ib.active
+    _tick(pilot, 301)
+    if fault == "unreadable":
+        pilot.runtime = replace(pilot.runtime, read_halt=Mock(side_effect=TimeoutError()))
+    elif fault == "missing":
+        pilot.runtime = replace(pilot.runtime, read_halt=lambda: None)
+    else:
+        pilot.halt.update(halted=True, reason="OWNER_HALT")
+    _assert_cancel_blocked(pilot, pilot.run(), reason, trade, item)
+
+
 def test_three_requests_then_owner_review_leaves_fourth_working(monkeypatch):
     pilot = _start(monkeypatch)
     for n in range(1, 4):
@@ -197,6 +264,16 @@ def test_three_requests_then_owner_review_leaves_fourth_working(monkeypatch):
     assert result.status == "blocked" and result.reasons == ("PILOT_REQUOTE_LIMIT",)
     assert len(pilot.ib.cancels) == len(_requests(pilot)) == 3
     assert len(pilot.ib.writes) == 4 and pilot.risk.read_state().pending
+    grants = _count_reserves(monkeypatch)
+    _restart(pilot)
+    _fill_buy(pilot)
+    _call(pilot, 0)
+    assert not pilot.risk.read_state().pending
+    assert pilot.risk.read_state().filled_turnover_usd == 100
+    _call(pilot, 0)
+    assert not grants and len(pilot.ib.writes) == 4
+    assert not any(key.endswith("/qld/5.json") for key in pilot.objects)
+    assert pilot.objects.versions[_marker(pilot, "requote-limit")] == 1
 
 
 @pytest.mark.parametrize("reason", ["legacy", "smoke", "client", "ref", "loss", "pending_cancel"])

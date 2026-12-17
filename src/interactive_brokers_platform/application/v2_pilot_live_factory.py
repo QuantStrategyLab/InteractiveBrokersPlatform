@@ -23,6 +23,7 @@ from quant_platform_kit.common.runtime_control_client import (
 )
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardedExecutionPort, SessionGuardRejected
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
+from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.fuse_readback_store import (
     PilotFuseEvidence, PilotFuseRejected, load_pilot_fuse_readback,
 )
@@ -365,23 +366,41 @@ class _PilotCycle:
         key = f"{self._marker_prefix(signal_date)}/{order.symbol}"
         if not ordinary_child(self.risk.session, key, item):
             return None
-        return self._cancel_working(item)
+        return self._cancel_working(item, key)
 
-    def _cancel_working(self, item) -> PilotCycleResult | None:
+    def _cancel_working(self, item, key: str) -> PilotCycleResult | None:
         aid, order = item.attempt_id, item.order
         for trade in self.book.open_trades:
             perm, client, number, ref = _identity(trade.order)
             if (trade.order.account == self.config.account_id and client == self.r.ib.client.clientId
                     and ref == aid and self.book.keys.get((perm, client, number)) == order.order_key
                     and trade.orderStatus.status in _WORKING and trade.orderStatus.remaining > 0):
-                return self._request_cancel(trade.order, aid, order.symbol)
+                return self._request_cancel(trade.order, aid, order.symbol, key)
         return None
 
-    def _request_cancel(self, order, aid: str, symbol: str) -> PilotCycleResult:
+    def _check_cancel_stops(self) -> None:
+        self.control()
+        r = self.r
+        try:
+            marker = r.read_halt()
+        except Exception:
+            raise SessionGuardRejected("CENTRAL_HALT_LOAD_FAILED") from None
+        try:
+            halt = evaluate_central_halt(
+                marker, now=r.now(), max_age=r.guard.halt_max_age, clock_skew=r.guard.halt_clock_skew,
+            )
+        except Exception:
+            raise SessionGuardRejected("CENTRAL_HALT_EVALUATION_FAILED") from None
+        _require(not halt.halted, f"CENTRAL_HALT:{halt.reason}")
+
+    def _request_cancel(self, order, aid: str, symbol: str, key: str) -> PilotCycleResult:
         request = {"symbol": symbol, "trade_date": self.day.isoformat()}
         if sum(row[CANCEL_REQUEST] == request for row in self.settlement.records()) >= 3:
+            self.risk.session.require_writer_authority()
+            self.store.claim_marker(f"{key}/requote-limit")
             reasons = ("PILOT_REQUOTE_LIMIT",)
             return PilotCycleResult("blocked", reasons, self._evidence(reasons))
+        self._check_cancel_stops()
         if self.settlement._create(aid, CANCEL_REQUEST, request) is True:
             self.cancel_attempted = True
             if self.r.ib.cancelOrder(order) is None:

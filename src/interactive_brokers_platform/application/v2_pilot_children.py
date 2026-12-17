@@ -87,6 +87,8 @@ def next_child(
     alerts: set[str], settlement: SettlementStore,
 ) -> PilotChild | None:
     """Walk the create-only sequence. A missing proof ends this symbol, including old /1 claims."""
+    if session.store.has_marker(f"{key}/requote-limit"):
+        return None
     first = session.store.read_marker(f"{key}/1")
     if first is None:
         return PilotChild()
