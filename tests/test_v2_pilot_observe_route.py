@@ -3,6 +3,9 @@
 from hashlib import sha256
 import json
 import logging
+import re
+from uuid import UUID
+from zoneinfo import ZoneInfo
 import sys
 from unittest.mock import AsyncMock, Mock
 
@@ -20,13 +23,46 @@ from tests.test_v2_paper_execute_route import _env, _group, _target
 from tests.test_v2_pilot_config import ACCOUNT, NOW
 from tests.test_v2_pilot_flex import SECRETS
 from tests.test_v2_pilot_observe import _runtime
-from tests.test_v2_pilot_wiring import B, env, live_env
+from tests.test_v2_pilot_wiring import B, LIVE_ACCOUNT, env, live_env
+from tests.test_v2_pre_submit_guard import PILOT_ACCOUNT
 
 PATH = "/v2-pilot-observe"
 REPORTS = B + "reports/"
 AUDIENCE = "https://synthetic.invalid"
 HEADERS = {"Authorization": "Bearer synthetic"}
 CLAIMS = {"iss": "https://accounts.google.com", "sub": "scheduler"}
+
+
+def check_call(blob, response, operation, outcome, *, mode="paper", artifact=None, received=NOW,
+               scheduled=None, exception=None, failed=False, reports=REPORTS):
+    upload = blob.return_value.upload_from_string
+    assert blob.call_count == upload.call_count == 1 + int(artifact is not None)
+    for write in upload.call_args_list:
+        assert write.kwargs == {"content_type": "application/json", "if_generation_match": 0}
+    cycle_key = None
+    if artifact:
+        cycle_key = blob.call_args_list[0].args[0]
+        assert re.fullmatch(artifact + r"[a-f0-9]{32}\.json", cycle_key)
+    payload = upload.call_args.args[0]
+    for private in (ACCOUNT, LIVE_ACCOUNT, PILOT_ACCOUNT, "private", "Bearer", "synthetic"):
+        assert private not in payload
+    receipt = json.loads(payload)
+    call_id = receipt["call_id"]
+    assert UUID(call_id).version == 4 and UUID(call_id).hex == call_id
+    prefix = reports.removeprefix(B).rstrip("/") if operation == "observe" else mode + "/receipts"
+    day = received.astimezone(ZoneInfo("America/New_York")).date()
+    assert blob.call_args.args[0] == f"{prefix}/calls/{day}/{call_id}.json"
+    body = response.json
+    expected = dict(
+        schema_version="pilot-call-receipt.v1", call_id=call_id, service="pilot-" + mode, operation=operation,
+        received_at=received.isoformat(), scheduled_at=scheduled, http_status=response.status_code,
+        outcome=outcome, reasons=body.get("reasons", [body["error"]] if "error" in body else []),
+        cycle_receipt_key=None if failed else cycle_key,
+    )
+    if exception:
+        expected["exception"] = exception
+    assert receipt == expected
+    return upload.call_args_list[0].args[0]
 
 
 def _settings(**changes):
@@ -74,12 +110,15 @@ def authorized(monkeypatch, strategy_module_factory):
     monkeypatch.setattr(main, "get_ib_host", lambda: "synthetic")
     monkeypatch.setattr(main, "IB_CONNECT_TIMEOUT_SECONDS", 2)
     monkeypatch.setattr(auth, "Request", Mock())
-    return main, main.app.test_client(), verifier
+    storage = Mock()
+    monkeypatch.setattr(auth.storage, "Client", storage)
+    monkeypatch.setattr(route, "_utc_now", lambda: NOW)
+    return main, main.app.test_client(), verifier, storage
 
 
 @pytest.mark.parametrize("bad", ["header", "signature", "subject", "issuer", "audience", "subjects"])
 def test_unauthorized_cannot_read(monkeypatch, authorized, bad):
-    main, client, verifier = authorized
+    main, client, verifier, storage = authorized
     connect = Mock(side_effect=AssertionError)
     monkeypatch.setattr(route, "connect_ib", connect)
     if bad == "signature":
@@ -91,22 +130,30 @@ def test_unauthorized_cannot_read(monkeypatch, authorized, bad):
     response = client.post(PATH, json={}, headers={} if bad == "header" else HEADERS)
     assert response.status_code == 403 and b"private" not in response.data
     connect.assert_not_called()
+    storage.assert_not_called()
     assert not main.STRATEGY_RUN_LOCK.locked()
 
 
 def test_body_lock_and_service_recheck(monkeypatch, authorized):
-    main, client, _ = authorized
+    main, client, _, storage = authorized
     blocked = Mock(side_effect=AssertionError)
     monkeypatch.setattr(route, "_observe", blocked)
     assert client.get(PATH).status_code == 405
-    assert client.post(PATH, headers=HEADERS).status_code == 400
-    assert client.post(PATH, json={"account_id": ACCOUNT}, headers=HEADERS).status_code == 400
-    assert client.post(PATH+"?target=other", json={}, headers=HEADERS).status_code == 400
+    blob = storage.return_value.bucket.return_value.blob
+    for path, body in [(PATH, None), (PATH, {"account_id": ACCOUNT}), (PATH + "?target=other", {})]:
+        response = client.post(path, json=body, headers=HEADERS)
+        assert response.status_code == 400
+        check_call(blob, response, "observe", "bad_request")
+        blob.reset_mock()
     with main.STRATEGY_RUN_LOCK:
-        assert client.post(PATH, json={}, headers=HEADERS).status_code == 409
+        response = client.post(PATH, json={}, headers=HEADERS)
+        assert response.status_code == 409
+        check_call(blob, response, "observe", "busy")
+        blob.reset_mock()
     monkeypatch.setenv("K_SERVICE", "pilot-live")
     assert client.post(PATH, json={}, headers=HEADERS).status_code == 404
     blocked.assert_not_called()
+    blob.assert_not_called()
 
 
 @pytest.fixture
@@ -114,7 +161,6 @@ def inputs(monkeypatch, authorized):
     # Prepare synthetic state and decoder before replacing the entry's I/O.
     _, p, stream = _runtime(monkeypatch)
     monkeypatch.setattr(p.ib, "disconnect", Mock(), raising=False)
-    monkeypatch.setattr(route, "_utc_now", lambda: NOW)
     build = route.build_observe_runtime
     monkeypatch.setattr(route, "build_observe_runtime", lambda wiring, **kw: build(
         wiring, monotonic=p.runtime.monotonic, **kw))
@@ -126,22 +172,20 @@ def inputs(monkeypatch, authorized):
         SIGNAL_STATE=p.ns.signal_state,
     ).items():
         monkeypatch.setenv(PREFIX + key, value)
-    storage = Mock()
-    monkeypatch.setattr(auth.storage, "Client", storage)
-    return p, stream, storage
+    return p, stream
 
 
 @pytest.mark.parametrize("failure", [None, "upload", "pin", "account"])
 def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inputs, failure):
-    main, client, verifier = authorized
-    p, stream, storage = inputs
+    main, client, verifier, storage = authorized
+    p, stream = inputs
     connect = Mock(return_value=p.ib)
     monkeypatch.setattr(route, "connect_ib", connect)
     bucket = storage.return_value.bucket
     blob = bucket.return_value.blob
     upload = blob.return_value.upload_from_string
     if failure == "upload":
-        upload.side_effect = TimeoutError(ACCOUNT + "private")
+        upload.side_effect = [TimeoutError(ACCOUNT + "private"), None]
     if failure == "pin":
         monkeypatch.setenv(PREFIX + "CAP_SHA256", "0"*64)
     if failure == "account":
@@ -155,14 +199,17 @@ def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inpu
     p.ib.disconnect.assert_called_once()
     if failure:
         assert result.status_code == 503
-        assert upload.call_count == int(failure == "upload")
+        if failure == "upload":
+            payload = check_call(blob, result, "observe", "error", artifact="reports/", failed=True,
+                                 exception="TimeoutError")
+            assert json.loads(payload)["status"] == "observed"
+        else:
+            exception = "PilotLimitError" if failure == "pin" else "PilotWiringError"
+            check_call(blob, result, "observe", "error", exception=exception)
         return
     assert result.status_code == 200 and result.json["status"] == "observed", result.json
-    bucket.assert_called_once_with(B[5:-1])
-    assert blob.call_args.args[0].startswith("reports/")
-    upload.assert_called_once()
-    assert upload.call_args.kwargs == dict(content_type="application/json", if_generation_match=0)
-    assert json.loads(upload.call_args.args[0]) == result.json
+    assert [c.args for c in bucket.call_args_list] == [(B[5:-1],)] * 2
+    assert json.loads(check_call(blob, result, "observe", "completed", artifact="reports/")) == result.json
     stream.check_cleanup()
 
 
@@ -177,13 +224,15 @@ def test_pilot_rejects_invalid_client_before_transport(client_id, readonly):
 
 @pytest.mark.parametrize("client_id", [0, -1])
 def test_observe_rejects_client_before_host_lookup(monkeypatch, authorized, client_id):
-    main, client, _ = authorized
+    main, client, _, storage = authorized
     monkeypatch.setattr(main, "IB_CLIENT_ID", client_id)
     host, preflight = Mock(), Mock()
     monkeypatch.setattr(main, "get_ib_host", host)
     monkeypatch.setattr(connection, "probe_tcp_endpoint", preflight)
     result = client.post(PATH, json={}, headers=HEADERS)
     assert result.status_code == 503
+    check_call(storage.return_value.bucket.return_value.blob, result, "observe", "error",
+               exception="PilotWiringError")
     host.assert_not_called()
     preflight.assert_not_called()
     assert not main.STRATEGY_RUN_LOCK.locked()
@@ -214,8 +263,8 @@ def _partial_login(monkeypatch, ib, sdk):
 @pytest.mark.parametrize("port", [4002, 7497])
 def test_positive_login_no_binding_and_timeout_is_redacted(monkeypatch, authorized, inputs, capsys, caplog, port):
     caplog.set_level(logging.WARNING)
-    main, client, _ = authorized
-    p, stream, storage = inputs
+    main, client, _, storage = authorized
+    p, stream = inputs
     monkeypatch.setattr(main, "IB_PORT", port)
     monkeypatch.setattr(main, "IB_CLIENT_ID", 1)
     monkeypatch.setattr(main, "IB_CONNECT_TIMEOUT_SECONDS", 1)
@@ -233,9 +282,10 @@ def test_positive_login_no_binding_and_timeout_is_redacted(monkeypatch, authoriz
     timeout = "account updates for <account-id> request timed out"
     assert timeout in stderr and timeout in caplog.messages
     assert ACCOUNT not in stderr and ACCOUNT not in repr([vars(record) for record in caplog.records])
-    upload = storage.return_value.bucket.return_value.blob.return_value.upload_from_string
-    assert json.loads(upload.call_args.args[0]) == result.json
-    assert ACCOUNT not in upload.call_args.args[0] and ACCOUNT.encode() not in result.data
+    blob = storage.return_value.bucket.return_value.blob
+    payload = check_call(blob, result, "observe", "completed", artifact="reports/")
+    assert json.loads(payload) == result.json
+    assert ACCOUNT not in payload and ACCOUNT.encode() not in result.data
     stream.check_cleanup()
 
 
@@ -265,7 +315,7 @@ def test_connection_filters_redact_formatted_arguments_and_exceptions(caplog):
     "EXECUTION_MARKER", "LEASE_STATE", "APPROVAL_PREFIX", "STOP_OBJECT",
 ])
 def test_overlapping_reports_return_refusal_without_upload(monkeypatch, authorized, key):
-    _, client, _ = authorized
+    _, client, _, storage = authorized
     monkeypatch.setenv(PREFIX + "OBSERVE_REPORTS", env()[PREFIX + key].rstrip("/") + "/reports/")
     upload = Mock()
     monkeypatch.setattr(route, "_publish", upload)
@@ -273,6 +323,7 @@ def test_overlapping_reports_return_refusal_without_upload(monkeypatch, authoriz
     assert result.status_code == 503 and result.json["status"] == "blocked"
     assert result.json["reasons"] == ["namespace_overlap"]
     upload.assert_not_called()
+    storage.assert_not_called()
 
 
 @pytest.mark.parametrize("reports,matched,reason", [
@@ -280,9 +331,9 @@ def test_overlapping_reports_return_refusal_without_upload(monkeypatch, authoriz
     (B + "protected-fuse/", False, "fuse_binding_mismatch"),
     (B + "protected-fuse/", True, "namespace_overlap"),
 ])
-def test_fuse_binding_and_parent_prefix_never_publish_on_refusal(monkeypatch, authorized, inputs, reports, matched, reason):
-    main, client, _ = authorized
-    p, _, storage = inputs
+def test_fuse_binding_and_parent_prefix_never_publish_report_on_refusal(monkeypatch, authorized, inputs, reports, matched, reason):
+    main, client, _, storage = authorized
+    p, _ = inputs
     name = "pilot-execution-limits.v1"
     pinned = B + "protected-fuse/current.json"
     p.docs[name] = json.dumps(json.loads(p.docs[name]) | dict(fuse_source=pinned))
@@ -295,13 +346,17 @@ def test_fuse_binding_and_parent_prefix_never_publish_on_refusal(monkeypatch, au
     assert result.status_code == 503 and result.json["status"] == "blocked"
     assert result.json["reasons"] == [reason]
     assert pinned.encode() not in result.data and ACCOUNT.encode() not in result.data
-    storage.assert_not_called()
+    if matched:
+        storage.assert_not_called()
+    else:
+        check_call(storage.return_value.bucket.return_value.blob, result, "observe", "blocked",
+                   exception="PilotWiringError", reports=reports)
     assert p.ib.disconnect.call_count == int(not matched)
     assert not main.STRATEGY_RUN_LOCK.locked()
 
 
-def test_mismatched_lease_returns_refusal_without_upload(monkeypatch, authorized):
-    _, client, _ = authorized
+def test_mismatched_lease_returns_refusal_without_report(monkeypatch, authorized):
+    _, client, _, storage = authorized
     monkeypatch.setenv(PREFIX + "LEASE_STATE", B + "paper/wrong-lease")
     upload = Mock()
     monkeypatch.setattr(route, "_publish", upload)
@@ -309,3 +364,41 @@ def test_mismatched_lease_returns_refusal_without_upload(monkeypatch, authorized
     assert result.status_code == 503 and result.json["status"] == "blocked"
     assert result.json["reasons"] == ["lease_binding_mismatch"]
     upload.assert_not_called()
+    check_call(storage.return_value.bucket.return_value.blob, result, "observe", "blocked",
+               exception="PilotWiringError")
+
+
+@pytest.mark.parametrize("failure", ["account", "connect", "disconnect", "blocked", "receipt"])
+def test_observe_call_outcomes(monkeypatch, authorized, failure):
+    main, client, _, storage = authorized
+    blob = storage.return_value.bucket.return_value.blob
+    upload = blob.return_value.upload_from_string
+    connect = Mock()
+    monkeypatch.setattr(route, "connect_ib", connect)
+    monkeypatch.setattr(route, "build_observe_runtime", Mock())
+    report = {"status": "blocked", "reasons": ["PILOT_BASELINE_MISSING"]}
+    monkeypatch.setattr(route, "run_pilot_observe", lambda runtime: report)
+    error = TimeoutError(ACCOUNT + "private")
+    if failure == "account":
+        monkeypatch.setattr(main, "ACCOUNT_IDS", ["other"])
+    elif failure == "connect":
+        connect.side_effect = error
+    elif failure == "disconnect":
+        connect.return_value.disconnect.side_effect = error
+    elif failure == "receipt":
+        upload.side_effect = [None, error]
+    result = client.post(PATH, json={}, headers=HEADERS)
+    assert not main.STRATEGY_RUN_LOCK.locked()
+    if failure == "receipt":
+        assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
+        assert upload.call_count == 2 and json.loads(upload.call_args_list[0].args[0]) == report
+    elif failure == "blocked":
+        assert result.status_code == 200
+        assert json.loads(check_call(blob, result, "observe", "blocked", artifact="reports/")) == report
+    else:
+        assert result.status_code == 503
+        if failure == "account":
+            connect.assert_not_called()
+            check_call(blob, result, "observe", "config_invalid")
+        else:
+            check_call(blob, result, "observe", "error", exception="TimeoutError")
