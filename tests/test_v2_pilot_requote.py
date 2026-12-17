@@ -332,3 +332,164 @@ def test_reconnect_zero_fill_can_settle_from_completed_order_without_callback(mo
     _closed(pilot)
     _call(pilot, 0, settled=True)
     assert len(pilot.ib.cancels) == 1 and not pilot.runtime._working
+
+
+def _near_cutoff(monkeypatch, seconds_before, *, smoke=False):
+    pilot = _pilot(monkeypatch, smoke=smoke)
+    # Advance directly from the fixture's 10:00 ET baseline to the last half hour.
+    pilot.runtime = replace(pilot.runtime, max_observation_gap=timedelta(hours=6))
+    pilot.seed_baseline()
+    _tick(pilot, 5 * 3600 + 30 * 60 - seconds_before)
+    return pilot
+
+
+@pytest.mark.parametrize("smoke", [False, True])
+def test_cutoff_stops_selection_before_any_claim_or_grant(monkeypatch, smoke):
+    pilot = _near_cutoff(monkeypatch, 0, smoke=smoke)
+    grants = _count_reserves(monkeypatch)
+    for seconds in (0, 25 * 60):
+        _tick(pilot, seconds)
+        evidence = _call(pilot, 0)
+        assert evidence.alerts == ("PILOT_PLACEMENT_WINDOW_CLOSED",)
+        assert evidence.planned == 1 and not evidence.unresolved
+    assert not grants and not pilot.ib.cancels
+    assert not any(key.endswith(("/qld/1.json", "/qld/smoke.json")) for key in pilot.objects)
+
+
+def test_cutoff_crossed_during_final_checks_refuses_dispatch(monkeypatch):
+    pilot = _near_cutoff(monkeypatch, 1)
+    final = _PilotCycle._final
+
+    def delayed(cycle, order):
+        final(cycle, order)
+        pilot.ib.now += timedelta(seconds=1)
+
+    monkeypatch.setattr(_PilotCycle, "_final", delayed)
+    result = pilot.run()
+    assert result.status == "blocked" and result.reasons == ("PILOT_PLACEMENT_WINDOW_CLOSED",)
+    assert result.evidence is not None and result.evidence.alerts == result.reasons
+    assert not pilot.ib.writes and not pilot.risk.read_state().pending
+
+
+def test_complete_fill_at_cutoff_settles_without_next_placement(monkeypatch):
+    pilot = _near_cutoff(monkeypatch, 1)
+    _call(pilot, 1)
+    _fill_buy(pilot)
+    _tick(pilot, 1)
+    assert _call(pilot, 0).alerts == ("PILOT_PLACEMENT_WINDOW_CLOSED",)
+    assert not pilot.risk.read_state().pending and not pilot.ib.cancels
+    assert pilot.risk.read_state().filled_turnover_usd == 100
+
+
+@pytest.mark.parametrize("age", [1, 301])
+def test_cutoff_cancels_once_then_settles_on_reconnect_without_requote(monkeypatch, age):
+    pilot = _near_cutoff(monkeypatch, age)
+    _call(pilot, 1)
+    [item] = pilot.risk.read_state().pending
+    _tick(pilot, age - 1)
+    _restart(pilot)
+    send = pilot.ib.cancelOrder
+
+    def cancel(order):
+        [key] = _requests(pilot)
+        assert json.loads(pilot.objects[key])["metadata"]["end_of_day"] is True
+        return send(order)
+
+    pilot.ib.cancelOrder = cancel
+    for status in ("Submitted", "Submitted", "PendingCancel"):
+        _working(pilot, status=status)
+        evidence = _call(pilot, 0)
+        assert not evidence.alerts and evidence.unresolved == 1
+        assert pilot.risk.read_state().pending[0].reservation_id == item.reservation_id
+        _tick(pilot, 300)
+    [key] = _requests(pilot)
+    assert pilot.objects.versions[key] == 1
+    [order] = pilot.ib.cancels
+    assert order.orderRef == item.attempt_id
+    _restart(pilot)
+    _closed(pilot)
+    _call(pilot, 0, settled=True)
+    _tick(pilot, 599)
+    assert not _call(pilot, 0).alerts
+    assert len(pilot.ib.writes) == len(pilot.ib.cancels) == 1
+    assert not any(key.endswith("/qld/2.json") for key in pilot.objects)
+
+
+def test_end_of_day_cancel_uncertainty_keeps_reservation_and_never_resends(monkeypatch):
+    pilot = _near_cutoff(monkeypatch, 300)
+    _call(pilot, 1)
+    _working(pilot)
+    _tick(pilot, 300)
+    send = pilot.ib.cancelOrder
+
+    def timeout(order):
+        send(order)
+        raise TimeoutError()
+
+    pilot.ib.cancelOrder = timeout
+    result = pilot.run()
+    assert result.status == "unknown" and result.reasons == ("PILOT_RECONCILIATION_REQUIRED",)
+    _restart(pilot)
+    _working(pilot)
+    assert _call(pilot, 0).unresolved == 1
+    assert len(_requests(pilot)) == len(pilot.ib.cancels) == len(pilot.ib.writes) == 1
+
+
+def test_request_write_crossing_close_does_not_send(monkeypatch):
+    pilot = _near_cutoff(monkeypatch, 60)
+    _call(pilot, 1)
+    _working(pilot)
+    _tick(pilot, 60 + 30 * 60 - 2)
+    create = _PilotSettlementStore._create
+
+    def delayed(store, aid, suffix, data):
+        created = create(store, aid, suffix, data)
+        pilot.ib.now += timedelta(seconds=2)
+        return created
+
+    monkeypatch.setattr(_PilotSettlementStore, "_create", delayed)
+    assert pilot.run().reasons == ("FUSE_SESSION_BLOCKED",)
+    assert len(_requests(pilot)) == 1 and not pilot.ib.cancels
+    assert pilot.risk.read_state().pending
+
+
+@pytest.mark.parametrize("fault", ["smoke", "stop", "client", "loss"])
+def test_cutoff_preserves_ineligible_working_order(monkeypatch, fault):
+    smoke = fault == "smoke"
+    pilot = _near_cutoff(monkeypatch, 300, smoke=smoke)
+    _call(pilot, 1, smoke=smoke)
+    trade = _working(pilot)
+    [item] = pilot.risk.read_state().pending
+    _tick(pilot, 300)
+    if fault == "stop":
+        pilot.halt.update(halted=True, reason="OWNER_HALT")
+    elif fault == "client":
+        pilot.ib.client = SimpleNamespace(clientId=2)
+    elif fault == "loss":
+        _breach(pilot)
+    result = pilot.run()
+    if fault == "stop":
+        _assert_cancel_blocked(pilot, result, "CENTRAL_HALT:OWNER_HALT", trade, item)
+    assert not pilot.ib.cancels and not _requests(pilot)
+    assert len(pilot.ib.writes) == 1 and pilot.ib.active == [trade]
+    assert pilot.risk.read_state().pending[0].attempt_id == item.attempt_id
+
+
+def test_end_of_day_cancel_is_separate_from_three_requote_requests(monkeypatch):
+    pilot = _near_cutoff(monkeypatch, 4 * 301)
+    for _ in range(3):
+        _call(pilot, 1)
+        _working(pilot)
+        _tick(pilot, 301)
+        assert _call(pilot, 0).alerts == ("PILOT_REQUOTE_PENDING",)
+        _closed(pilot)
+        _call(pilot, 0, settled=True)
+    _call(pilot, 1)
+    _working(pilot)
+    _tick(pilot, 301)
+    assert not _call(pilot, 0).alerts
+    requests = [json.loads(pilot.objects[key])["metadata"] for key in _requests(pilot)]
+    assert len(requests) == len(pilot.ib.cancels) == 4
+    assert requests.count({"symbol": "QLD", "trade_date": DAY.isoformat()}) == 3
+    assert sum(row.get("end_of_day", False) for row in requests) == 1
+    assert not any(key.endswith("/requote-limit.json") for key in pilot.objects)

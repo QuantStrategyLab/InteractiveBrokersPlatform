@@ -209,6 +209,16 @@ def test_regular_session_dst_early_close_and_holiday(limits, instant, allowed):
         assert result.reason == "FUSE_SESSION_BLOCKED" and not result.quotes
 
 
+@pytest.mark.parametrize("cutoff", ["2025-07-02T19:30:00Z", "2025-07-03T16:30:00Z"])
+def test_placement_cutoff_uses_regular_and_early_xnys_closes(limits, cutoff):
+    boundary = datetime.fromisoformat(cutoff)
+    market = cycle(limits, now=boundary)
+    assert market.allowed and market.market_close == boundary + timedelta(minutes=30)
+    assert not market.placement_closed(boundary - SECOND)
+    assert market.placement_closed(boundary)
+    assert market.placement_closed(boundary + SECOND)
+
+
 def test_collection_crosses_early_close(limits):
     close = datetime.fromisoformat("2025-07-03T17:00:00Z")
     start = close - 2 * SECOND

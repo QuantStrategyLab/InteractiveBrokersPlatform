@@ -23,6 +23,7 @@ from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import track_submission
 from .v2_pilot_live_outcomes import _REVIEW, _identity
+from .v2_pilot_market import PLACEMENT_CLOSED
 from .v2_pilot_quotes import check_contract
 from .v2_pilot_runtime import _require
 from .v2_pre_submit_guard import V2PreSubmitBlocked
@@ -148,6 +149,7 @@ def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
     def pre_place() -> None:
         try:
             cycle._final(order)
+            _require(not cycle.market.placement_closed(r.now()), PLACEMENT_CLOSED)
         except (SessionGuardRejected, AccountSubmissionError):
             raise
         except PilotCapRejected as exc:

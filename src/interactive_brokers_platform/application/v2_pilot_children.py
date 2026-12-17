@@ -76,9 +76,10 @@ def _child_fills(session, settlement, attempts, intent_id, digest, quantity) -> 
             return quantity
         if ("pilot_resolution" in attempt and attempt["certainty"] == "TERMINAL"
                 and attempt["observation"]["status"] in ("Cancelled", "ApiCancelled")
-                and _matches(session, aid, attempt, intent_id, digest, quantity)
-                and settlement._read(aid, CANCEL_REQUEST) is not None):
-            return int(attempt["filled_quantity"])
+                and _matches(session, aid, attempt, intent_id, digest, quantity)):
+            request = settlement._read(aid, CANCEL_REQUEST)
+            if request is not None and not request.get("end_of_day"):
+                return int(attempt["filled_quantity"])
     return None
 
 

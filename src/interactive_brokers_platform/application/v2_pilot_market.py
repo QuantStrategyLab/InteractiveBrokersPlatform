@@ -16,6 +16,8 @@ from quant_platform_kit.markets.sessions import MarketSessionWindow, resolve_mar
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError, PilotQuote
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+PLACEMENT_CLOSED = "PILOT_PLACEMENT_WINDOW_CLOSED"
+
 
 @dataclass(frozen=True)
 class BrokerQuote:
@@ -45,6 +47,11 @@ class PilotMarketDecision:
     clock_offset: timedelta | None = None
     recheck: Callable[[datetime], str | None] | None = field(default=None, compare=False, repr=False)
     market_open: datetime | None = None
+    market_close: datetime | None = None
+
+    def placement_closed(self, now: datetime) -> bool:
+        assert self.market_close is not None
+        return now >= self.market_close - timedelta(minutes=30)
 
     @property
     def allowed(self) -> bool:
@@ -282,4 +289,4 @@ def read_pilot_market(
         return PilotMarketDecision("PILOT_QUOTE_INVALID", clock_offset=offset)
 
     recheck = partial(_recheck, clock, window, limits, events, monotonic)
-    return PilotMarketDecision(None, MappingProxyType(quotes), offset, recheck, window.market_open)
+    return PilotMarketDecision(None, MappingProxyType(quotes), offset, recheck, window.market_open, window.market_close)
