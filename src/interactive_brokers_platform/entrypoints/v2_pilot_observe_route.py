@@ -7,7 +7,7 @@ import os
 from flask import request
 from quant_platform_kit.ibkr.connection import connect_ib
 
-from .v2_pilot_execute_route import finish_call
+from .v2_pilot_execute_route import finish_call, record_exception
 from .v2_pilot_observe import run_pilot_observe
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_observe import build_observe_runtime
@@ -59,7 +59,7 @@ def _observe_request(main, call: dict):
         call["cycle_receipt_key"] = _publish(deployment.observe_reports, report)
         return report, 200
     except PilotWiringError as exc:
-        call["exception"] = type(exc).__name__
+        record_exception(call, exc)
         if exc.reason in {"fuse_binding_mismatch", "lease_binding_mismatch", "namespace_overlap", "legacy_namespace_overlap"}:
             return {"status": "blocked", "reasons": [exc.reason], "roll": None, "plan": None}, 503
         return {"error": "observe_read_or_publish_failed"}, 503

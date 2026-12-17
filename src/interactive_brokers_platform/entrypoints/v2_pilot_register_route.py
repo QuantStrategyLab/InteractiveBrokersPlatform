@@ -9,7 +9,7 @@ import os
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.markets.sessions import resolve_market_session
 
-from .v2_pilot_execute_route import finish_call
+from .v2_pilot_execute_route import finish_call, record_exception
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_facts import _ET
@@ -82,7 +82,7 @@ def _registration(main, mode: str, call: dict):
             return {"status": "skipped", "reasons": ["NOT_A_SESSION"]}, 200
         return _run(main, deployment, now.astimezone(_ET).date(), call)
     except Exception as exc:
-        call["exception"] = type(exc).__name__
+        record_exception(call, exc)
         return {"error": "registration_failed"}, 503
 
 

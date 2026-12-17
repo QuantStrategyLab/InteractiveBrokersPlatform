@@ -12,8 +12,11 @@ from unittest.mock import Mock
 import ib_insync
 import pandas_market_calendars
 import pytest
+from google.auth.credentials import AnonymousCredentials
+from google.cloud.storage import Client as StorageClient
 from quant_platform_kit.common.strategy_release import StrategyReleaseIdentity
 from quant_platform_kit.risk.central_halt import build_halt_marker
+from requests import Request, Response
 
 from interactive_brokers_platform.entrypoints import v2_pilot_execute_route as route
 from interactive_brokers_platform.application import v2_pilot_fuse as fuse
@@ -31,7 +34,7 @@ from tests.test_v2_paper_execute_route import _env, _group, _target
 from tests.test_v2_pilot_config import ACCOUNT, LIMITS, NOW
 from tests.test_v2_pilot_flex import SECRETS
 from tests.test_v2_pilot_observe_route import AUDIENCE, CLAIMS, HEADERS, REPORTS, check_call
-from tests.test_v2_pilot_wiring import B, DOCS, LIVE_ACCOUNT, env, live_env
+from tests.test_v2_pilot_wiring import B, DOCS, LIVE_ACCOUNT, PEER, env, live_env
 
 PAPER = "/v2-pilot-paper"
 LIVE = "/v2-pilot-live"
@@ -452,3 +455,98 @@ def test_account_in_object_key_cannot_enter_call_receipt(monkeypatch, service):
     service.blob.assert_called_once()
     assert service.blob.call_args.args[0].startswith("receipts/" + ACCOUNT + "/")
     service.run.assert_called_once()
+
+
+def test_storage_client_does_not_retry_call_upload(monkeypatch, service):
+    monkeypatch.setattr(route, "_utc_now", lambda: NOW.replace(day=25))
+    posts = []
+
+    def send(method, url, **kwargs):
+        response = Response()
+        response.request = Request(method, url).prepare()
+        response._content = b"{}"
+        response.status_code = 200
+        if method == "POST":
+            posts.append(url)
+            if len(posts) == 1:
+                response.status_code = 503
+        return response
+
+    transport = Mock()
+    transport.request.side_effect = send
+    service.storage.return_value = StorageClient(project="synthetic", credentials=AnonymousCredentials(), _http=transport)
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert len(posts) == 1 and "ifGenerationMatch=0" in posts[0]
+    assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
+
+
+@pytest.mark.parametrize("peer", [
+    None, {}, {k: v for k, v in PEER.items() if k != "execution_marker"}, dict(PEER, execution_marker=""),
+    dict(PEER, gateway_session=" "), dict(PEER, account_id=""),
+])
+def test_incomplete_peer_cannot_authorize_call_destination(monkeypatch, service, peer):
+    if not peer or not peer.get("execution_marker"):
+        monkeypatch.setenv(PREFIX + "RECEIPTS", PEER["execution_marker"] + "/receipts/")
+    if peer is None:
+        monkeypatch.delenv(PREFIX + "PEER_NAMESPACE_JSON")
+    else:
+        monkeypatch.setenv(PREFIX + "PEER_NAMESPACE_JSON", json.dumps(peer))
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert result.status_code == 503 and result.json == {"error": "execute_not_started"}
+    service.storage.assert_not_called()
+    service.connect.assert_not_called()
+
+
+def test_account_binding_refusal_cannot_publish_under_runtime_account(monkeypatch, service):
+    runtime_account = "DU" + "9" * 7
+    monkeypatch.setattr(service.main, "ACCOUNT_IDS", [runtime_account])
+    monkeypatch.setenv(PREFIX + "RECEIPTS", B + "receipts/" + runtime_account + "/")
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert result.status_code == 503 and result.json == {"error": "execute_configuration_invalid"}
+    service.storage.assert_not_called()
+
+
+@pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
+@pytest.mark.parametrize("account", [ACCOUNT, LIVE_ACCOUNT])
+def test_holiday_call_prefix_excludes_both_accounts(monkeypatch, service, account):
+    monkeypatch.setattr(route, "_utc_now", lambda: NOW.replace(day=25))
+    monkeypatch.setenv(PREFIX + "RECEIPTS", B + "receipts/" + account + "/")
+    result = service.client.post(service.path, json={}, headers=HEADERS)
+    assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
+    service.storage.assert_not_called()
+    service.connect.assert_not_called()
+
+
+@pytest.mark.parametrize("path", [
+    "paper/capital.initialized", "live/capital.initialized", "live/marker", "legacy/state",
+    "legacy/state.scaling.json", "legacy/claims", "legacy/halt",
+])
+def test_early_call_checks_protected_objects_without_preflight(monkeypatch, service, path):
+    monkeypatch.setenv("IBKR_V2_PAPER_STATE_GCS_URI", B + "legacy/state")
+    monkeypatch.setenv("IBKR_V2_PAPER_CLAIM_GCS_PREFIX", B + "legacy/claims/")
+    monkeypatch.setenv("IBKR_V2_PAPER_HALT_MARKER_GCS_URI", B + "legacy/halt")
+    monkeypatch.setenv(PREFIX + "RECEIPTS", B + path + "/receipts/")
+    result = service.client.post(PAPER, json={"unexpected": True}, headers=HEADERS)
+    assert result.status_code == 400
+    service.storage.assert_not_called()
+
+
+@pytest.mark.parametrize("key,value", [
+    (PREFIX + "LEASE_STATE", B + "paper/wrong-lease"),
+    (PREFIX + "SIGNAL_STATE", PEER["signal_state"]),
+    ("IBKR_V2_PAPER_STATE_GCS_URI", PEER["capital_state"]),
+])
+def test_execution_isolation_refusal_skips_even_disjoint_receipts(monkeypatch, service, key, value):
+    monkeypatch.setenv(key, value)
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert result.status_code == 503 and result.json == {"error": "execute_not_started"}
+    service.storage.assert_not_called()
+    service.connect.assert_not_called()
+
+
+def test_fuse_refusal_after_connect_preserves_unknown_without_upload(monkeypatch, service):
+    monkeypatch.setattr(route, "build_pilot_runtime", Mock(side_effect=PilotWiringError("fuse_binding_mismatch")))
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert result.status_code == 500 and result.json["error"] == "execute_outcome_unknown"
+    service.storage.assert_not_called()
+    service.connect.return_value.disconnect.assert_called_once()

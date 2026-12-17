@@ -21,7 +21,7 @@ from interactive_brokers_platform.entrypoints import v2_pilot_observe_route as r
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from tests.test_v2_paper_execute_route import _env, _group, _target
 from tests.test_v2_pilot_config import ACCOUNT, NOW
-from tests.test_v2_pilot_flex import SECRETS
+from tests.test_v2_pilot_flex import SECRETS, _session
 from tests.test_v2_pilot_observe import _runtime
 from tests.test_v2_pilot_wiring import B, LIVE_ACCOUNT, env, live_env
 from tests.test_v2_pre_submit_guard import PILOT_ACCOUNT
@@ -34,13 +34,14 @@ CLAIMS = {"iss": "https://accounts.google.com", "sub": "scheduler"}
 
 
 def check_call(blob, response, operation, outcome, *, mode="paper", artifact=None, received=NOW,
-               scheduled=None, exception=None, failed=False, reports=REPORTS):
+               scheduled=None, exception=None, failed=False):
     upload = blob.return_value.upload_from_string
     assert blob.call_count == upload.call_count == 1 + int(artifact is not None)
-    for write in upload.call_args_list:
-        assert write.kwargs == {"content_type": "application/json", "if_generation_match": 0}
+    options = {"content_type": "application/json", "if_generation_match": 0}
+    assert upload.call_args.kwargs == {**options, "retry": None}
     cycle_key = None
     if artifact:
+        assert upload.call_args_list[0].kwargs == options
         cycle_key = blob.call_args_list[0].args[0]
         assert re.fullmatch(artifact + r"[a-f0-9]{32}\.json", cycle_key)
     payload = upload.call_args.args[0]
@@ -49,7 +50,7 @@ def check_call(blob, response, operation, outcome, *, mode="paper", artifact=Non
     receipt = json.loads(payload)
     call_id = receipt["call_id"]
     assert UUID(call_id).version == 4 and UUID(call_id).hex == call_id
-    prefix = reports.removeprefix(B).rstrip("/") if operation == "observe" else mode + "/receipts"
+    prefix = "reports" if operation == "observe" else mode + "/receipts"
     day = received.astimezone(ZoneInfo("America/New_York")).date()
     assert blob.call_args.args[0] == f"{prefix}/calls/{day}/{call_id}.json"
     body = response.json
@@ -213,6 +214,21 @@ def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inpu
     stream.check_cleanup()
 
 
+@pytest.mark.parametrize("section", ["StmtFunds", "FlexStatement"])
+def test_provisional_activity_preserves_public_reason(monkeypatch, authorized, inputs, section):
+    _, client, _, storage = authorized
+    p, _ = inputs
+    monkeypatch.setattr(route, "connect_ib", Mock(return_value=p.ib))
+    activity = p.runtime.read_flex().content
+    _session(monkeypatch, activity.replace(f'{section} status="Final"'.encode(),
+                                           f'{section} status="Provisional"'.encode()))
+    result = client.post(PATH, json={}, headers=HEADERS)
+    assert result.status_code == 200 and result.json["status"] == "blocked"
+    assert result.json["reasons"] == ["ACTIVITY_NOT_FINAL_" + section]
+    blob = storage.return_value.bucket.return_value.blob
+    assert json.loads(check_call(blob, result, "observe", "blocked", artifact="reports/")) == result.json
+
+
 @pytest.mark.parametrize("client_id", [0, -1, True, "1"])
 @pytest.mark.parametrize("readonly", [True, False])
 def test_pilot_rejects_invalid_client_before_transport(client_id, readonly):
@@ -346,11 +362,7 @@ def test_fuse_binding_and_parent_prefix_never_publish_report_on_refusal(monkeypa
     assert result.status_code == 503 and result.json["status"] == "blocked"
     assert result.json["reasons"] == [reason]
     assert pinned.encode() not in result.data and ACCOUNT.encode() not in result.data
-    if matched:
-        storage.assert_not_called()
-    else:
-        check_call(storage.return_value.bucket.return_value.blob, result, "observe", "blocked",
-                   exception="PilotWiringError", reports=reports)
+    storage.assert_not_called()
     assert p.ib.disconnect.call_count == int(not matched)
     assert not main.STRATEGY_RUN_LOCK.locked()
 
@@ -364,8 +376,7 @@ def test_mismatched_lease_returns_refusal_without_report(monkeypatch, authorized
     assert result.status_code == 503 and result.json["status"] == "blocked"
     assert result.json["reasons"] == ["lease_binding_mismatch"]
     upload.assert_not_called()
-    check_call(storage.return_value.bucket.return_value.blob, result, "observe", "blocked",
-               exception="PilotWiringError")
+    storage.assert_not_called()
 
 
 @pytest.mark.parametrize("failure", ["account", "connect", "disconnect", "blocked", "receipt"])

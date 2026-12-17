@@ -181,11 +181,12 @@ def test_candidates_must_be_isolated(monkeypatch, service, prefix):
         monkeypatch.delenv(CANDIDATES)
     else:
         monkeypatch.setenv(CANDIDATES, prefix)
-    with pytest.raises(PilotWiringError):
+    with pytest.raises(PilotWiringError) as caught:
         load_deployment()
     result = service.post()
     assert result.status_code == 503
-    if prefix in (B + "paper/", B + "paper/receipts/", B + "paper/receipts/sub/"):
+    if prefix is not None and prefix.endswith("/"):
+        assert caught.value.reason in {"namespace_overlap", "legacy_namespace_overlap"}
         service.upload.assert_not_called()
     else:
         check_call(service.blob, result, "register-capture", "error", exception="PilotWiringError")
@@ -365,16 +366,22 @@ def test_registration_call_failures(monkeypatch, service, failure):
     assert not service.main.STRATEGY_RUN_LOCK.locked()
 
 
-@pytest.mark.parametrize("failure", ["receipt", "missing_prefix"])
+@pytest.mark.parametrize("failure", ["receipt", "missing_prefix", "account_in_prefix", "account_in_candidate"])
 def test_capture_call_receipt_failure_keeps_candidate(monkeypatch, service, failure):
+    candidate = "paper/candidates/"
     if failure == "receipt":
         service.upload.side_effect = [None, TimeoutError("private")]
+    elif failure == "account_in_prefix":
+        monkeypatch.setenv(PREFIX + "RECEIPTS", B + "receipts/" + service.pilot.ns.account_id + "/")
+    elif failure == "account_in_candidate":
+        candidate += service.pilot.ns.account_id + "/"
+        monkeypatch.setenv(CANDIDATES, B + candidate)
     else:
         monkeypatch.delenv(PREFIX + "RECEIPTS")
     result = service.post()
     assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
     assert service.upload.call_count == (2 if failure == "receipt" else 1)
-    assert service.blob.call_args_list[0].args[0].startswith("paper/candidates/")
+    assert service.blob.call_args_list[0].args[0].startswith(candidate)
     assert json.loads(service.upload.call_args_list[0].args[0])["initial_signal"]
     service.connect.assert_called_once()
     assert not service.bucket.documents

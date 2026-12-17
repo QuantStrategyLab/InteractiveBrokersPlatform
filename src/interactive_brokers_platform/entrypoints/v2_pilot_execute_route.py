@@ -9,7 +9,6 @@ import re
 from uuid import uuid4
 
 from flask import request
-from quant_platform_kit.common.jsonio import strict_json_loads
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.markets.sessions import resolve_market_session
 
@@ -19,12 +18,13 @@ from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_pilot_runtime
 from ..application.v2_pilot_facts import _ET
 from ..application.v2_pilot_route_auth import (
-    _public_reason, _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
+    _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
 )
 from ..application.v2_pilot_signal_inputs import signal_date_for
-from ..application.v2_pilot_wiring import _ACCOUNT_NUMBER, PilotWiring, connect_broker, read_gcs_object, require_client_id
+from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
 from ..application.v2_pilot_wiring_config import (
-    LEGACY_PAPER_URIS, PREFIX, PilotWiringError, _output_prefix, _overlap, load_deployment,
+    LEGACY_PAPER_URIS, PREFIX, SERVICE_MODES, PilotWiringError, _ACCOUNT, _output_prefix, _overlap,
+    _peer, _read, _resources, load_deployment,
 )
 
 
@@ -40,19 +40,21 @@ def _scheduled_at() -> str | None:
     return value
 
 
-def _call_prefix(suffix: str, cycle_key: str | None) -> str:
+def _call_prefix(main, suffix: str, cycle_key: str | None) -> str:
     # Early refusals cannot depend on a valid deployment. Check the destination
     # against both accounts and the other protected objects independently.
     prefix = _output_prefix(os.environ, suffix)
-    peer = strict_json_loads(os.getenv(PREFIX + "PEER_NAMESPACE_JSON", "{}"))
-    if cycle_key and any(account in cycle_key for account in (os.environ[PREFIX + "ACCOUNT_ID"], peer["account_id"])):
+    mode = SERVICE_MODES[main.SERVICE_NAME]
+    peer = _peer(os.environ[PREFIX + "PEER_NAMESPACE_JSON"], mode)
+    account = _read(os.environ, "ACCOUNT_ID", _ACCOUNT[mode])
+    accounts = (account, peer.account_id, *main.ACCOUNT_IDS)
+    if any(identifier in prefix or identifier in (cycle_key or "") for identifier in accounts):
         raise PilotWiringError("account_in_receipt_key")
     protected = [value for name, value in os.environ.items()
                  if name != PREFIX + suffix and (name.startswith(PREFIX) or name in LEGACY_PAPER_URIS)]
-    protected.extend(peer.values())
+    protected.extend(_resources(peer))
     protected.extend((
         os.getenv(PREFIX + "CAPITAL_STATE", "") + ".initialized",
-        peer.get("capital_state", "") + ".initialized",
         os.getenv("IBKR_V2_PAPER_STATE_GCS_URI", "") + ".scaling.json",
     ))
     if any(_overlap(prefix, other) for other in protected):
@@ -79,21 +81,18 @@ def _outcome(body: dict, status: int, operation: str) -> str:
     }.get(body.get("status", ""), "error")
 
 
-def _call_reasons(body: dict, status: int) -> list[str]:
-    if "reasons" not in body:
-        return [body["error"]] if "error" in body else []
-    if status == 503:
-        # Only the observer's fixed, lowercase wiring refusals carry reasons here.
-        return body["reasons"]
-    return [
-        "PILOT_REASON_REDACTED" if _ACCOUNT_NUMBER.search(code) else _public_reason(code)
-        for code in body["reasons"]
-    ]
+def record_exception(call: dict, exc: Exception) -> None:
+    call["exception"] = type(exc).__name__
+    if isinstance(exc, PilotWiringError) and exc.reason in {
+        "namespace_overlap", "legacy_namespace_overlap", "fuse_binding_mismatch",
+        "lease_binding_mismatch", "account_in_receipt_key",
+    }:
+        call["isolation_refused"] = True
 
 
 def finish_call(main, operation: str, received_at: datetime, call: dict, response):
     body, status = response
-    if status == 403:
+    if status == 403 or call.get("isolation_refused"):
         return response
     outcome = _outcome(body, status, operation)
     if outcome == "already_registered":
@@ -102,14 +101,14 @@ def finish_call(main, operation: str, received_at: datetime, call: dict, respons
     call.update(
         schema_version="pilot-call-receipt.v1", call_id=call_id, received_at=received_at.isoformat(),
         service=main.SERVICE_NAME, operation=operation, scheduled_at=_scheduled_at(),
-        http_status=status, outcome=outcome, reasons=_call_reasons(body, status),
+        http_status=status, outcome=outcome, reasons=body.get("reasons", [body["error"]] if "error" in body else []),
         cycle_receipt_key=call.get("cycle_receipt_key"),
     )
     try:
         suffix = "OBSERVE_REPORTS" if operation == "observe" else "RECEIPTS"
-        prefix = _call_prefix(suffix, call["cycle_receipt_key"])
+        prefix = _call_prefix(main, suffix, call["cycle_receipt_key"])
         day = received_at.astimezone(_ET).date()
-        publish_json(f"{prefix}calls/{day}/", json.dumps(call), object_id=call_id)
+        publish_json(f"{prefix}calls/{day}/", json.dumps(call), call_id=call_id)
     except Exception:
         if status == 200:
             return {"error": "receipt_publish_failed"}, 500
@@ -139,7 +138,7 @@ def _execute(main, mode: str, call: dict):
         require_client_id(main.IB_CLIENT_ID)
         host = main.get_ib_host()
     except Exception as exc:
-        call["exception"] = type(exc).__name__
+        record_exception(call, exc)
         return {"error": "execute_not_started"}, 503
 
     # Even a failed handshake can mean the Gateway was reached.
@@ -162,7 +161,7 @@ def _execute(main, mode: str, call: dict):
         finally:
             wiring.broker().disconnect()
     except Exception as exc:
-        call["exception"] = type(exc).__name__
+        record_exception(call, exc)
         failure = {"error": "execute_outcome_unknown", "reasons": ["PILOT_RECONCILIATION_REQUIRED"]}
         if receipt is not None:
             failure["status"] = receipt.status
