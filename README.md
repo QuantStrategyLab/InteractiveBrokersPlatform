@@ -75,8 +75,13 @@ Schedule one execution job per service. The first call rolls a prior-session bas
 
 On both PAPER and LIVE, the account's first order must be a BUY. The pilot claims a one-share smoke order for the selected symbol at the ordinary ask limit. All checks and limits apply. Only the dispatching call records `smoke: true` in protected evidence. Once the journal confirms a terminal one-share fill for the claimed intent, the pilot recalculates the ordinary remainder from current holdings and frozen weights. It can submit that remainder in the call that settles the smoke order. The smoke claim persists across trading days.
 
-Each ordinary symbol has a separate create-only marker for the signal and trade dates. The pilot skips claimed symbols before allocating cash to new orders, including when the earlier order was cancelled, rejected or unfilled. Working orders still count against available cash and quantities. A `completed` receipt covers one call and can leave more orders for later calls.
+The pilot splits each ordinary order into at most 20 children per symbol for the signal and trade dates. Each child has a create-only marker at `<day-key>/<symbol>/<seq>`. The separate `/smoke` marker does not count toward this limit. The first ordinary marker freezes the side and the full remaining share count for the day. The pilot skips opposite-side orders and never increases that total when prices move.
 
+Before allocating cash, the pilot takes the smallest of the current whole-share delta from frozen weights, the unused part of the frozen share count and the shares that fit the approved order limit. Buys use the limit price. Sells use the higher of the limit and the ask. Working orders still consume cash and shares. The pilot checks the quantity and the rounded notional bound again before placement.
+
+Only a complete journal fill matching the previous child's allocation intent and sequence-specific order digest permits the next child. A cancellation, rejection, partial terminal fill or missing proof ends that symbol for the day. A `completed` receipt covers one call and can leave more orders for later calls.
+
+- `PILOT_CHILD_LIMIT` in protected evidence alerts means the symbol reached its 20th ordinary claim. Other eligible symbols can still proceed.
 - `PILOT_WORKING_ORDER_OPEN` blocks a new submission while a previous order is working.
 - `PILOT_EXECUTION_CLAIM_DENIED` means the pilot could not claim ownership or the selected execution marker.
 - `PILOT_SMOKE_REVIEW` requires Owner review if the first order would sell, the smoke claim cannot be verified or the journal lacks proof of the fill after reconciliation. Preserve the claim. The pilot never resends the smoke order.

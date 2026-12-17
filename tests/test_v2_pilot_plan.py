@@ -10,6 +10,7 @@ from quant_platform_kit.risk.pilot_execution_limits import (
     PilotLimitError, PilotQuote, PilotReservation, substitution_digest,
 )
 
+from interactive_brokers_platform.application.v2_pilot_children import PilotChild
 from interactive_brokers_platform.application.v2_pilot_plan import (
     PilotScalingState,
     QQQM_SUBSTITUTION_DIGEST,
@@ -74,7 +75,8 @@ def test_multisymbol_substitution_exact_floor_sells_first_and_no_double_scaling(
         target = exposure.nav_usd * plan.targets[symbol] // quote.ask
         held = exposure.holdings.get(symbol, D(0))
         assert type(order.quantity) is int
-        assert order.quantity == (target - held if order.side == "buy" else held - target)
+        delta = target - held if order.side == "buy" else held - target
+        assert order.quantity == min(delta, LIMITS.max_order_notional_usd // quote.ask)
         assert (order.order_type, order.time_in_force, order.account_id) == ("limit", "DAY", None)
         assert D(str(order.limit_price)) == (quote.ask if order.side == "buy" else quote.bid)
     weights.clear()
@@ -184,7 +186,7 @@ def test_no_sale_proceeds_and_reserve_comes_from_limits():
     snapshot = _snapshot(holdings={"QNDX": D(20)}, settled="105", available="102")
     limits = replace(LIMITS, cash_reserve_usd=D(4))
     plan = _plan({"GLD": 0.1}, snapshot=snapshot, limits=limits)
-    assert [(o.side, o.symbol, o.quantity) for o in plan.orders] == [("sell", "QNDX", 20)]
+    assert [(o.side, o.symbol, o.quantity) for o in plan.orders] == [("sell", "QNDX", 5)]
     assert len(_plan({"GLD": 0.1}, snapshot=snapshot).orders) == 2
 
 
@@ -325,7 +327,7 @@ def test_claimed_working_buy_still_costs_cash_and_a_fee(settled, count):
     weights = {"QQQ": 0.1, "SHY": 0.1}
     snapshot = _snapshot(working=(_working("buy", 2),), settled=settled)
     planner = build_pilot_planner(lambda *_: V2Weights(weights, weights, True, ()))
-    plan = planner(DAY, snapshot, LIMITS, SCALING, lambda symbol: symbol == "QNDX")
+    plan = planner(DAY, snapshot, LIMITS, SCALING, lambda symbol, *_: None if symbol == "QNDX" else PilotChild())
     assert plan.targets == plan.frozen_targets == {"QNDX": D("0.1"), "SHY": D("0.1")}
     assert [order.symbol for order in plan.orders] == ["SHY"] * count
 
@@ -339,3 +341,13 @@ def test_claim_cannot_hide_an_invalid_target_or_working_order():
     planner = build_pilot_planner(lambda *_: V2Weights(weights, weights, True, ()))
     with pytest.raises(PilotLimitError, match="TARGET_MISMATCH"):
         planner(DAY, _snapshot(working=(_working("sell", 1),)), LIMITS, SCALING, claimed)
+
+
+def test_child_uses_sell_ask_and_buy_budget_after_sizing():
+    snapshot = _snapshot(holdings={"QNDX": D(20)}, available="81")
+    limits = replace(LIMITS, max_order_notional_usd=D("99.99"))
+    plan = _plan({"GLD": 0.2}, limits=limits, snapshot=snapshot)
+    # Five shares at the sell limit would fit, but five at the ask would exceed the cap.
+    assert [(o.side, o.quantity) for o in plan.orders] == [("sell", 4), ("buy", 4)]
+    limits = replace(limits, max_order_notional_usd=D("19.99"))
+    assert not _plan({"GLD": 0.2}, limits=limits, snapshot=snapshot).orders

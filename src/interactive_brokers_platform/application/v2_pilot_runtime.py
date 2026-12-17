@@ -25,6 +25,7 @@ from quant_platform_kit.risk.v2_policy import load_v2_policy
 from .ibkr_flex_source import FlexReport
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_coverage import TradeConfirmations
+from .v2_pilot_children import ChildLookup
 from .v2_pilot_facts import OrderKeys, PilotSnapshot
 from .v2_pilot_live_outcomes import _REVIEW, _WorkingAttempts
 from .v2_pilot_market import BrokerQuote
@@ -70,7 +71,7 @@ class PilotRuntime:
     read_halt: Callable[[], object]
     read_heartbeats: Callable[[], Sequence[object]]
     build_scaling_reader: Callable[[], Callable[[], CapitalScalingDecision]]
-    plan: Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision, Callable[[str], bool]], PilotPlan]
+    plan: Callable[[date, PilotSnapshot, PilotExecutionLimits, CapitalScalingDecision, ChildLookup], PilotPlan]
     fuse: PilotFuseSource
     max_observation_gap: timedelta
     now: Callable[[], datetime]

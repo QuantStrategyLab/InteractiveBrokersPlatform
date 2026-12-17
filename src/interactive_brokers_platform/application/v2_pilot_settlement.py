@@ -11,6 +11,7 @@ from quant_platform_kit.common.pilot_reservations import (
     blocking, reducing_sell,
 )
 
+from .v2_pilot_children import complete_fill
 from .v2_pilot_facts import OrderKeys
 from .v2_pilot_live_outcomes import (
     _OPEN, _REVIEW, _apply_advance, _OrderBook, _scan_pending, _Scan, _WorkingAttempts,
@@ -173,13 +174,7 @@ def _filled_intent(
         return None
     session = guard.session
     attempt = session.read_state()["attempts"].get(item.attempt_id)
-    if not attempt or attempt["certainty"] != "TERMINAL":
-        return None
-    if (attempt["attempt_id"] == item.attempt_id
-            and attempt["owner_id"] == session.owner_id and attempt["profile"] == session.profile
-            and attempt["intent_id"] == item.intent_id and attempt["order_sha256"] == item.order_sha256
-            and attempt["observation"]["status"] == "Filled"
-            and attempt["filled_quantity"] == attempt["quantity"] == item.order.quantity):
+    if attempt and complete_fill(session, item.attempt_id, attempt, item.intent_id, item.order_sha256, item.order.quantity):
         return item.intent_id
     return None
 

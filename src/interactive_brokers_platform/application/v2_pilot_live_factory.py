@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -32,6 +33,7 @@ from .order_settlement import SettlementStore
 from . import v2_pilot_baseline as baselines
 from .v2_pilot_day_roll import prepare_day
 from .v2_pilot_bound_guard import _BoundGuard
+from .v2_pilot_children import CHILD_LIMIT, MAX_CHILDREN, ChildLookup, PilotChild, next_child
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
@@ -113,6 +115,7 @@ class _PilotCycle:
         self.checked_at: datetime | None = None
         self.planned = 0
         self.submitted = 0
+        self.child_alerts: set[str] = set()
         self.smoke_order: OrderIntent | None = None
         self.acknowledged_ids: frozenset[str] = frozenset()
 
@@ -231,9 +234,9 @@ class _PilotCycle:
         )
         return filled_intent
 
-    def _intent(self, signal_date: date, plan: PilotPlan) -> str:
+    def _intent(self, signal_date: date, targets: Mapping[str, Decimal]) -> str:
         metadata = dict(signal_date=signal_date.isoformat(), trade_date=self.day.isoformat(),
-                        allocation={symbol: str(weight) for symbol, weight in plan.targets.items()})
+                        allocation={symbol: str(weight) for symbol, weight in targets.items()})
         return submission_intent_digest(metadata, self.r.binding.strategy_id)
 
     @staticmethod
@@ -243,7 +246,7 @@ class _PilotCycle:
     def _wire(self, signal_date: date, plan: PilotPlan, *, smoke: bool) -> None:
         r = self.r
         self.weights = dict(plan.targets)
-        intent_id = self._intent(signal_date, plan)
+        intent_id = self._intent(signal_date, plan.targets)
         if smoke:
             intent_id = self._smoke_intent(intent_id)
         self.risk = self._guard(intent_id)
@@ -263,7 +266,7 @@ class _PilotCycle:
             signal_date=signal_date, effective_date=self.day,
         )
 
-    def _claim(self, signal_date: date, key: str) -> None:
+    def _claim(self, signal_date: date, key: str, order: OrderIntent) -> None:
         session = self.risk.session
         session.require_writer_authority()
         owner = claim_account_owner(
@@ -273,11 +276,16 @@ class _PilotCycle:
         session.require_writer_authority()
         if self.smoke_order is not None:
             claim_smoke(session, self.smoke_order, signal_date, self.day, self.r.now())
-            key += "/smoke"
+            created = self.store.claim_marker(f"{key}/smoke")
         else:
-            # Child orders of later stages append /2, /3, ...; this stage writes only /1.
-            key += "/1"
-        _require(self.store.claim_marker(key), "PILOT_EXECUTION_CLAIM_DENIED")
+            seq = self.child.seq
+            metadata: dict[str, object] = dict(quantity=order.quantity, limit_price=order.limit_price)
+            if seq == 1:
+                metadata.update(side=order.side, total=self.child.remaining)
+            created = self.store.claim_marker(f"{key}/{seq}", metadata=metadata)
+            if created and seq == MAX_CHILDREN:
+                self.child_alerts.add(CHILD_LIMIT)
+        _require(created, "PILOT_EXECUTION_CLAIM_DENIED")
 
     def _check_order(self, order: OrderIntent, *, bound: bool) -> None:
         check_order(self, order, bound=bound)
@@ -345,21 +353,24 @@ class _PilotCycle:
         prefix = self._marker_prefix(signal_date)
 
         @cache
-        def claimed(symbol: str) -> bool:
-            return self.store.has_marker(f"{prefix}/{symbol}/1")
+        def child(symbol: str, side: str, intent: str) -> PilotChild | None:
+            return next_child(self.risk.session, f"{prefix}/{symbol}", symbol, side, intent, self.child_alerts)
 
-        plan = r.plan(signal_date, self.current, self.limits, self.scaling, claimed)
+        def lookup(symbol: str, side: str, targets: Mapping[str, Decimal]) -> PilotChild | None:
+            return child(symbol, side, self._intent(signal_date, targets))
+
+        plan = r.plan(signal_date, self.current, self.limits, self.scaling, lookup)
         if settled:
             if not plan.targets:
                 return PilotCycleResult("completed", (), self._evidence(()))
-            intent = self._intent(signal_date, plan)
+            intent = self._intent(signal_date, plan.targets)
             if filled_intent not in (intent, self._smoke_intent(intent)):
                 return PilotCycleResult("completed", (), self._evidence(()))
             self.reconciliation = replace(self.reconciliation, orders="matched")
             pending = smoke_pending(self.risk.session)
-        return self._select(signal_date, plan, pending, prefix, claimed)
+        return self._select(signal_date, plan, pending, prefix, lookup)
 
-    def _select(self, signal_date: date, plan: PilotPlan, pending: bool, prefix: str, claimed) -> PilotCycleResult:
+    def _select(self, signal_date: date, plan: PilotPlan, pending: bool, prefix: str, lookup: ChildLookup) -> PilotCycleResult:
         r = self.r
         if plan.reason_codes:
             return PilotCycleResult("blocked", plan.reason_codes, self._evidence(plan.reason_codes))
@@ -382,17 +393,22 @@ class _PilotCycle:
         state = self.risk.read_state()
         if state.daily_latched_at or state.max_loss_latched_at:
             orders.sort(key=lambda item: not reducing_sell(item, self.current.risk, state.pending))
-        # Stop at the first unclaimed symbol: one storage read per claimed symbol, not one per planned order.
-        order = next((item for item in orders if not claimed(item.symbol)), None)
-        if order is None:
+        for order in orders:
+            child = lookup(order.symbol, order.side, plan.targets)
+            if child is not None:
+                self.child = child
+                break
+        else:
             _require(self.reconciliation.orders != "unresolved", _REVIEW)
             return PilotCycleResult("completed", (), self._evidence(()))
         if pending:
             _require(order.side == "buy", SMOKE_REVIEW)
             order = replace(order, quantity=1, metadata={**order.metadata, "pilot_smoke": True})
             self.smoke_order = order
+        else:
+            order = replace(order, metadata={**order.metadata, "pilot_child_seq": self.child.seq})
         order = self._prepare(order)
-        self._claim(signal_date, f"{prefix}/{order.symbol}")
+        self._claim(signal_date, f"{prefix}/{order.symbol}", order)
         return self._dispatch(order) or PilotCycleResult("completed", (), self._evidence(()))
 
     def _dispatch(self, order: OrderIntent) -> PilotCycleResult | None:
@@ -465,7 +481,7 @@ class _PilotCycle:
             facts.continuous_since, facts.account.observed_at,
             max((checked - q.as_of).total_seconds() for q in self.market.quotes.values()) if checked else None,
             offset.total_seconds() if offset is not None else None, self.fuse.generated_at if checked else None,
-            tuple(self.orders), unresolved, self.reconciliation, alerts,
+            tuple(self.orders), unresolved, self.reconciliation, (*alerts, *self.child_alerts),
             smoke=self.smoke_order is not None and self.submitted > 0,
         )
 

@@ -11,6 +11,7 @@ from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError
 
 from .v2_paper_service import build_v2_simplified_target_weights, compute_whole_share_deviation_pp
+from .v2_pilot_children import ChildLookup
 from .v2_pilot_facts import PilotSnapshot, _ET
 from .v2_pilot_plan import V2Weights, build_pilot_planner, build_scaling_reader, scaling_decision, signal_prices
 from .v2_pilot_runtime import PilotPlan
@@ -108,8 +109,8 @@ class PilotSignals:
 
     def plan(
         self, signal_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
-        scaling: CapitalScalingDecision, claimed: Callable[[str], bool] | None = None,
+        scaling: CapitalScalingDecision, lookup: ChildLookup | None = None,
     ) -> PilotPlan:
         if self.table != limits.substitution_table or self.risk_tier != limits.risk_tier:
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
-        return build_pilot_planner(self.read_weights)(signal_date, snapshot, limits, scaling, claimed)
+        return build_pilot_planner(self.read_weights)(signal_date, snapshot, limits, scaling, lookup)
