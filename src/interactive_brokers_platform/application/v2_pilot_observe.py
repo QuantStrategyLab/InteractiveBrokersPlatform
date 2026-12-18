@@ -106,11 +106,14 @@ def build_observe_runtime(
 
 
 def preview_roll(
-    runtime: ObserveRuntime, saved: BaselineState, measurement: Measurement,
+    runtime: ObserveRuntime, saved: BaselineState, measurement: Measurement, book: dict[str, Any],
 ) -> tuple[list[PilotBaseline], PilotSnapshot, SignalState]:
     """Reconcile close evidence in memory. No recovery proof or guard is issued."""
     old, m, config = saved.baseline, measurement, runtime.config
-    state, journal = runtime.read_cap(), runtime.read_journal()
+    state = runtime.read_cap()
+    book["pending_reservations_reason"] = "PILOT_JOURNAL_UNAVAILABLE"
+    journal = runtime.read_journal()
+    book.update(pending_reservations=len(journal["risk_reservations"]), pending_reservations_reason=None)
     require(not journal["circuit_breaker_open"] and not journal["risk_reservations"])
     require(all(a["certainty"] == "TERMINAL" for a in journal["attempts"].values()))
     signal = runtime.read_signal()
