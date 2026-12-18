@@ -40,6 +40,7 @@ class _Settlement:
 _WAIT = _Settlement(_Verdict.INSUFFICIENT)
 _CONFLICT = _Settlement(_Verdict.CONFLICT)
 _NOOP = _Settlement(_Verdict.VERIFIED)
+_TERMINAL_STATUSES = ("Filled", "Cancelled", "ApiCancelled", "Rejected", "rejected")
 
 
 def _identity(row: Any) -> tuple[int, int, int, str]:
@@ -77,9 +78,19 @@ def _callback_price_matches(book: _OrderBook, attempt_id: str, price, filled: De
     return bool(ack and "executions" in ack and _fill_average(gross, filled) == float(average))
 
 
+def _terminal_amount_matches(book: _OrderBook, attempt: dict, filled: Decimal, gross: Decimal) -> bool:
+    saved = attempt.get("pilot_resolution")
+    if saved is not None:
+        return gross == Decimal(saved["filled_notional_usd"])
+    price = attempt["observation"]["average_fill_price"]
+    # An UNKNOWN receipt without a usable average still needs independent proof.
+    return (not filled or price is None or price <= 0
+            or _callback_price_matches(book, attempt["attempt_id"], price, filled, gross))
+
+
 def _callbacks_conflict(
     book: _OrderBook, callbacks, expected: tuple[int, int, int, str], account: str, order, filled: Decimal, gross: Decimal,
-    *, require_filled: bool = False,
+    *, status: str | None = None,
 ) -> bool:
     """Any related SDK callback must agree with the account, identity, quantities and amount."""
     perm, client, number, _ = expected
@@ -87,7 +98,7 @@ def _callbacks_conflict(
         callback = trade.orderStatus
         if (trade.order.account != account or not _consistent(_identity(trade.order), expected)
                 or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
-                or (require_filled and callback.status != "Filled")
+                or (status is not None and callback.status != status)
                 or callback.filled != filled or callback.remaining != order.quantity - filled
                 or (filled and not _callback_price_matches(book, expected[3], callback.avgFillPrice, filled, gross))):
             return True
@@ -233,7 +244,7 @@ def _terminal_conflict(trade, expected: tuple[int, int, int, str], account: str,
             or (contract.symbol, contract.secType, contract.currency) != (order.symbol, "STK", "USD")
             or terminal.action.lower() != order.side or terminal.totalQuantity != order.quantity
             or terminal.orderType != "LMT" or exact_decimal(terminal.lmtPrice, "limit") != order.limit_price
-            or status not in ("Filled", "Cancelled", "ApiCancelled", "Rejected", "rejected"))
+            or status not in _TERMINAL_STATUSES)
 
 
 def _completion_conflict(completed, cached, expected, account, order) -> bool:
@@ -246,6 +257,15 @@ def _completion_conflict(completed, cached, expected, account, order) -> bool:
     return any(_terminal_conflict(prior, expected, account, order)
                or prior.orderStatus.status != trade.orderStatus.status
                or prior.order.filledQuantity != trade.order.filledQuantity for prior in cached)
+
+
+def _session_conflict(book: _OrderBook, expected, order, proof: PilotUnknownResolution, cached, callbacks) -> bool:
+    """Compare native records with the terminal proof before the SDK can update them."""
+    return (any(_terminal_conflict(t, expected, proof.account_id, order)
+                or t.orderStatus.status != proof.status or t.order.filledQuantity != proof.filled_quantity
+                for t in cached)
+            or _callbacks_conflict(book, callbacks, expected, proof.account_id, order, proof.filled_quantity,
+                                   proof.filled_notional_usd, status=proof.status))
 
 
 def _callback_gross(
@@ -267,34 +287,33 @@ def _callback_gross(
 
 def _completed_verdict(
     book: _OrderBook, facts: PilotRiskFacts, item: PilotOrderReservation, expected: tuple[int, int, int, str],
-    *, full_fill: _Settlement = _WAIT,
+    *, fallback: _Settlement = _WAIT, saved_proof: PilotUnknownResolution | None = None,
 ) -> _Settlement:
-    """Only a known working order can supply an independent full-fill proof."""
+    """A known terminal ACK or a complete working-order fill can supply independent proof."""
     ib, account, order = book.ib, facts.exposure.account_id, item.order
+    proof = saved_proof or fallback.resolution
     try:
         completed = _completed_orders(ib, expected)
     except Exception:
-        return _WAIT
+        completed, fallback = [], _WAIT
     cached, callbacks = _session_evidence(ib, expected)
     if not completed:
-        proof = full_fill.resolution
-        if cached or proof is None:
-            return _WAIT
         # Native statuses can change while reqCompletedOrders is waiting.
-        if _callbacks_conflict(book, callbacks, expected, account, order, proof.filled_quantity,
-                               proof.filled_notional_usd, require_filled=True):
+        if proof and _session_conflict(book, expected, order, proof, cached, callbacks):
             return _CONFLICT
-        return full_fill
+        return _WAIT if cached else fallback
     if _completion_conflict(completed, cached, expected, account, order):
         return _CONFLICT
     trade = completed[0]
     # ib_insync gives completed orders a default zero OrderStatus. Take the
     # explicit quantity and use only an independent orderStatus average.
     filled = exact_decimal(trade.order.filledQuantity, "filled")
+    if proof and (trade.orderStatus.status != proof.status or filled != proof.filled_quantity):
+        return _CONFLICT
     callbacks = [t for t in callbacks if t is not trade]
     gross = _callback_gross(book, callbacks, trade, expected, account, filled, order, facts)
-    if gross is _Verdict.INSUFFICIENT and full_fill.resolution is not None:
-        return full_fill if trade.orderStatus.status == "Filled" and filled == order.quantity else _CONFLICT
+    if gross is _Verdict.INSUFFICIENT:
+        return fallback
     if isinstance(gross, _Verdict):
         return _Settlement(gross)
     _, client, number, attempt_id = expected

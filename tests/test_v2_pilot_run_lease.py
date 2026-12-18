@@ -103,14 +103,24 @@ def _lose_lease(live):
     assert live.objects.write_text_if_version(key, json.dumps(held), version, "application/json")
 
 
-@pytest.mark.parametrize("stage", ["qualification", "final_control"])
+def _on_final_heartbeat(pilot, action):
+    def heartbeat():
+        if reader.call_count == 2:
+            action()
+        return pilot.heartbeats
+
+    reader = Mock(side_effect=heartbeat)
+    pilot.runtime = replace(pilot.runtime, read_heartbeats=reader)
+
+
+@pytest.mark.parametrize("stage", ["qualification", "final_heartbeat"])
 def test_lost_lease_prevents_submission_and_cannot_release_successor(monkeypatch, stage):
     live = Harness(monkeypatch)
     live.initialize()
     if stage == "qualification":
         live.ib.on_qualify = lambda: _lose_lease(live)
     else:
-        live.on_control = lambda: _lose_lease(live) if live.reads == 2 else None
+        _on_final_heartbeat(live, lambda: _lose_lease(live))
     with pytest.raises(AccountSubmissionError, match="account run lease not held"):
         live.run()
     assert not live.ib.writes
@@ -118,44 +128,73 @@ def test_lost_lease_prevents_submission_and_cannot_release_successor(monkeypatch
     record = json.loads(live.objects[key])
     assert record["state"] == "held" and record["run_id"] == "b" * 32
     assert live.objects.versions[key] == 2
-    if stage == "final_control":
+    if stage == "final_heartbeat":
         assert live.risk.read_state().pending
     else:
         assert not live.risk.session.read_state()["attempts"]
 
 
 @pytest.mark.parametrize("paper", [False, True])
+@pytest.mark.parametrize("stage", ["qualification", "final_heartbeat"])
+def test_stop_before_final_permit_prevents_submission(monkeypatch, paper, stage):
+    pilot = Harness(monkeypatch, paper=paper)
+    pilot.initialize()
+
+    def stop():
+        pilot.control.update(stop_revision=2, halted=True)
+        pilot.ib.now += timedelta(seconds=1.5)
+
+    if stage == "qualification":
+        pilot.ib.on_qualify = stop
+    else:
+        _on_final_heartbeat(pilot, stop)
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    receipt = entry(signal_date=DAY, runtime=pilot.runtime)
+    reason = "PILOT_CONTROL_UNAVAILABLE" if paper else "PILOT_STOP_ACTIVE"
+    assert receipt.status == "blocked" and receipt.reasons == (reason,)
+    assert not pilot.ib.writes
+
+
+@pytest.mark.parametrize("paper", [False, True])
 @pytest.mark.parametrize("read", ["lease", "writer"])
-def test_slow_authority_read_after_final_permit_blocks_submission(monkeypatch, paper, read):
+def test_slow_final_authority_read_expires_quotes_before_placement(monkeypatch, paper, read):
     pilot = Harness(monkeypatch, paper=paper)
     pilot.initialize()
     entry = run_pilot_rehearsal if paper else run_pilot_live
     key = pilot.runtime.lease_state if read == "lease" else next(
         uri for uri in pilot.objects if "/account_writer_ownership/" in uri
     )
-    control = _PilotCycle.control
     versioned = pilot.objects.read_text_versioned
-    final_permit = None
-
-    def capture_permit(cycle):
-        nonlocal final_permit
-        permit = control(cycle)
-        if cycle.batch is not None:
-            final_permit = permit
-        return permit
 
     def slow_read(uri):
-        if final_permit is not None and uri == key:
+        if uri == key:
             pilot.ib.now += timedelta(seconds=11)
             monkeypatch.setattr(pilot.objects, "read_text_versioned", versioned)
         return versioned(uri)
 
-    monkeypatch.setattr(_PilotCycle, "control", capture_permit)
-    monkeypatch.setattr(pilot.objects, "read_text_versioned", slow_read)
+    _on_final_heartbeat(pilot, lambda: monkeypatch.setattr(pilot.objects, "read_text_versioned", slow_read))
     receipt = entry(signal_date=DAY, runtime=pilot.runtime)
-    assert final_permit is not None and pilot.ib.now - final_permit.as_of > timedelta(seconds=5)
     assert pilot.ib.now - pilot.quote.event_time > timedelta(seconds=10)
-    assert receipt.status == "blocked" and "PILOT_CONTROL_UNAVAILABLE" in receipt.reasons
+    assert receipt.status == "blocked" and receipt.reasons == ("PILOT_QUOTE_TIME",)
+    assert not pilot.ib.writes
+
+
+@pytest.mark.parametrize("paper", [False, True])
+def test_final_permit_age_checked_after_read(monkeypatch, paper):
+    pilot = Harness(monkeypatch, paper=paper)
+    pilot.initialize()
+    control = _PilotCycle.control
+
+    def delayed(cycle):
+        permit = control(cycle)
+        if cycle.batch is not None:
+            pilot.ib.now += timedelta(seconds=6)
+        return permit
+
+    monkeypatch.setattr(_PilotCycle, "control", delayed)
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    receipt = entry(signal_date=DAY, runtime=pilot.runtime)
+    assert receipt.status == "blocked" and receipt.reasons == ("PILOT_CONTROL_UNAVAILABLE",)
     assert not pilot.ib.writes
 
 
@@ -386,20 +425,27 @@ def test_writer_changed_during_snapshot_cannot_persist_observation(monkeypatch):
     assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
 
 
-def test_loss_during_broker_call_preserves_unknown_without_late_writes(monkeypatch):
+@pytest.mark.parametrize("stage", ["final_control", "broker_call"])
+def test_lease_loss_after_final_authority_check_preserves_reservation(monkeypatch, stage):
     live = Harness(monkeypatch)
     live.initialize()
     place = live.ib.placeOrder
     snapshot = []
 
+    def lose_authority():
+        _lose_lease(live)
+        snapshot.append(_state(live)[:3])
+
     def lose_after_submission(contract, order):
         trade = place(contract, order)
-        _lose_lease(live)
-        snapshot.append(_state(live))
+        lose_authority()
         return trade
 
-    live.ib.placeOrder = lose_after_submission
+    if stage == "final_control":
+        live.on_control = lambda: lose_authority() if live.reads == 2 else None
+    else:
+        live.ib.placeOrder = lose_after_submission
     with pytest.raises(AccountSubmissionError, match="account run lease not held"):
         live.run()
-    assert snapshot == [_state(live)]
+    assert snapshot == [_state(live)[:3]]
     assert len(live.ib.writes) == 1 and live.risk.read_state().pending

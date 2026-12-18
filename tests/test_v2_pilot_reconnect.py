@@ -117,6 +117,36 @@ def test_cached_fill_missing_from_refresh_keeps_reservation(monkeypatch):
     assert len(pilot.ib.writes) == 1
 
 
+def _install_status_refresh(ib, status, late_price, fresh):
+    contract, order = ib.writes[0]
+    assert (order.totalQuantity, order.lmtPrice) == (1, 50)
+    wrapper = ib.wrapper
+    ib.openTrades = wrapper.ib.openTrades
+    wrapper.openOrder(order.orderId, contract, order, OrderState(status="Submitted"))
+    wrapper.orderStatus(order.orderId, "Submitted", 0, 1, 0, order.permId, 0, 0, order.clientId, "")
+    wrapper.ib.client.reqCompletedOrders = lambda apiOnly: wrapper.completedOrdersEnd()
+    assert wrapper.ib.reqCompletedOrders(False) == []
+    wrapper.startReq(1)
+    [row] = ib.executions
+    wrapper.execDetails(1, contract, Execution(**vars(row.execution)))
+    wrapper.execDetailsEnd(1)
+    wrapper.orderStatus(order.orderId, status, 1, 0, 50, order.permId, 0, 50, order.clientId, "")
+    [trade] = ib.trades()
+    assert trade.orderStatus.avgFillPrice == 50 and not ib.openTrades()
+    completed = ib.reqCompletedOrders
+
+    def refresh(apiOnly):
+        if status == "Cancelled":
+            # A refresh can overwrite an earlier conflicting status on the same SDK object.
+            wrapper.orderStatus(order.orderId, "Filled", 1, 0, 50, order.permId, 0, 50, order.clientId, "")
+        if late_price:
+            wrapper.orderStatus(order.orderId, "Filled", 1, 0, 49.99, order.permId, 0, 49.99, order.clientId, "")
+        return completed(apiOnly) if fresh else []
+
+    ib.reqCompletedOrders = Mock(side_effect=refresh)
+    return trade
+
+
 @pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
 @pytest.mark.parametrize("status,late_price,fresh", [
     pytest.param("Cancelled", False, False, id="cancelled-empty"),
@@ -136,32 +166,13 @@ def test_reconnect_checks_native_status_after_refresh(monkeypatch, paper, status
     _fill_buy(pilot)
     _closed(pilot, 1, "Filled")
     ib = pilot.ib
-    contract, order = ib.writes[0]
-    assert (order.totalQuantity, order.lmtPrice) == (1, 50)
-    wrapper = ib.wrapper
-    ib.openTrades = wrapper.ib.openTrades
-    wrapper.openOrder(order.orderId, contract, order, OrderState(status="Submitted"))
-    wrapper.orderStatus(order.orderId, "Submitted", 0, 1, 0, order.permId, 0, 0, order.clientId, "")
-    wrapper.ib.client.reqCompletedOrders = lambda apiOnly: wrapper.completedOrdersEnd()
-    assert wrapper.ib.reqCompletedOrders(False) == []
-    wrapper.startReq(1)
-    [row] = ib.executions
-    wrapper.execDetails(1, contract, Execution(**vars(row.execution)))
-    wrapper.execDetailsEnd(1)
-    wrapper.orderStatus(order.orderId, status, 1, 0, 50, order.permId, 0, 50, order.clientId, "")
-    [trade] = ib.trades()
-    assert trade.orderStatus.avgFillPrice == 50 and not ib.openTrades()
-    completed = ib.reqCompletedOrders
-
-    def refresh(apiOnly):
-        if late_price:
-            wrapper.orderStatus(order.orderId, "Filled", 1, 0, 49.99, order.permId, 0, 49.99, order.clientId, "")
-        return completed(apiOnly) if fresh else []
-
-    ib.reqCompletedOrders = Mock(side_effect=refresh)
+    trade = _install_status_refresh(ib, status, late_price, fresh)
     entry = run_pilot_rehearsal if paper else run_pilot_live
     result = entry(signal_date=DAY, runtime=pilot.runtime)
-    ib.reqCompletedOrders.assert_called_once_with(apiOnly=False)
+    if status == "Cancelled":
+        ib.reqCompletedOrders.assert_not_called()
+    else:
+        ib.reqCompletedOrders.assert_called_once_with(apiOnly=False)
     assert trade.orderStatus.avgFillPrice == (49.99 if late_price else 50)
     attempt = pilot.risk.session.read_state()["attempts"][item.attempt_id]
     if status == "Cancelled" or late_price:
@@ -184,8 +195,8 @@ def test_ack_totals_count_identical_reports_once_and_reject_conflicting_duplicat
         _ack_totals([first, second, replace(second, shares=3)])
 
 
-def _direct_fill(monkeypatch, paper, first, *, price=10, quantities=(1, 1, 1), ack_count=None, target=0.03):
-    pilot = Harness(monkeypatch, paper=paper, smoke_complete=True)
+def _direct_fill(monkeypatch, paper, first, *, price=10, quantities=(1, 1, 1), ack_count=None, target=0.03, smoke=False):
+    pilot = Harness(monkeypatch, paper=paper, smoke_complete=not smoke)
     _price(pilot, price)
     _configure(pilot, {"QLD": target})
     place = pilot.ib.placeOrder
@@ -206,7 +217,7 @@ def _direct_fill(monkeypatch, paper, first, *, price=10, quantities=(1, 1, 1), a
         return trade
 
     pilot.ib.placeOrder = filled
-    _call(pilot, 1)
+    _call(pilot, 1, smoke=smoke)
     [item] = pilot.risk.read_state().pending
     attempt = pilot.risk.session.read_state()["attempts"][item.attempt_id]
     assert attempt["certainty"] == "TERMINAL" and "pilot_resolution" not in attempt
@@ -359,3 +370,73 @@ def test_working_fill_uses_exact_total_with_completed_order_and_callback(monkeyp
     attempt = pilot.risk.session.read_state()["attempts"][settled.attempt_id]
     assert Decimal(attempt["pilot_resolution"]["filled_notional_usd"]) == Decimal("29.99")
     assert not pilot.risk.read_state().pending
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("fault", ["cancelled", "status", "cache", "refresh", "callback_price", "none"])
+def test_direct_smoke_ack_checks_reconnect_before_next_buy(monkeypatch, paper, fault):
+    pilot, item, _ = _direct_fill(monkeypatch, paper, "50", price=50, quantities=(1,), target=0.1, smoke=True)
+    grants = _count_reserves(monkeypatch)
+    status = "Cancelled" if fault in ("cancelled", "status") else "Filled"
+    cached = _reconnect(pilot, 0 if fault in ("cancelled", "refresh") else 1, status)
+    if fault == "none":
+        [settled] = _call(pilot, 1).settlements
+        assert settled.attempt_id == item.attempt_id and len(grants) == 1
+        [child] = pilot.risk.read_state().pending
+        assert child.attempt_id != item.attempt_id
+        assert pilot.risk.read_state().filled_turnover_usd == 50
+        return
+    if fault == "cache":
+        cached.order.filledQuantity = 0
+    elif fault == "refresh":
+        cached.order.filledQuantity = 1
+    elif fault == "callback_price":
+        contract, order = pilot.ib.writes[0]
+        wrapper = pilot.ib.wrapper
+        wrapper.openOrder(order.orderId, contract, order, OrderState(status="Filled"))
+        wrapper.orderStatus(order.orderId, "Filled", 1, 0, 49, order.permId, 0, 49, order.clientId, "")
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    _assert_disputed(pilot, item, entry(signal_date=DAY, runtime=pilot.runtime), grants)
+    assert pilot.risk.read_state().last_gap_at is not None
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("loss", [False, True])
+def test_direct_six_share_ack_disputes_five_share_completion(monkeypatch, paper, loss):
+    pilot, item, _ = _direct_fill(monkeypatch, paper, "14.99", price=15, quantities=(1, 2, 3), target=0.18)
+    grants = _count_reserves(monkeypatch)
+    _reconnect(pilot, 5, "Filled")
+    if loss:
+        pilot.ib.values["NetLiquidation"].value = "940"
+        pilot.ib.values["UnrealizedPnL"].value = "-60"
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    _assert_disputed(pilot, item, entry(signal_date=DAY, runtime=pilot.runtime), grants)
+    state = pilot.risk.read_state()
+    assert bool(state.daily_latched_at) == bool(state.max_loss_latched_at) == loss
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("reported", [0, 5])
+def test_incomplete_filled_ack_cannot_be_upgraded_to_six_shares(monkeypatch, paper, reported):
+    pilot = Harness(monkeypatch, paper=paper, smoke_complete=True)
+    _price(pilot, 15)
+    _configure(pilot, {"QLD": 0.18})
+    place = pilot.ib.placeOrder
+
+    def incomplete(contract, order):
+        trade = place(contract, order)
+        assert order.totalQuantity == 6
+        _fill_buy(pilot)
+        trade.fills = pilot.ib.executions[:reported]
+        trade.orderStatus = OrderStatus(status="Filled", filled=reported, remaining=6 - reported, avgFillPrice=15)
+        return trade
+
+    pilot.ib.placeOrder = incomplete
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    assert entry(signal_date=DAY, runtime=pilot.runtime).status == "unknown"
+    [item] = pilot.risk.read_state().pending
+    grants = _count_reserves(monkeypatch)
+    _restart(pilot)
+    _closed(pilot, 6, "Filled", callback=True)
+    _assert_disputed(pilot, item, entry(signal_date=DAY, runtime=pilot.runtime), grants)
+    assert pilot.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"

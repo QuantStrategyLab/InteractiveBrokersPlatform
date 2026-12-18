@@ -45,12 +45,12 @@ def _unknown_submission(live, fault):
     def uncertain(*args):
         placed = original(*args)
         if fault in ("incomplete", "permanent", "ack-different", "fill-0"):
+            # The terminal quantity agrees with the later fills. Only the average is missing.
             placed.orderStatus.status = "Filled"
+            placed.orderStatus.filled = 2
             if fault == "permanent":
                 placed.order.permId = 22
             if fault in ("ack-different", "fill-0"):
-                placed.orderStatus.filled = 1
-                placed.orderStatus.avgFillPrice = 50
                 placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId=fault, shares=1, price=50))]
             return placed
         if fault == "guard_after_place":

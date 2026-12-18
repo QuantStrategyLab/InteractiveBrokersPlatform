@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 import json
+from unittest.mock import Mock
 
 import pytest
 from ib_insync import OrderStatus, Position, Stock, Trade
@@ -70,8 +71,8 @@ def _fill_buy(pilot, quantity=None):
     ib.values["SettledCash"].value = str(cash - 10)
 
 
-def _three_symbols(monkeypatch):
-    pilot = Harness(monkeypatch)
+def _three_symbols(monkeypatch, *, paper=False):
+    pilot = Harness(monkeypatch, paper=paper)
     name = "pilot-execution-limits.v1"
     limits = json.loads(pilot.docs[name])
     for symbol, signal, pin in (("QNDX", "QQQ", 124), ("GLDM", "GLD", 125)):
@@ -82,8 +83,54 @@ def _three_symbols(monkeypatch):
         limits["execution_universe"][symbol] = dict(signal_symbol=signal, con_id=pin, primary_exchange="TEST")
     limits["max_positions"] = 3
     pilot.docs[name] = json.dumps(limits)
+    if approval := pilot.runtime.paper_approval:
+        pilot.runtime = replace(pilot.runtime, paper_approval=replace(approval, limits=pilot.runtime.approved().limits))
     _configure(pilot, dict.fromkeys(("GLD", "QLD", "QQQ"), 0.1))
     return pilot
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("fault", ["average_cost", "dual_pnl"])
+def test_incomplete_final_loss_sample_holds_lease_through_rebound(monkeypatch, paper, fault):
+    from tests.test_v2_pilot_day_roll import _assert_lease_refuses
+    from tests.test_v2_pilot_requote import _tick
+
+    pilot = _three_symbols(monkeypatch, paper=paper)
+    weights = {"GLD": 0.105, "QLD": 0.1, "QQQ": 0.1}
+    pilot.runtime = replace(pilot.runtime, max_observation_gap=timedelta(seconds=420),
+                            plan=build_pilot_planner(lambda *_: V2Weights(weights, weights, True, ())))
+    pilot.seed_baseline()
+    pilot.quote = replace(pilot.quote, bid=5, ask=5, trade_price=5)
+    ib = pilot.ib
+    for smoke in (True, False):
+        _tick(pilot, 300)
+        _call(pilot, 1, smoke=smoke)
+        _fill_buy(pilot)
+    assert [(c.symbol, o.totalQuantity) for c, o in ib.writes] == [("GLDM", 1), ("GLDM", 20)]
+
+    def final_loss():
+        ib.values["NetLiquidation"].value = "970"
+        ib.values["UnrealizedPnL"].value = "-30"
+        if fault == "dual_pnl":
+            ib.dual_updates("UnrealizedPnL", "-30", "-30.01")
+        else:
+            [held] = ib.positions
+            ib.reqPositions = Mock(side_effect=[ib.positions, [held._replace(avgCost=held.avgCost + 0.001)]])
+
+    _tick(pilot, 300)
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    positions, updates = ib.reqPositions, ib.reqAccountUpdates
+    ib.on_qualify = final_loss
+    receipt = entry(signal_date=DAY, runtime=pilot.runtime)
+    ib.reqPositions, ib.reqAccountUpdates, ib.on_qualify = positions, updates, lambda: None
+    assert receipt.status == "blocked" and receipt.reasons == ("PILOT_FACTS_INCOMPLETE",)
+    [pending] = pilot.risk.read_state().pending
+    assert (pending.order.symbol, pending.order.quantity) == ("QLD", 20)
+    _tick(pilot, 300)
+    ib.values["NetLiquidation"].value = "1000"
+    ib.values["UnrealizedPnL"].value = "0"
+    _assert_lease_refuses(pilot, lambda: entry(signal_date=DAY, runtime=pilot.runtime))
+    assert pilot.risk.read_state().pending == (pending,) and len(ib.writes) == 2
 
 
 def test_three_symbols_one_submission_per_call_across_restart(monkeypatch):
