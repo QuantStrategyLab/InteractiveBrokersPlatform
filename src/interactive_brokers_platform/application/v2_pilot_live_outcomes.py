@@ -18,7 +18,7 @@ from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 from .order_settlement import SettlementStore
 from .v2_pilot_facts import OrderKeys
 from .v2_pilot_order_evidence import (
-    _CONFLICT, _NOOP, _WAIT, _Settlement, _Verdict, _callbacks_conflict, _completed_verdict, _identity,
+    _CONFLICT, _NOOP, _WAIT, _Settlement, _Verdict, _callbacks_conflict, _completed_verdict, _fill_average, _identity,
     _identity_verdict, _session_evidence, _verified_identity,
 )
 from .v2_pilot_run_lease import PilotSession
@@ -31,17 +31,6 @@ from .v2_pilot_rehearsal import PilotReconciliation
 class _WorkingAttempt:
     session: PilotSession
     grant: AccountSubmissionGrant
-    acknowledged_ids: frozenset[str]
-    derived_total: tuple[Decimal, Decimal, Decimal] | None = None
-
-    def gross(self, quantity: Decimal, price: Decimal) -> Decimal:
-        # Only a locally calculated average can lose precision on the journal's
-        # float round trip. Never substitute a snapshot for a broker price.
-        if self.derived_total is not None:
-            shares, average, total = self.derived_total
-            if shares == quantity and average == price:
-                return total
-        return quantity * price
 
 
 _WorkingAttempts = dict[str, _WorkingAttempt]
@@ -55,7 +44,7 @@ class _SettlementConflict(PilotCapRejected):
 
 
 def _check_prior_fills(
-    item: PilotOrderReservation, prior: dict, owner: _WorkingAttempt | None, acknowledged: frozenset[str],
+    item: PilotOrderReservation, prior: dict, acknowledged: frozenset[str],
     fills: dict, persisted: tuple[PilotFill, ...], previous: Decimal,
 ) -> None:
     order = item.order
@@ -69,10 +58,7 @@ def _check_prior_fills(
         raise PilotCapRejected(_REVIEW)
     quantity = sum((fills[eid].quantity for eid in ids), Decimal(0))
     gross = sum((fills[eid].notional_usd for eid in ids), Decimal(0))
-    price = exact_decimal(prior["observation"]["average_fill_price"], "price")
-    # Without the process-local exact total, the persisted fills must reproduce the journal's float average.
-    average = owner.gross(previous, price) if owner else gross
-    if quantity != previous or gross != average or float(gross / previous) != float(price):
+    if quantity != previous or _fill_average(gross, previous) != prior["observation"]["average_fill_price"]:
         raise PilotCapRejected(_REVIEW)
 
 
@@ -86,30 +72,21 @@ def _working_status(order, facts: PilotRiskFacts, filled: Decimal) -> str | None
     return None
 
 
-def _record_working(
-    current: AccountSubmissionSession, owner: _WorkingAttempt, order, prior: dict, fills: dict, filled: Decimal, status: str,
-) -> None:
-    gross = sum((f.notional_usd for f in fills.values()), Decimal(0))
-    average = float(gross / filled)
-    owner.session.record_partial(current, owner.grant, ExecutionReport(
-        order.symbol, order.side, float(order.quantity), status, float(filled), average,
-        prior["observation"]["broker_order_id"],
-    ))
-    price = exact_decimal(average, "price")
-    owner.derived_total = (filled, price, gross) if price * filled != gross else None
-
-
 def _apply_advance(
     current: AccountSubmissionSession, item: PilotOrderReservation, facts: PilotRiskFacts, prior: dict, owner: _WorkingAttempt,
 ) -> None:
     order = item.order
     fills = {f.execution_id: f for f in facts.fills if f.order_key == order.order_key}
     filled = sum((f.quantity for f in fills.values()), Decimal(0))
-    _record_working(current, owner, order, prior, fills, filled, "PartiallyFilled")
+    gross = sum((f.notional_usd for f in fills.values()), Decimal(0))
+    owner.session.record_partial(current, owner.grant, ExecutionReport(
+        order.symbol, order.side, float(order.quantity), "PartiallyFilled", float(filled), _fill_average(gross, filled),
+        prior["observation"]["broker_order_id"],
+    ))
 
 
 def _prior_conflict(
-    book: _OrderBook, item: PilotOrderReservation, attempt: dict, owner: _WorkingAttempt | None, fills: dict,
+    book: _OrderBook, item: PilotOrderReservation, attempt: dict, fills: dict,
     persisted: tuple[PilotFill, ...], previous: Decimal,
 ) -> bool:
     if not previous:
@@ -119,7 +96,7 @@ def _prior_conflict(
     if ack is None:
         return True
     try:
-        _check_prior_fills(item, attempt, owner, frozenset(ack["execution_ids"]), fills, persisted, previous)
+        _check_prior_fills(item, attempt, frozenset(ack["execution_ids"]), fills, persisted, previous)
     except PilotCapRejected:
         return True
     return False
@@ -174,7 +151,7 @@ def _judge_closed(
 
 def _judge_working(
     book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
-    owner: _WorkingAttempt | None, persisted: tuple[PilotFill, ...],
+    persisted: tuple[PilotFill, ...],
 ) -> _Settlement:
     """One verdict for a dispatched, non-terminal order from the journal and independent broker facts."""
     order = item.order
@@ -184,7 +161,7 @@ def _judge_working(
     filled = sum((f.quantity for f in fills.values()), Decimal(0))
     previous = exact_decimal(attempt["filled_quantity"], "filled")
     if (filled < previous or filled > order.quantity
-            or _prior_conflict(book, item, attempt, owner, fills, persisted, previous)):
+            or _prior_conflict(book, item, attempt, fills, persisted, previous)):
         return _CONFLICT
     if any(o.order_key == order.order_key for o in facts.exposure.working):
         return _judge_open(book, facts, attempt_id, item, attempt, filled, previous)
@@ -314,7 +291,7 @@ def _classify(scan: _Scan, owners: _WorkingAttempts, book: _OrderBook, attempt_i
         scan.outcomes[attempt_id] = evidence()
         return
     owner = owners.get(attempt_id)
-    settlement = _judge_working(book, scan.facts, attempt_id, item, attempt, owner, scan.state.fills)
+    settlement = _judge_working(book, scan.facts, attempt_id, item, attempt, scan.state.fills)
     if settlement.verdict is _Verdict.CONFLICT:
         raise _SettlementConflict(_REVIEW)
     if settlement.verdict is _Verdict.INSUFFICIENT:

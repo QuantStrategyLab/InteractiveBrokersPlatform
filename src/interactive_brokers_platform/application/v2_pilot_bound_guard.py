@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
+from decimal import Decimal
 
 from quant_platform_kit.common.execution_state import AccountSubmissionGrant
+from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, PilotRiskFacts
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from .order_settlement import SettlementStore
 from .v2_pilot_facts import PilotBaseline
-from .v2_pilot_live_outcomes import _WorkingAttempts
+from .v2_pilot_live_outcomes import _REVIEW
+from .v2_pilot_order_evidence import _fill_average
 from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_trade_evidence import TradeEvidence
 
@@ -28,8 +32,8 @@ class _BoundGuard(PilotReservationGuard):
     session: PilotSession
     grant: AccountSubmissionGrant
     reservation_id: str
-    working: _WorkingAttempts
     trade: TradeEvidence
+    settlement: SettlementStore
     admitting = False
 
     def read_state(self):
@@ -82,21 +86,45 @@ class _BoundGuard(PilotReservationGuard):
                                          day_start_nav_usd=b.day_start_nav_usd))
         return super()._evaluate_loss(facts, now, state, initializing=initializing)
 
+    def _journal_amounts(self, state, journal):
+        # QPK also uses these amounts for disputed turnover before it reaches _merge.
+        amounts = super()._journal_amounts(state, journal)
+        for item in state.pending:
+            key = item.order.order_key
+            if key not in amounts:
+                continue
+            attempt = journal["attempts"][item.attempt_id]
+            if "pilot_resolution" in attempt:
+                continue
+            quantity = exact_decimal(attempt["filled_quantity"], "filled")
+            ack = self.settlement._read(item.attempt_id, "pilot_ack")
+            if ack and "filled_notional_usd" in ack and Decimal(ack["filled_quantity"]) == quantity:
+                gross = Decimal(ack["filled_notional_usd"])
+                if _fill_average(gross, quantity) == attempt["observation"]["average_fill_price"]:
+                    amounts[key] = gross
+        return amounts
+
     def _merge(self, state, facts, fills, journal, reconciliation, amounts, bound_attempt):
         if isinstance(facts, FlexCloseFacts):
             # Fresh Flex reads cover historical sessions only through their close.
             state = replace(state, watermark=facts.covered_until)
-        # QPK reconstructs gross from a float average. Supply the original
-        # decimal total for those observations that cannot round-trip exactly.
+        # The ACK and prior cap fills have been checked by execution ID. QPK persists these
+        # exact fills with the observation. Only the average crosses the float boundary.
         for item in state.pending:
-            owner = self.working.get(item.attempt_id)
             key = item.order.order_key
-            if owner and owner.derived_total and key in amounts:
-                attempt = journal["attempts"][item.attempt_id]
-                amounts[key] = owner.gross(
-                    exact_decimal(attempt["filled_quantity"], "filled"),
-                    exact_decimal(attempt["observation"]["average_fill_price"], "price"),
-                )
+            if key not in amounts or not reconciliation:
+                continue
+            attempt = journal["attempts"][item.attempt_id]
+            if "pilot_resolution" in attempt:
+                continue
+            quantity = exact_decimal(attempt["filled_quantity"], "filled")
+            executions = [f for f in fills.values() if f.order_key == key]
+            if sum(f.quantity for f in executions) != quantity:
+                raise PilotCapRejected(_REVIEW)
+            gross = sum(f.notional_usd for f in executions)
+            if _fill_average(gross, quantity) != attempt["observation"]["average_fill_price"]:
+                raise PilotCapRejected(_REVIEW)
+            amounts[key] = gross
         return super()._merge(state, facts, fills, journal, reconciliation, amounts, bound_attempt)
 
     def bind_submission(self, *, reservation_id: str, grant: AccountSubmissionGrant) -> None:

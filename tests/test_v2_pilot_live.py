@@ -193,7 +193,9 @@ def test_no_permission_or_unarmed_fuse_at_batch_start(live):
         build_pilot_cycle(replace(live.runtime, control_env={}))
     live.fuse.update(loss_breakers_armed=False)
     with pytest.raises(PilotFuseRejected):
-        live.run()
+        build_pilot_cycle(live.runtime)
+    receipt = live.run()
+    assert receipt.status == "blocked" and receipt.reasons == ("FUSE_STATE_PRODUCER_INVALID",)
     live.fuse.update(loss_breakers_armed=True)
     live.control.update(halted=True)
     with pytest.raises(PilotControlRejected):

@@ -84,15 +84,17 @@ def test_paper_build_refusal_is_measured_before_any_attempt(monkeypatch, fault):
     elif fault == "permit":
         p.runtime = replace(p.runtime, paper_permit=Mock(side_effect=TimeoutError()))
     else:
+        p.initialize()
         p.fuse.update(loss_breakers_armed=False)
     receipt = run_pilot_rehearsal(runtime=p.runtime, signal_date=DAY, call_id="test-call")
     assert receipt.status == "blocked" and not p.ib.writes
     e = receipt.evidence
-    assert e and e.decision and e.decision.decision_id == receipt.call_id == "test-call"
+    assert e.decision.decision_id == receipt.call_id == "test-call"
     assert e.decision.attempt_id is e.decision.final is None
     missing = "not_checked" if fault == "approval" else "unknown"
     assert e.decision.pre_trade.facts_age_seconds.result == missing
-    assert e.count_states == dict(planned=missing, unresolved=missing, reserved="measured_zero",
+    unresolved = "measured_zero" if fault == "fuse" else missing
+    assert e.count_states == dict(planned=missing, unresolved=unresolved, reserved="measured_zero",
                                   cancelled="measured_zero", submitted="measured_zero", rejected="measured_zero")
     if fault == "fuse":
         assert e.decision.pre_trade.fuse_sha256 == sha256(json.dumps(p.fuse).encode()).hexdigest()

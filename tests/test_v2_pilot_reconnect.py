@@ -2,9 +2,10 @@
 
 from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import Mock
 
-from ib_insync import Execution, OrderState
+from ib_insync import Execution, OrderState, OrderStatus
 import pytest
 
 from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
@@ -166,3 +167,75 @@ def test_reconnect_checks_native_status_after_refresh(monkeypatch, paper, status
     else:
         assert result.status == "completed" and attempt["observation"]["status"] == "Filled"
         assert pilot.risk.read_state().filled_turnover_usd == 50 and len(ib.writes) == 2
+
+
+def _direct_fill(monkeypatch, paper, first):
+    pilot = Harness(monkeypatch, paper=paper, smoke_complete=True)
+    _price(pilot, 10)
+    _configure(pilot, {"QLD": 0.03})
+    place = pilot.ib.placeOrder
+    gross = Decimal(first) + 20
+
+    def filled(contract, order):
+        trade = place(contract, order)
+        _fill_buy(pilot)
+        trade.fills = pilot.ib.executions
+        trade.fills[0].execution.price = float(first)
+        pilot.ib.values["TotalCashValue"].value = str(1000 - gross)
+        trade.orderStatus = OrderStatus(status="Filled", filled=3, avgFillPrice=float(gross / 3))
+        return trade
+
+    pilot.ib.placeOrder = filled
+    _call(pilot, 1)
+    [item] = pilot.risk.read_state().pending
+    attempt = pilot.risk.session.read_state()["attempts"][item.attempt_id]
+    assert attempt["certainty"] == "TERMINAL" and "pilot_resolution" not in attempt
+    return pilot, item, gross
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("first", ["9.99", "10"])
+def test_direct_fill_reconnect_preserves_exact_turnover_once(monkeypatch, paper, first):
+    pilot, item, gross = _direct_fill(monkeypatch, paper, first)
+    _reconnect(pilot, 3, "Filled")
+    [settled] = _call(pilot, 0).settlements
+    assert settled.attempt_id == item.attempt_id
+    assert not _call(pilot, 0).settlements
+    state = pilot.risk.read_state()
+    assert not state.pending and not state.review_required and state.filled_turnover_usd == gross
+    assert len(pilot.ib.writes) == 1
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("changed", [Decimal("29.98"), Decimal("29.989999999999998")])
+def test_changed_execution_total_keeps_exact_disputed_turnover(monkeypatch, paper, changed):
+    # The second conflicting total has the very same float average as the original fill.
+    pilot, item, gross = _direct_fill(monkeypatch, paper, "9.99")
+    pilot.ib.executions[0].execution.price = float(changed - 20)
+    pilot.ib.values["TotalCashValue"].value = str(1000 - changed)
+    _reconnect(pilot, 3, "Filled")
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    receipt = entry(signal_date=DAY, runtime=pilot.runtime)
+    assert receipt.status == "blocked" and not receipt.reconciled
+    state = pilot.risk.read_state()
+    assert state.pending == (item,) and len(pilot.ib.writes) == 1
+    assert state.filled_turnover_usd == gross
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+def test_working_fill_uses_exact_total_with_completed_order_and_callback(monkeypatch, paper):
+    pilot = Harness(monkeypatch, paper=paper, smoke_complete=True)
+    _price(pilot, 10)
+    _configure(pilot, {"QLD": 0.03})
+    _call(pilot, 1)
+    _fill_buy(pilot)
+    pilot.ib.executions[0].execution.price = 9.99
+    pilot.ib.values["TotalCashValue"].value = "970.01"
+    _restart(pilot)
+    _closed(pilot, 3, "Filled", callback=True)
+    [trade] = pilot.ib.trades()
+    trade.orderStatus.avgFillPrice = float(Decimal("29.99") / 3)
+    [settled] = _call(pilot, 0).settlements
+    attempt = pilot.risk.session.read_state()["attempts"][settled.attempt_id]
+    assert Decimal(attempt["pilot_resolution"]["filled_notional_usd"]) == Decimal("29.99")
+    assert not pilot.risk.read_state().pending

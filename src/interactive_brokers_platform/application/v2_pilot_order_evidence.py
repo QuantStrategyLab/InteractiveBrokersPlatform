@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 from ib_insync import OrderStatus
@@ -62,6 +63,11 @@ def _session_evidence(ib, expected: tuple[int, int, int, str]) -> tuple[list, li
     return cached, callbacks
 
 
+def _fill_average(gross: Decimal, quantity: Decimal) -> float:
+    # Match QPK's journal conversion even inside its Inexact-trapping Decimal context.
+    return float(Fraction(gross) / Fraction(quantity))
+
+
 def _callbacks_conflict(
     callbacks, expected: tuple[int, int, int, str], account: str, order, filled: Decimal, gross: Decimal,
     *, require_filled: bool = False,
@@ -74,7 +80,7 @@ def _callbacks_conflict(
                 or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
                 or (require_filled and callback.status != "Filled")
                 or callback.filled != filled or callback.remaining != order.quantity - filled
-                or (filled and filled * exact_decimal(callback.avgFillPrice, "price") != gross)):
+                or (filled and _fill_average(gross, filled) != float(exact_decimal(callback.avgFillPrice, "price")))):
             return True
     return False
 
@@ -119,13 +125,23 @@ def _journal_conflict(
             or attempt["observation"]["broker_order_id"] not in (None, f"{client}:{number}"))
 
 
+def _ack_fills_match(ack: dict, fills: dict) -> bool:
+    ids = set(ack["execution_ids"])
+    if not ids <= fills.keys():
+        return False
+    if "filled_notional_usd" not in ack and "filled_quantity" not in ack:
+        return True
+    return (sum(fills[eid].quantity for eid in ids) == Decimal(ack["filled_quantity"])
+            and sum(fills[eid].notional_usd for eid in ids) == Decimal(ack["filled_notional_usd"]))
+
+
 def _ack_conflict(
-    book: _OrderBook, account: str, expected: tuple[int, int, int, str], ack: dict | None, ids: set[str],
+    book: _OrderBook, account: str, expected: tuple[int, int, int, str], ack: dict | None, fills: dict,
     open_order: bool = False,
 ) -> bool:
     # A still-working order is legitimately open, but its references must be ours. A terminal one is not open.
     active = [identity for identity in book.active if _related(identity, expected)]
-    return (not ack or not set(ack["execution_ids"]) <= ids
+    return (not ack or not _ack_fills_match(ack, fills)
             or ack["account"] != account or ack["order_ref"] != expected[3]
             or not all(_consistent(identity, expected) for identity in ack["identities"])
             or (bool(active) and (not open_order or not all(_consistent(i, expected) for i in active)
@@ -157,11 +173,11 @@ def _verified_identity(
     pending = store._read(attempt_id, "pending")
     broker = store._read(attempt_id, "broker")
     permanent = store._read(attempt_id, "permanent")
-    ids = {f.execution_id for f in facts.fills if f.order_key == order.order_key}
+    fills = {f.execution_id: f for f in facts.fills if f.order_key == order.order_key}
     ack = store._read(attempt_id, "pilot_ack")
     if (_journal_conflict(store, item, attempt, expected, (pending, broker, permanent))
-            or _ack_conflict(book, account, expected, ack, ids, open_order)
-            or _execution_conflict(book, expected, ids, order)):
+            or _ack_conflict(book, account, expected, ack, fills, open_order)
+            or _execution_conflict(book, expected, set(fills), order)):
         return None
     return expected
 
@@ -214,24 +230,19 @@ def _completion_conflict(completed, cached, expected, account, order) -> bool:
 
 
 def _callback_gross(
-    callbacks, trade, expected: tuple[int, int, int, str], account: str, filled: Decimal, order,
+    callbacks, trade, expected: tuple[int, int, int, str], account: str, filled: Decimal, order, facts: PilotRiskFacts,
 ) -> Decimal | _Verdict:
-    """Gross filled amount from the one independent callback, else INSUFFICIENT (absent) or CONFLICT."""
-    perm, client, number, _ = expected
-    status = trade.orderStatus.status
+    """Check the independent callback against the exact execution total."""
     if not (filled or callbacks):
         return Decimal(0)
     if not callbacks:
         return _Verdict.INSUFFICIENT
-    if len(callbacks) != 1:
+    if len(callbacks) != 1 or callbacks[0].orderStatus.status != trade.orderStatus.status:
         return _Verdict.CONFLICT
-    callback = callbacks[0].orderStatus
-    if (callbacks[0].order.account != account or not _consistent(_identity(callbacks[0].order), expected)
-            or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
-            or callback.status != status or callback.filled != filled
-            or callback.remaining != order.quantity - filled):
+    gross = sum((f.notional_usd for f in facts.fills if f.order_key == order.order_key), Decimal(0))
+    if _callbacks_conflict(callbacks, expected, account, order, filled, gross):
         return _Verdict.CONFLICT
-    return filled * exact_decimal(callback.avgFillPrice, "price")
+    return gross
 
 
 def _completed_verdict(
@@ -261,7 +272,7 @@ def _completed_verdict(
     # explicit quantity and use only an independent orderStatus average.
     filled = exact_decimal(trade.order.filledQuantity, "filled")
     callbacks = [t for t in callbacks if t is not trade]
-    gross = _callback_gross(callbacks, trade, expected, account, filled, order)
+    gross = _callback_gross(callbacks, trade, expected, account, filled, order, facts)
     if gross is _Verdict.INSUFFICIENT and full_fill.resolution is not None:
         return full_fill if trade.orderStatus.status == "Filled" and filled == order.quantity else _CONFLICT
     if isinstance(gross, _Verdict):

@@ -172,11 +172,15 @@ def test_repeating_average_keeps_exact_fill_total(live):
         assert state.filled_turnover_usd == Decimal("89.99") and not state.review_required and not state.pending
 
 
-def test_repeating_partial_average_survives_replay_then_new_fill(live):
+@pytest.mark.parametrize("restart", [False, True])
+def test_repeating_partial_average_survives_replay_then_new_fill(live, restart):
     live.quote = replace(live.quote, bid=24.99, ask=25., trade_price=25.)
     live.plan = replace(live.plan, orders=(replace(live.order, quantity=4, limit_price=25),))
     assert live.run().status == "completed"
-    for count in (3, 3, 4):
+    for index, count in enumerate((3, 3, 4)):
+        if restart and index == 1:
+            live.ib = TradingIB(PILOT_ACCOUNT)
+            live.runtime = replace(live.runtime, ib=live.ib, _working={})
         _broker_book(live, count, 25, prices=[24.99] + [25] * (count - 1))
         live.ib.executions.reverse()
         receipt = live.run()

@@ -2,13 +2,17 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import json
+from types import SimpleNamespace
 
 import pytest
 
+from interactive_brokers_platform.application import v2_pilot_fuse as fuse
 from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
+from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.pilot_live_support import Harness
 from tests.pilot_outcome_support import _broker_book
-from tests.test_v2_pilot_live_working_settlement import _breach, _tick
+from tests.test_v2_pilot_live_working_settlement import _breach, _count_reserves, _tick
 from tests.test_v2_pilot_config import ACCOUNT, NOW, config
 from tests.test_v2_pilot_facts import STOCK, DAY, FakeIB, Row, collect, fill, make_guard
 
@@ -185,3 +189,66 @@ def test_a_wait_inside_the_window_is_not_an_observation_gap(live, since_last, ar
     assert not state.pending and not state.review_required and state.last_gap_at is None
     assert sum(sleeps) == 30 * arrives_on
     assert live.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "TERMINAL"
+
+
+def _publish_fuse(pilot):
+    r = pilot.runtime
+    deployment = SimpleNamespace(namespace=r.namespace, binding=r.binding, fuse_spec_digest=r.fuse.spec_digest,
+                                 max_observation_gap=r.max_observation_gap)
+    wiring = SimpleNamespace(deployment=deployment, read_document=r.read_document)
+    now = r.now()
+    document = fuse._document(wiring, r.approved().limits, now, DAY, "regular", now + timedelta(seconds=60))
+    pilot.fuse = json.loads(document)
+    assert pilot.fuse["loss_breakers_armed"], pilot.fuse.get("reason")
+    return pilot.fuse["readback"]["fuse_level"]
+
+
+def _assert_l1_settlement(pilot, receipt, item, breach):
+    assert receipt.reconciled and receipt.reasons == ("FUSE_ORDERS_BLOCKED",)
+    [settled] = receipt.evidence.settlements
+    assert settled.attempt_id == item.attempt_id and settled.status == "Filled"
+    assert receipt.evidence.reserved == receipt.evidence.place_calls == receipt.evidence.cancel_calls == 0
+    state = pilot.risk.read_state()
+    assert not state.pending and not state.review_required and state.loss_evidence_stopped_at is None
+    assert state.filled_turnover_usd == 50
+    assert bool(state.daily_latched_at) == bool(state.max_loss_latched_at) == breach
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("breach,level,status", [(False, "L0", "completed"), (True, "L1", "blocked")])
+def test_late_commission_settles_once_before_l1_blocks_the_next_child(monkeypatch, paper, breach, level, status):
+    from tests.test_v2_pilot_per_call import _call, _configure, _fill_buy
+    from tests.test_v2_pilot_requote import _restart, _tick as advance
+
+    pilot = Harness(monkeypatch, paper=paper)
+    source = pilot.runtime.fuse
+    source.spec_digest, source.producer_version = "a" * 64, fuse.PRODUCER_VERSION
+    pilot.fuse.update(spec_digest=source.spec_digest, producer_version=source.producer_version)
+    pilot.fuse["readback"]["spec_digest"] = source.spec_digest
+    _configure(pilot, {"QLD": 0.1})
+    entry = run_pilot_rehearsal if paper else run_pilot_live
+    _call(pilot, 1, smoke=True)
+    [item] = pilot.risk.read_state().pending
+    grants = _count_reserves(monkeypatch)
+    _fill_buy(pilot)
+    [row] = pilot.ib.executions
+    report, row.commissionReport = row.commissionReport, Row(execId="")
+    if breach:
+        _breach(pilot)
+    sleeps = _sleeper(pilot)
+    assert REVIEW in entry(signal_date=DAY, runtime=pilot.runtime).reasons
+    assert sleeps == [30, 30] and pilot.risk.read_state().loss_evidence_stopped_at
+    _restart(pilot)
+    assert _publish_fuse(pilot) == "L1"
+    row.commissionReport = report
+    _breach(pilot, "1000", "0")
+    receipt = entry(signal_date=DAY, runtime=pilot.runtime)
+    _assert_l1_settlement(pilot, receipt, item, breach)
+    assert not grants and len(pilot.ib.writes) == 1
+    advance(pilot, 1)
+    assert _publish_fuse(pilot) == level
+    again = entry(signal_date=DAY, runtime=pilot.runtime)
+    assert not again.evidence.settlements
+    assert again.status == status
+    assert len(grants) == int(not breach)
+    assert len(pilot.ib.writes) == 1 + len(grants)
