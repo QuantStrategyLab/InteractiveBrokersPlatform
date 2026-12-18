@@ -27,7 +27,7 @@ Registration requires an empty broker day, no working orders and no journal atte
 
 Supply `TIINGO_API_KEY` through protected configuration. Use the `build_scaling_reader` and `plan` ports from `PilotWiring.signals(now)` together. The signal date is the previous XNYS session. After registration, only the first session of each month uses adjusted closes, both when advancing the checkpoint and when verifying the decision for execution. Missing history or a changed decision blocks trading. The pilot uses the observed NAV and execution asks for the whole-share fallback. All targets still require pilot limit approval. Other sessions check account health and plan zero orders without fetching history or changing regime.
 
-Supply the protected `IBKR_FLEX_TOKEN`, numeric Activity query ID `IBKR_FLEX_QUERY_ID` and a distinct numeric `IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID` to the pilot status readers. Both XML queries must cover only the pilot account. Configure execution detail, US Eastern times, execution IDs, trade dates, symbols, sides, signed quantities, prices and USD commissions for trade confirmations.
+Supply the protected `IBKR_FLEX_TOKEN`, numeric Activity query ID `IBKR_FLEX_QUERY_ID` and a distinct numeric `IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID` to the pilot service. Status callers need only their OIDC token. Both XML queries must cover only the pilot account. Configure execution detail, US Eastern times, execution IDs, trade dates, symbols, sides, signed quantities, prices and USD commissions for trade confirmations.
 
 Registration and day roll require execution coverage from the prior NYSE close through the current observation. A fresh Gateway connection covers only the period since New York midnight. Supply complete Flex trade confirmations for the gap or evidence of uninterrupted Gateway coverage. Without either source, registration and roll require Owner review.
 
@@ -56,6 +56,7 @@ Use one private Cloud Run service per physical cash account with maximum instanc
 | `IBKR_V2_PILOT_OIDC_AUDIENCE` | PAPER service URL | LIVE service URL |
 | `IBKR_V2_PILOT_CALLER_SUBJECTS` | PAPER Scheduler invoker's OIDC `sub` | LIVE Scheduler invoker's OIDC `sub` |
 | `IBKR_V2_PILOT_OPS_SUBJECTS` | PAPER ops invoker's OIDC `sub` | LIVE ops invoker's OIDC `sub` |
+| `IBKR_V2_PILOT_STATUS_SUBJECTS` | PAPER status reader's OIDC `sub` | LIVE status reader's OIDC `sub` |
 | `IBKR_V2_PILOT_STATUS_ENABLED` | Enable status collection | Enable status collection |
 | `IBKR_V2_PILOT_REGISTER_ENABLED` | Enable only during registration | Enable only during registration |
 | `IBKR_V2_PILOT_REAUTHORIZE_ENABLED` | Enable only for Owner recovery | Enable only for Owner recovery |
@@ -66,7 +67,9 @@ Use one private Cloud Run service per physical cash account with maximum instanc
 | `IBKR_V2_PILOT_PAPER_ENABLED` | Enable after reviewing observation | Off |
 | `IBKR_V2_PILOT_LIVE_ENABLED` | Off | Keep off until explicit Owner approval |
 
-Restrict `roles/run.invoker` to the service's Scheduler and dedicated ops identities. Execution, FUSE and PAPER observe accept only `IBKR_V2_PILOT_CALLER_SUBJECTS`. Status, registration and re-authorization accept only `IBKR_V2_PILOT_OPS_SUBJECTS`. Set each list to comma-separated OIDC subjects without spaces or empty entries. Enabling any ops route requires both lists. Overlap prevents startup.
+Restrict `roles/run.invoker` to the service's Scheduler, ops and status reader identities. Execution, FUSE and PAPER observe accept only `IBKR_V2_PILOT_CALLER_SUBJECTS`. Registration and re-authorization accept only `IBKR_V2_PILOT_OPS_SUBJECTS`. Only subjects in `IBKR_V2_PILOT_STATUS_SUBJECTS` can call `/v2-pilot-status`.
+
+Use comma-separated OIDC subjects without spaces or empty entries. Enabling registration or re-authorization requires the Scheduler and ops lists. Enabling status requires all three lists. The service refuses to start if a required list is missing, a configured list is malformed or any subject appears in more than one list.
 
 Use the caller's Google OIDC token with the destination service URL as audience, excluding the route path. Send `POST` with `Content-Type: application/json`, body `{}` and no query parameters. Set the time zone to `America/New_York` and retries to **0** for every job.
 
@@ -168,7 +171,7 @@ Requests that publish no artifact leave no call receipt. This includes session s
 
 ### Pilot status and emergency stop
 
-On PAPER and LIVE, set `IBKR_V2_PILOT_STATUS_ENABLED=true` and configure an isolated `IBKR_V2_PILOT_RECEIPTS` prefix ending in `/`. Send `POST /v2-pilot-status` as ops with JSON `{}` and no query. The read uses a read-only Gateway connection and takes no account lease. It works outside trading hours, with execution stopped, FUSE blocked, a held lease or expired approval. It needs no plan, quotes or Flex preview.
+On PAPER and LIVE, set `IBKR_V2_PILOT_STATUS_ENABLED=true` and configure an isolated `IBKR_V2_PILOT_RECEIPTS` prefix ending in `/`. Send `POST /v2-pilot-status` as a status reader with JSON `{}` and no query. The read uses a read-only Gateway connection and takes no account lease. It works outside trading hours, with execution stopped, FUSE blocked, a held lease or expired approval. It needs no plan, quotes or Flex preview.
 
 The response contains `snapshot_id`, `environment`, the New York `trade_date` and `fields`. Each field has a UTC `sampled_at`, a `value` and a `reason`. An unavailable value is `null` with a fixed reason code. Samples can come from different instants.
 

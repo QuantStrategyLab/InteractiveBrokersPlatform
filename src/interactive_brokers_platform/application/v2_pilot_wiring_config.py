@@ -25,7 +25,7 @@ from .v2_pilot_rehearsal import PilotNamespace
 
 PREFIX = "IBKR_V2_PILOT_"
 _ROUTE_ENV = frozenset(PREFIX + suffix for suffix in (
-    "STATUS_ENABLED", "OPS_SUBJECTS",
+    "STATUS_ENABLED", "STATUS_SUBJECTS", "OPS_SUBJECTS",
     "REAUTHORIZE_ENABLED", "REAUTHORIZATION_SHA256",
     "REGISTER_ENABLED", "REGISTRATION_CANDIDATES",
     "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS", "RECEIPTS",
@@ -258,11 +258,12 @@ def _approval_pins(env: Mapping[str, str]) -> dict[str, str]:
     return pins
 
 
-def caller_subjects(env: Mapping[str, str]) -> tuple[set[str], set[str]]:
-    required = any(env.get(PREFIX + route + "_ENABLED") == "true"
-                   for route in ("STATUS", "REGISTER", "REAUTHORIZE"))
+def caller_subjects(env: Mapping[str, str]) -> tuple[set[str], set[str], set[str]]:
+    status_enabled = env.get(PREFIX + "STATUS_ENABLED") == "true"
+    required = status_enabled or any(env.get(PREFIX + route + "_ENABLED") == "true"
+                                     for route in ("REGISTER", "REAUTHORIZE"))
 
-    def parse(suffix: str) -> set[str]:
+    def parse(suffix: str, required: bool) -> set[str]:
         if not required and PREFIX + suffix not in env:
             return set()
         entries = _read(env, suffix, None).split(",")
@@ -270,10 +271,12 @@ def caller_subjects(env: Mapping[str, str]) -> tuple[set[str], set[str]]:
             raise PilotWiringError("malformed", PREFIX + suffix)
         return set(entries)
 
-    scheduler, ops = parse("CALLER_SUBJECTS"), parse("OPS_SUBJECTS")
-    if scheduler & ops:
+    scheduler = parse("CALLER_SUBJECTS", required)
+    ops = parse("OPS_SUBJECTS", required)
+    status = parse("STATUS_SUBJECTS", status_enabled)
+    if scheduler & ops or scheduler & status or ops & status:
         raise PilotWiringError("caller_subjects_overlap")
-    return scheduler, ops
+    return scheduler, ops, status
 
 
 def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment:
