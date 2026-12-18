@@ -89,6 +89,7 @@ def test_paper_build_refusal_is_measured_before_any_attempt(monkeypatch, fault):
     receipt = run_pilot_rehearsal(runtime=p.runtime, signal_date=DAY, call_id="test-call")
     assert receipt.status == "blocked" and not p.ib.writes
     e = receipt.evidence
+    assert e is not None and e.decision is not None
     assert e.decision.decision_id == receipt.call_id == "test-call"
     assert e.decision.attempt_id is e.decision.final is None
     missing = "not_checked" if fault == "approval" else "unknown"

@@ -30,7 +30,7 @@ class FlexCloseFacts(PilotRiskFacts):
 def _verified_gross(executions, quantity: Decimal, average: float) -> Decimal:
     if sum(f.quantity for f in executions) != quantity:
         raise PilotCapRejected(_REVIEW)
-    gross = sum(f.notional_usd for f in executions)
+    gross = sum((f.notional_usd for f in executions), Decimal(0))
     if _fill_average(gross, quantity) != average:
         raise PilotCapRejected(_REVIEW)
     return gross
