@@ -110,10 +110,11 @@ def preview_roll(
 ) -> tuple[list[PilotBaseline], PilotSnapshot, SignalState]:
     """Reconcile close evidence in memory. No recovery proof or guard is issued."""
     old, m, config = saved.baseline, measurement, runtime.config
+    # Pending reservations live in the guard state, not in the journal's risk reservations.
+    book["pending_reservations_reason"] = "PILOT_STATE_UNAVAILABLE"
     state = runtime.read_cap()
-    book["pending_reservations_reason"] = "PILOT_JOURNAL_UNAVAILABLE"
+    book.update(pending_reservations=len(state.pending), pending_reservations_reason=None)
     journal = runtime.read_journal()
-    book.update(pending_reservations=len(journal["risk_reservations"]), pending_reservations_reason=None)
     require(not journal["circuit_breaker_open"] and not journal["risk_reservations"])
     require(all(a["certainty"] == "TERMINAL" for a in journal["attempts"].values()))
     signal = runtime.read_signal()

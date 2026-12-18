@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -170,22 +171,21 @@ def test_working_orders_count_account_and_matched_subset_before_refusal(monkeypa
 
 
 @pytest.mark.parametrize("failed", [True, False])
-def test_journal_count_survives_roll_refusal(monkeypatch, failed):
+def test_pending_count_comes_from_guard_state(monkeypatch, failed):
     runtime, p, stream = _runtime(monkeypatch)
-    journal = Mock(return_value={
-        "risk_reservations": {"private-order": {}, "another-order": {}}, "circuit_breaker_open": False,
-    })
+    # An unsettled reservation lives in the guard state even when the journal lists none.
+    state = Mock(return_value=SimpleNamespace(pending=("cancelled-unsettled", "working")))
     if failed:
-        journal.side_effect = TimeoutError(ACCOUNT)
-    report = run_pilot_observe(replace(runtime, read_journal=journal))
-    journal.assert_called_once_with()
+        state.side_effect = TimeoutError(ACCOUNT)
+    report = run_pilot_observe(replace(runtime, read_cap=state))
+    state.assert_called_once_with()
     assert report["status"] == "blocked" and report["reasons"] == ["PILOT_ROLL_PREVIEW_FAILED"]
     assert report["roll"] is report["plan"] is None
     assert report["book"] == dict(
         working_orders=0, working_orders_reason=None,
         pilot_working_orders=0, pilot_working_orders_reason=None,
         pending_reservations=None if failed else 2,
-        pending_reservations_reason="PILOT_JOURNAL_UNAVAILABLE" if failed else None,
+        pending_reservations_reason="PILOT_STATE_UNAVAILABLE" if failed else None,
     )
     assert ACCOUNT not in json.dumps(report) and not p.ib.writes
     stream.check_cleanup()
