@@ -100,7 +100,7 @@ def test_ack_working_partial_then_filled(live):
     assert attempt["certainty"] == "TERMINAL" and attempt["filled_quantity"] == 2
     assert len(live.ib.writes) == 1
 
-@pytest.mark.parametrize("initial_ack", ["missing", "fill-0"])
+@pytest.mark.parametrize("initial_ack", [None, "missing", "fill-0"])
 def test_first_snapshot_matches_partial_ack_before_settlement(live, initial_ack):
     _partial_ack(live, initial_ack)
     assert live.run().status == "completed"
@@ -112,8 +112,8 @@ def test_first_snapshot_matches_partial_ack_before_settlement(live, initial_ack)
         attempt = live.risk.session.read_state()["attempts"][item.attempt_id]
         if initial_ack == "missing":
             assert receipt.status == "blocked" and "PILOT_RECONCILIATION_REQUIRED" in receipt.reasons
-            assert state.review_required and state.pending == (item,)
-            assert attempt["certainty"] == "KNOWN_PENDING" and attempt["filled_quantity"] == 1
+            assert (state.review_required, state.pending) == (True, (item,))
+            assert (attempt["certainty"], attempt["filled_quantity"]) == ("KNOWN_PENDING", 1)
         else:
             assert receipt.status == "completed" and not state.review_required
             assert bool(state.pending) == (len(prices) == 1)
@@ -172,11 +172,15 @@ def test_repeating_average_keeps_exact_fill_total(live):
         assert state.filled_turnover_usd == Decimal("89.99") and not state.review_required and not state.pending
 
 
-def test_repeating_partial_average_survives_replay_then_new_fill(live):
+@pytest.mark.parametrize("restart", [False, True])
+def test_repeating_partial_average_survives_replay_then_new_fill(live, restart):
     live.quote = replace(live.quote, bid=24.99, ask=25., trade_price=25.)
     live.plan = replace(live.plan, orders=(replace(live.order, quantity=4, limit_price=25),))
     assert live.run().status == "completed"
-    for count in (3, 3, 4):
+    for index, count in enumerate((3, 3, 4)):
+        if restart and index == 1:
+            live.ib = TradingIB(PILOT_ACCOUNT)
+            live.runtime = replace(live.runtime, ib=live.ib, _working={})
         _broker_book(live, count, 25, prices=[24.99] + [25] * (count - 1))
         live.ib.executions.reverse()
         receipt = live.run()
@@ -208,12 +212,15 @@ def test_nonfinite_average_is_missing(live, price, filled):
 
 
 @pytest.mark.parametrize("reported,actual", [(50, 49), (49, 50), (50, 50)])
-def test_terminal_requires_matching_gross_fills(live, reported, actual):
+@pytest.mark.parametrize("complete_ack", [False, True])
+def test_terminal_requires_matching_gross_fills(live, reported, actual, complete_ack):
     original = live.ib.placeOrder
 
     def filled(*args):
         placed = original(*args)
         placed.orderStatus = SimpleNamespace(status="Filled", filled=2, avgFillPrice=reported)
+        if complete_ack:
+            placed.fills = [fill(f"fill-{i}", price=reported, fee=0) for i in range(2)]
         return placed
 
     live.ib.placeOrder = filled
@@ -221,7 +228,9 @@ def test_terminal_requires_matching_gross_fills(live, reported, actual):
     _broker_book(live, 2, actual)
     receipt = live.run()
     state = live.risk.read_state()
-    assert len(live.ib.writes) == 1 and state.filled_turnover_usd == 2 * max(reported, actual)
+    # A status average alone is not evidence of additional turnover.
+    expected = max(reported, actual) if complete_ack else actual
+    assert len(live.ib.writes) == 1 and state.filled_turnover_usd == 2 * expected
     if reported != actual:
         assert receipt.status == "blocked" and "PILOT_RECONCILIATION_REQUIRED" in receipt.reasons
         assert state.review_required and len(state.pending) == 1

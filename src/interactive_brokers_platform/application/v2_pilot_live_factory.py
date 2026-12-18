@@ -70,7 +70,8 @@ def build_pilot_cycle(
     """Without an entry lease the cycle can only be inspected, never executed."""
     cycle = verified_cycle(runtime, run_lease, trade=trade)
     cycle.batch = cycle.control()
-    cycle.read_fuse()
+    if run_lease is None:
+        cycle.read_fuse()
     return cycle
 
 
@@ -125,7 +126,6 @@ class _PilotCycle:
         self.cancel_attempted = False
         self.child_alerts: set[str] = set()
         self.smoke_order: OrderIntent | None = None
-        self.acknowledged_ids: frozenset[str] = frozenset()
 
     def read_identity(self, *, capture_only: bool = False) -> PaperIdentity:
         r = self.r
@@ -228,7 +228,7 @@ class _PilotCycle:
             state_store=self.cap, max_observation_gap=r.max_observation_gap, now=r.now,
             initialized_store=PilotStore(r.namespace.capital_state + ".initialized", session),
         )
-        guard.working, guard.trade = r._working, self.trade
+        guard.trade, guard.settlement = self.trade, self.settlement
         self.trade.intent_id = intent_id
         return guard
 
@@ -428,6 +428,7 @@ class _PilotCycle:
     def _execute(self, signal_date: date) -> PilotCycleResult:
         r = self.r
         filled_intent = self._observe()
+        self.read_fuse()
         if self.reconciliation.orders == "open":
             if result := self._cancel_open(signal_date):
                 return result
@@ -523,7 +524,7 @@ class _PilotCycle:
         status = report.status if report else None
         if status in _WORKING:
             grant = self.risk.grant
-            self.r._working[grant.attempt_id] = _WorkingAttempt(self.risk.session, grant, self.acknowledged_ids)
+            self.r._working[grant.attempt_id] = _WorkingAttempt(self.risk.session, grant)
         elif status in _REFUSED:
             # Journal is TERMINAL: keep the true status and stop; the next observation settles it.
             return self._failed_order(status, ("PILOT_BROKER_ORDER_TERMINAL",))
