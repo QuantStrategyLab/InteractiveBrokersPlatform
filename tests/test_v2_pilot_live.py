@@ -404,7 +404,7 @@ def test_final_calendar_delay_expires_health_without_reread(live, monkeypatch, r
     reads = []
 
     def slow_calendar(**kwargs):
-        if live.reads == 2:
+        if heartbeats.call_count == 2:
             reads.append((halt.call_count, heartbeats.call_count))
             live.ib.now += timedelta(seconds=2)
         return cached_session(**kwargs)

@@ -535,12 +535,12 @@ class _PilotCycle:
 
     def _refused(self, exc: SessionGuardRejected) -> PilotCycleResult:
         reasons = exc.__cause__.reasons if isinstance(exc.__cause__, PilotCapRejected) else (exc.reason,)
+        if self.trade.observation_pending:
+            return self._failed_order("Rejected", reasons)
         grant = self.risk.grant
         try:
-            _release_refused(
-                self.risk, self.current.risk, self.risk.reservation_id,
-                PilotOrderEvidence(grant.attempt_id, None, f"{grant.intent_id}/{grant.order_sha256}"),
-            )
+            evidence = PilotOrderEvidence(grant.attempt_id, None, f"{grant.intent_id}/{grant.order_sha256}")
+            _release_refused(self.risk, self.current.risk, self.risk.reservation_id, evidence)
         except PilotCapRejected as refusal:
             reasons = tuple(dict.fromkeys((*reasons, *refusal.reasons)))
         return self._failed_order("Rejected", reasons)

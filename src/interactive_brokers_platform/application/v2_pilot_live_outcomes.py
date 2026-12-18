@@ -18,8 +18,9 @@ from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 from .order_settlement import SettlementStore
 from .v2_pilot_facts import OrderKeys
 from .v2_pilot_order_evidence import (
-    _CONFLICT, _NOOP, _WAIT, _Settlement, _Verdict, _callbacks_conflict, _completed_verdict, _fill_average, _identity,
-    _identity_verdict, _session_evidence, _verified_identity,
+    _CONFLICT, _NOOP, _TERMINAL_STATUSES, _WAIT, _Settlement, _Verdict, _callbacks_conflict, _completed_verdict,
+    _fill_average, _identity, _identity_verdict, _session_conflict, _session_evidence, _terminal_amount_matches,
+    _verified_identity,
 )
 from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_rehearsal import PilotReconciliation
@@ -142,11 +143,14 @@ def _judge_closed(
         return _Settlement(identity)
     gross = sum((f.notional_usd for f in fills.values()), Decimal(0))
     # Every related callback is checked before choosing the proof source, so no fallback can skip a conflict.
-    _, callbacks = _session_evidence(book.ib, identity)
-    if _callbacks_conflict(book, callbacks, identity, facts.exposure.account_id, item.order, filled, gross):
-        return _CONFLICT
+    cached, callbacks = _session_evidence(book.ib, identity)
     full_fill = _full_fill(facts, attempt_id, item, identity, filled, gross)
-    terminal = _completed_verdict(book, facts, item, identity, full_fill=full_fill)
+    if full_fill.resolution:
+        if _session_conflict(book, identity, item.order, full_fill.resolution, cached, callbacks):
+            return _CONFLICT
+    elif _callbacks_conflict(book, callbacks, identity, facts.exposure.account_id, item.order, filled, gross):
+        return _CONFLICT
+    terminal = _completed_verdict(book, facts, item, identity, fallback=full_fill)
     if terminal.resolution and not _proof_backed(facts, item, terminal.resolution):
         return _CONFLICT
     return terminal
@@ -212,11 +216,31 @@ class _OrderBook:
             self.executions.add((ex.execId, _identity(ex), row.contract.symbol, ex.side))
         return rows
 
-    def known_evidence(self, attempt_id, broker_id, item, facts, attempt):
-        if broker_id and attempt["certainty"] == "TERMINAL":
-            if _verified_identity(self, facts, attempt_id, item, attempt) is None:
-                raise PilotCapRejected(_REVIEW)
-        return PilotOrderEvidence(attempt_id, broker_id, item.order.order_key)
+
+def _judge_terminal(
+    book: _OrderBook, facts: PilotRiskFacts, attempt_id: str, item: PilotOrderReservation, attempt: dict,
+) -> _Settlement:
+    identity = _verified_identity(book, facts, attempt_id, item, attempt)
+    if identity is None:
+        return _CONFLICT
+    ack = attempt["observation"]
+    fills = [f for f in facts.fills if f.order_key == item.order.order_key]
+    filled = sum((f.quantity for f in fills), Decimal(0))
+    gross = sum((f.notional_usd for f in fills), Decimal(0))
+    if (filled != exact_decimal(ack["filled_quantity"], "filled")
+            or not _terminal_amount_matches(book, attempt, filled, gross)):
+        return _CONFLICT
+    proof = PilotUnknownResolution(
+        facts.exposure.account_id, attempt_id, ack["broker_order_id"], ack["status"], filled, gross, attempt_id,
+    )
+    if _session_conflict(book, identity, item.order, proof, *_session_evidence(book.ib, identity)):
+        return _CONFLICT
+    if attempt["certainty"] == "UNKNOWN" or "pilot_resolution" in attempt:
+        # Unknown receipts and replayed resolutions still need an independent terminal.
+        return _completed_verdict(book, facts, item, identity, saved_proof=proof)
+    result = _completed_verdict(book, facts, item, identity, fallback=_Settlement(_Verdict.VERIFIED, proof))
+    # The journal is already terminal. A matching proof permits reconciliation, never a second resolution.
+    return _Settlement(result.verdict)
 
 
 def _proof_backed(facts: PilotRiskFacts, item: PilotOrderReservation, proof: PilotUnknownResolution | None) -> bool:
@@ -286,15 +310,16 @@ class _Scan:
 def _classify(scan: _Scan, owners: _WorkingAttempts, book: _OrderBook, attempt_id: str, item) -> None:
     attempt = scan.attempts.get(attempt_id, {})
     certainty = attempt.get("certainty")
-    if certainty == "UNKNOWN" or "pilot_resolution" in attempt:
+    broker_id = _broker_id_of(attempt)
+    if broker_id and attempt["observation"]["status"] in _TERMINAL_STATUSES:
+        settlement = _judge_terminal(book, scan.facts, attempt_id, item, attempt)
+    elif certainty == "UNKNOWN":
         scan.unknown[attempt_id] = item
         return
-    evidence = lambda: book.known_evidence(attempt_id, _broker_id_of(attempt), item, scan.facts, attempt)  # noqa: E731
-    if certainty != "KNOWN_PENDING":
-        scan.outcomes[attempt_id] = evidence()
-        return
-    owner = owners.get(attempt_id)
-    settlement = _judge_working(book, scan.facts, attempt_id, item, attempt, scan.state.fills)
+    elif certainty == "KNOWN_PENDING":
+        settlement = _judge_working(book, scan.facts, attempt_id, item, attempt, scan.state.fills)
+    else:
+        settlement = _NOOP
     if settlement.verdict is _Verdict.CONFLICT:
         raise _SettlementConflict(_REVIEW)
     if settlement.verdict is _Verdict.INSUFFICIENT:
@@ -302,9 +327,9 @@ def _classify(scan: _Scan, owners: _WorkingAttempts, book: _OrderBook, attempt_i
     elif settlement.resolution is not None:
         scan.unknown[attempt_id], scan.proofs[attempt_id] = item, settlement.resolution
     else:
-        scan.outcomes[attempt_id] = evidence()
+        scan.outcomes[attempt_id] = PilotOrderEvidence(attempt_id, broker_id, item.order.order_key)
         if settlement.advance:
-            scan.advances.append((item, attempt, owner))
+            scan.advances.append((item, attempt, owners.get(attempt_id)))
 
 
 def _scan_pending(guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, book: _OrderBook):

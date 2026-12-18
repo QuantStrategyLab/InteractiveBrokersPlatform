@@ -127,11 +127,11 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
              and scaling.lambda_eff == cycle.scaling.lambda_eff and scaling.action == cycle.scaling.action
              and scaling.new_money_to_risk == cycle.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
     cycle.fuse = cycle.read_fuse()
-    cycle.permit = cycle.control()
 
     def require_open_and_authorized() -> None:
         cycle.session_port.require_open_now()
         cycle.risk.session.require_writer_authority()
+        cycle.permit = cycle.control()
 
     now = cycle.port.require_final_health(order, require_open_and_authorized)
     require_pilot_fuse(evidence=cycle.fuse, trade_date=cycle.day, now=now)
