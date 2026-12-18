@@ -404,9 +404,11 @@ if os.environ.get("IBKR_V2_PILOT_OBSERVE_ENABLED") == "true":
 
 if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
     from interactive_brokers_platform.entrypoints.v2_pilot_execute_route import register_execute_route
+    from interactive_brokers_platform.entrypoints.v2_pilot_reauthorize_route import register_reauthorize_route
     from interactive_brokers_platform.entrypoints.v2_pilot_register_route import register_registration_route
 
     register_execute_route(sys.modules[__name__])
+    register_reauthorize_route(sys.modules[__name__])
     register_registration_route(sys.modules[__name__])
 
 if __name__ == "__main__":

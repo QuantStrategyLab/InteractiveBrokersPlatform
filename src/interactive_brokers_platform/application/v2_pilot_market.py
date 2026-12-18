@@ -19,6 +19,7 @@ from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 from .v2_pilot_rehearsal import PilotChecks
 from .v2_pilot_trade_evidence import check
 
+WINDOW_POLICY = "xnys-close-minus-30m-v1"
 PLACEMENT_CLOSED = "PILOT_PLACEMENT_WINDOW_CLOSED"
 
 

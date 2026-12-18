@@ -259,13 +259,17 @@ def test_owner_sequence_with_execution_off(monkeypatch, service, close, regime):
     service.blob.reset_mock()
     assert receipt["status"] == "completed" and receipt["approval_id"] == LIMITS["approval_id"]
     _check_registered_state(service, initial, digest)
-    repeat = service.post()
-    assert repeat.status_code == 409
-    service.upload.assert_not_called()
-    assert service.reader.call_count == 8
+    _check_repeat_registration(service)
     service.prices.assert_called_once_with("SPY", service.days[0], service.days[-1], "<test>")
     assert service.pilot.ib.disconnect.call_count == 2 and not service.pilot.ib.writes
     service.signals.assert_not_called()
+
+
+def _check_repeat_registration(service):
+    repeat = service.post()
+    assert repeat.status_code == 409
+    service.upload.assert_not_called()
+    assert service.reader.call_count == 10  # Check both deployment pins for a pending renewal.
 
 
 def _check_registered_state(service, initial, digest):

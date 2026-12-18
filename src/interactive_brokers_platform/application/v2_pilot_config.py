@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import re
 
@@ -15,6 +15,10 @@ from quant_platform_kit.risk.pilot_execution_limits import (
 )
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding, parse_pilot_cap_record
 from quant_platform_kit.risk.v2_policy import V2PolicySpec
+
+
+# The IB adapter combines tick-by-tick BidAsk with RTTradeVolume (375).
+QUOTE_SOURCE = "feed"
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,8 @@ def load_pilot_config(
         account = accounts_by_key[binding.account_key]
         document = read_approved_document("pilot-live-cap.v1")
         cap = parse_pilot_cap_record(document)
+        if cap.valid_until - cap.signed_at > timedelta(days=90):
+            raise PilotLimitError("PILOT_APPROVAL_INVALID")
         limits = parse_pilot_execution_limits(
             read_approved_document("pilot-execution-limits.v1"),
             binding=binding, cap_record=cap, spec=spec, now=now,
@@ -55,6 +61,7 @@ def load_pilot_config(
         or ib_gateway_mode not in ("paper", "live")
         or not re.fullmatch(r"DU[0-9]+" if ib_gateway_mode == "paper" else r"[UFI][0-9]+", account)
         or (limits.target_id, limits.risk_tier, limits.approval_id) != (target_id, risk_tier, approval_id)
+        or limits.allowed_quote_sources != {QUOTE_SOURCE}
         or limits.max_half_spread_bps != 10
         or limits.max_quote_age_seconds != 10
         or limits.max_clock_skew_seconds != 2

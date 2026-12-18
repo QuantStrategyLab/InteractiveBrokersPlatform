@@ -11,6 +11,8 @@ from quant_platform_kit.ibkr.connection import connect_ib
 from .v2_pilot_execute_route import finish_call
 from .v2_pilot_observe import run_pilot_observe
 from ..application.v2_paper_execute_route import _utc_now
+from ..application.v2_pilot_assembly import build_registration_runtime
+from ..application.v2_pilot_registration import pending_renewal, register
 from ..application.v2_pilot_observe import build_observe_runtime
 from ..application.v2_pilot_route_auth import _publish, authenticate_scheduler, paper_service_bound
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
@@ -31,6 +33,13 @@ def _observe(main, deployment):
     ib = wiring.broker()
     try:
         runtime = build_observe_runtime(wiring, now=_utc_now, environ=os.environ)
+        if pending_renewal(runtime.config.limits.cap_record, deployment.namespace.capital_state):
+            renewal = build_registration_runtime(
+                wiring, now=_utc_now, strategy_release=main.RUNTIME_SETTINGS.runtime_target.strategy_release,
+            )
+            receipt = register(renewal, renewal_only=True)
+            if receipt.status != "completed":
+                return {"status": "blocked", "reasons": list(receipt.reasons), "roll": None, "plan": None}
         return run_pilot_observe(runtime)
     finally:
         ib.disconnect()

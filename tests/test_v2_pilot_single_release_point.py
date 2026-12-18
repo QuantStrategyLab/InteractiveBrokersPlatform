@@ -31,12 +31,14 @@ def _where(names):
 
 
 DAY_RECOVERY = ("v2_pilot_day_roll.py", "_recover_day", "recover")
+OWNER_RECOVERY = ("v2_pilot_reauthorization.py", "_recover", "recover")
 
 
 def test_only_the_settlement_executor_calls_the_qpk_settlement_and_release_apis():
     calls = _where(RELEASE_CALLS)
-    assert calls.count(DAY_RECOVERY) == 1
-    calls.remove(DAY_RECOVERY)
+    for recovery in (DAY_RECOVERY, OWNER_RECOVERY):
+        assert calls.count(recovery) == 1
+        calls.remove(recovery)
     assert {(m, f) for m, f, _ in calls} == {("v2_pilot_settlement.py", "_run")}
 
 
@@ -47,6 +49,16 @@ def test_day_recovery_cannot_supply_reservation_release_ids():
         "previous_close_nav_usd", "day_opened_on", "day_opened_at", "gap_reconciled",
         "previous_review_version", "previous_stop_sequence", "reviewed_at",
     }
+
+
+def test_owner_recovery_cannot_supply_reservation_release_ids():
+    [proof] = [node for m, f, name, node in _calls() if (m, f, name) == (*OWNER_RECOVERY[:2], "PilotRecovery")]
+    assert len(proof.args) == 3
+    assert {k.arg for k in proof.keywords} == {"max_loss_reapproval", "predecessor_json"}
+    [call] = [node for m, f, name, node in _calls() if (m, f, name) == OWNER_RECOVERY]
+    assert not call.args and {k.arg for k in call.keywords} == {"facts", "recovery"}
+    recovery = next(k.value for k in call.keywords if k.arg == "recovery")
+    assert isinstance(recovery, ast.Name) and recovery.id == "proof"
 
 
 def test_the_executor_is_called_only_from_the_choke_point():
@@ -62,7 +74,8 @@ def test_only_the_gated_dispatch_site_requests_a_grant():
 
 def test_every_settlement_call_passes_the_literal_strict_true():
     names = RELEASE_CALLS - {"settle_pending"}
-    calls = [node for m, f, name, node in _calls() if (m, f, name) != DAY_RECOVERY and name in names and (
+    calls = [node for m, f, name, node in _calls() if (m, f, name) not in (DAY_RECOVERY, OWNER_RECOVERY)
+             and name in names and (
         name != "observe_pilot_risk" or any(k.arg == "resolution" for k in node.keywords))]
     assert len(calls) == 3
     for node in calls:

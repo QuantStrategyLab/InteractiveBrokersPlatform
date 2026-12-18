@@ -12,10 +12,12 @@ from quant_platform_kit.common._execution_state_writer_identity import _check_pi
 from quant_platform_kit.common.account_domain import _time
 from quant_platform_kit.common.execution_state import AccountSubmissionError
 from quant_platform_kit.common.jsonio import canonical_json_bytes, strict_json_loads
-from quant_platform_kit.common.pilot_reservations import PilotRiskState
+from quant_platform_kit.common.pilot_reservations import PilotRiskState, _parse
+from quant_platform_kit.risk.pilot_live_cap import PilotCapRecord, _parse_state
 
 from .v2_pilot_baseline import REVIEW, BaselineState, amount, decode, encode, initialized, load, matches, require, save
 from .v2_pilot_bound_guard import _BoundGuard
+from .v2_pilot_day_roll import read_renewed_state
 from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_live_factory import _PilotCycle, verified_cycle
 from .v2_pilot_measurement import measure
@@ -45,6 +47,7 @@ def _check_nav(cycle: _PilotCycle, measured: Decimal) -> None:
 def capture(runtime: PilotRuntime, initial_signal: SignalState) -> str:
     """Read only. Registration repeats every check under the account lease."""
     cycle = verified_cycle(runtime, None, registration=True, capture_only=True)
+    require(cycle.limits.cap_record.replaces is None)
     ns, day = runtime.namespace, cycle.day
     journal = _manager(runtime, "capture").journal.read_state()
     require(not journal["generation"] and load(ns.baseline_state)[0] is None)
@@ -129,7 +132,27 @@ def _register(cycle: _PilotCycle) -> None:
     require(confirmed is not None and not confirmed.init_incomplete)
 
 
-def register(runtime: PilotRuntime, *, call_id: str | None = None) -> PilotCycleReceipt:
+def pending_renewal(cap: PilotCapRecord, uri: str) -> bool:
+    """Skip the lease on ordinary previews. Recheck the binding under the lease before any write."""
+    if not cap.replaces:
+        return False
+    state = _parse(PilotStore(uri).load()[0])
+    return _parse_state(state.guard).digest == cap.replaces
+
+
+def _renew_registered(cycle: _PilotCycle) -> None:
+    r = cycle.r
+    saved, _ = load(r.namespace.baseline_state)
+    if saved is None or saved.registration_sha256 != r.registration_sha256:
+        raise ValueError(REVIEW)
+    require(saved.baseline.account_id == cycle.config.account_id and saved.max_observation_gap == r.max_observation_gap)
+    require(initialized(r.namespace.capital_state))
+    guard = cycle._guard(saved.registration_sha256)
+    state = read_renewed_state(r, cycle.config, guard)
+    require(guard._approved(state) and not state.init_incomplete)
+
+
+def register(runtime: PilotRuntime, *, call_id: str | None = None, renewal_only: bool = False) -> PilotCycleReceipt:
     """Register once, or resume the exact approved first-day initialization."""
     day: date = runtime.now().astimezone(_ET).date()
 
@@ -137,14 +160,18 @@ def register(runtime: PilotRuntime, *, call_id: str | None = None) -> PilotCycle
 
     def invoke(lease: Lease) -> PilotCycleReceipt:
         try:
-            _register(verified_cycle(runtime, lease, registration=True, trade=trade))
+            cycle = verified_cycle(runtime, lease, registration=True, capture_only=renewal_only, trade=trade)
+            if renewal_only or cycle.limits.cap_record.replaces:
+                _renew_registered(cycle)
+            else:
+                _register(cycle)
         except Exception:
             return PilotCycleReceipt("blocked", (REVIEW,), trade.evidence((REVIEW,), interrupted=True), day,
                                      runtime.approval_id, "", runtime.risk_tier, "", None)
         return PilotCycleReceipt("completed", (), trade.evidence(), day, runtime.approval_id, "",
                                  runtime.risk_tier, "", None)
 
-    return run_with_lease(runtime, day, "register", invoke, trade)
+    return run_with_lease(runtime, day, "renew" if renewal_only else "register", invoke, trade)
 
 
 def _release_approval(manager: AccountRunLease, approval_json: str, pinned_digest: str) -> tuple[str, str]:

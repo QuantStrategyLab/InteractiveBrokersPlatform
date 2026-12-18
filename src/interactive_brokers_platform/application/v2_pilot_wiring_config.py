@@ -20,10 +20,12 @@ from quant_platform_kit.common.execution_state import ExecutionMarkerStore, subm
 from quant_platform_kit.common.jsonio import strict_json_loads
 from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 
+from .v2_pilot_market import WINDOW_POLICY
 from .v2_pilot_rehearsal import PilotNamespace
 
 PREFIX = "IBKR_V2_PILOT_"
 _ROUTE_ENV = frozenset(PREFIX + suffix for suffix in (
+    "REAUTHORIZE_ENABLED", "REAUTHORIZATION_SHA256",
     "REGISTER_ENABLED", "REGISTRATION_CANDIDATES",
     "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS", "RECEIPTS",
 ))
@@ -34,7 +36,8 @@ LEGACY_PAPER_URIS = (
 )
 SERVICE_MODES = {"pilot-paper": "paper", "pilot-live": "live"}
 REGISTRATION = "pilot-baseline-registration.v1"
-APPROVED_DOCUMENTS = ("pilot-live-cap.v1", "pilot-execution-limits.v1", REGISTRATION)
+REAUTHORIZATION = "pilot-reauthorization.v1"
+APPROVED_DOCUMENTS = ("pilot-live-cap.v1", "pilot-execution-limits.v1", REGISTRATION, REAUTHORIZATION)
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _WRITER_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -49,6 +52,7 @@ _ACCOUNT = {"paper": re.compile(r"DU[0-9]+"), "live": re.compile(r"[UFI][0-9]+")
 _NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution_marker", "capital_state", "stop_object", "baseline_state", "signal_state")
 # (field, environment suffix, pattern). Order is the order of reading only.
 _FIELDS = (
+    ("window_policy", "WINDOW_POLICY", re.compile(re.escape(WINDOW_POLICY))),
     ("service_name", "SERVICE_NAME", _ID), ("strategy_id", "STRATEGY_ID", _ID),
     ("writer_namespace", "WRITER_NAMESPACE", _WRITER_PART), ("writer_generation", "WRITER_GENERATION", _WRITER_PART),
     ("lease_state", "LEASE_STATE", _GCS), ("account_type", "ACCOUNT_TYPE", re.compile("cash")),
@@ -236,9 +240,20 @@ def _output_prefixes(env: Mapping[str, str], mode: str) -> dict[str, str]:
     if (registration and not pinned) or PREFIX + "REGISTRATION_CANDIDATES" in env:
         prefixes["candidates"] = _output_prefix(env, "REGISTRATION_CANDIDATES")
     execute = env.get(PREFIX + mode.upper() + "_ENABLED") == "true"
-    if execute or (registration and pinned) or PREFIX + "RECEIPTS" in env:
+    reauthorize = env.get(PREFIX + "REAUTHORIZE_ENABLED") == "true"
+    if execute or reauthorize or (registration and pinned) or PREFIX + "RECEIPTS" in env:
         prefixes["receipts"] = _output_prefix(env, "RECEIPTS")
     return prefixes
+
+
+def _approval_pins(env: Mapping[str, str]) -> dict[str, str]:
+    reauthorize = env.get(PREFIX + "REAUTHORIZE_ENABLED") == "true"
+    pins = {}
+    for name in ("registration", "reauthorization"):
+        suffix = name.upper() + "_SHA256"
+        if reauthorize or PREFIX + suffix in env:
+            pins[name] = _read(env, suffix, _SHA256)
+    return pins
 
 
 def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment:
@@ -248,8 +263,7 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
     if unexpected:
         raise PilotWiringError("unexpected_variable", unexpected[0])
     raw = {name: _read(env, suffix, pattern) for name, suffix, pattern in _FIELDS}
-    if PREFIX + "REGISTRATION_SHA256" in env:
-        raw["registration"] = _read(env, "REGISTRATION_SHA256", _SHA256)
+    raw.update(_approval_pins(env))
     mode = SERVICE_MODES.get(raw["service_name"])
     if mode is None:
         raise PilotWiringError("service_name_invalid", PREFIX + "SERVICE_NAME")
@@ -275,6 +289,8 @@ def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: P
     pins = [("pilot-live-cap.v1", raw["cap_sha256"]), ("pilot-execution-limits.v1", raw["limits_sha256"])]
     if "registration" in raw:
         pins.append((REGISTRATION, raw["registration"]))
+    if "reauthorization" in raw:
+        pins.append((REAUTHORIZATION, raw["reauthorization"]))
     return PilotDeployment(
         mode, raw["service_name"], PilotCapBinding(raw["strategy_id"], raw["spec_digest"], "ibkr", raw["account_key"]),
         raw["target_id"], raw["approval_id"], raw["risk_tier"], namespace, peer, prefix,

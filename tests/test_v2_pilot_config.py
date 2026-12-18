@@ -53,12 +53,12 @@ LIMITS = {
 }
 
 
-def config(*, cap=CAP, data=LIMITS, now=NOW, accounts=None, mode="paper"):
+def config(*, cap=CAP, data=LIMITS, now=NOW, accounts=None, mode="paper", approval_id="approval-a"):
     docs = {"pilot-live-cap.v1": cap, "pilot-execution-limits.v1": json.dumps(data)}
     return load_pilot_config(
         read_approved_document=docs.__getitem__, spec=SPEC, now=now, binding=BINDING, ib_gateway_mode=mode,
         accounts_by_key={BINDING.account_key: ACCOUNT} if accounts is None else accounts,
-        target_id="test-target", risk_tier="BALANCED_COMPOUNDING", approval_id="approval-a",
+        target_id="test-target", risk_tier="BALANCED_COMPOUNDING", approval_id=approval_id,
     )
 
 
