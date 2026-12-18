@@ -203,13 +203,13 @@ class _PilotCycle:
         _require(state is not None and state.staged is None and state.baseline.trade_date == self.day
                  and state.registration_sha256 == r.registration_sha256, baselines.REVIEW)
         assert state is not None
+        self.trade.observation_pending = True
         snapshot = collect_pilot_facts(
             ib=self.book, config=self.config, baseline=state.baseline, quotes=market.quotes,
             flex_report=r.read_flex(), order_keys=self.book.keys, now=r.now(),
         )
         if keys is None:
-            risk = snapshot.risk
-            return replace(snapshot, risk=replace(risk, exposure=replace(risk.exposure, reconciled=False)))
+            return replace(snapshot, risk=replace(snapshot.risk, exposure=replace(snapshot.risk.exposure, reconciled=False)))
         return snapshot
 
     def _guard(self, intent_id: str) -> _BoundGuard:

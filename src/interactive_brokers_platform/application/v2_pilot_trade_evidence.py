@@ -84,6 +84,8 @@ class TradeEvidence:
     cancel_calls: int = 0
     unresolved: int | None = None
     pending_checked: bool = False
+    hold_lease: bool = False
+    observation_pending: bool = False
     orders: list[PilotOrderResult] = field(default_factory=list)
     reconciliation: PilotReconciliation = field(default_factory=PilotReconciliation)
     settlements: list[PilotSettlement] = field(default_factory=list)

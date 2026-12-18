@@ -17,7 +17,7 @@ from interactive_brokers_platform.application.v2_pilot_facts import _ET
 from interactive_brokers_platform.application.v2_pilot_registration import capture, register
 from tests import pilot_live_support as support
 from tests.test_v2_pilot_config import NOW
-from tests.test_v2_pilot_day_roll import DAY, _harness, _next, _pilot, _report, _saved, _timeout
+from tests.test_v2_pilot_day_roll import DAY, _assert_lease_refuses, _harness, _next, _pilot, _report, _saved, _timeout
 from tests.test_v2_pilot_facts import fill
 from tests.test_v2_pilot_registration import _cap, _incomplete, approve
 from tests.test_v2_pre_submit_guard import _clear_marker, _healthy_observations
@@ -48,13 +48,14 @@ def _run(p, closes, ask: float = 50, seconds=0):
     return support.run_pilot_live(signal_date=now.date() - timedelta(days=1), runtime=p.runtime)
 
 
-def test_only_the_ordinary_cycle_samples_intraday_loss(monkeypatch):
+def test_roll_latches_intraday_loss_before_rebound(monkeypatch):
     p = _registered(monkeypatch)
     with patch.object(PilotReservationGuard, "_missed", autospec=True, side_effect=PilotReservationGuard._missed) as stop:
         assert _run(p, [1000], 48).status == "completed"
         assert [c.args[1] for c in stop.call_args_list] == [{"PILOT_RECONCILIATION_REQUIRED"}]
-    assert not _parse(_cap(p)[0]).daily_latched_at
-    assert _run(p, [1000], 48, 30).status == "blocked"
+    state = _parse(_cap(p)[0])
+    assert state.daily_latched_at and state.max_loss_latched_at and not p.ib.writes
+    assert _run(p, [1000], 50, 30).status == "blocked"
     state = _parse(_cap(p)[0])
     assert state.daily_latched_at and state.max_loss_latched_at and not p.ib.writes
 
@@ -73,29 +74,33 @@ def test_recover_checks_each_flex_close_before_advancing(monkeypatch, closes):
     monkeypatch.setattr(PilotReservationGuard, "recover", trace)
     first = _run(p, closes)
     assert not p.ib.writes
-    retry = _run(p, [990, 1000] if len(closes) == 1 else closes, seconds=30)
     if 990 in closes:
-        assert first.reasons == retry.reasons == (REVIEW,)
+        assert first.reasons == (REVIEW,)
+        later = [990, 1000] if len(closes) == 1 else closes
+        _assert_lease_refuses(p, lambda: _run(p, later, seconds=30))
         state = _parse(_cap(p)[0])
         assert state.daily_latched_at and state.max_loss_latched_at and not p.ib.writes
         closes = closes[:closes.index(990) + 1]
     else:
+        retry = _run(p, closes, seconds=30)
         assert first.status == retry.status == "completed", retry.reasons
         assert _saved(p)[1] == 7 and len(p.ib.writes) == 1
     assert steps == [(DAY + timedelta(days=i), nav) for i, nav in enumerate(closes, 1)]
 
 
 @pytest.mark.parametrize("point", ["stage", "cap"])
-def test_resume_prior_session_then_roll_again(monkeypatch, point):
+def test_readback_failure_keeps_lease_across_sessions(monkeypatch, point):
     p = _registered(monkeypatch)
     with monkeypatch.context() as patch:
         failed = _timeout(patch, p, point)
         assert _run(p, [1000]).reasons == (REVIEW,)
         assert failed and _saved(p)[1] == 2
-    assert _run(p, [1000, 1001]).status == "completed"
+    before = _saved(p), _cap(p)
+    _assert_lease_refuses(p, lambda: _run(p, [1000, 1001]))
+    assert (_saved(p), _cap(p)) == before
     saved, version = _saved(p)
-    assert version == 5 and saved.staged is None and saved.baseline.day_start_nav_usd == 1001
-    assert _parse(_cap(p)[0]).trade_date == DAY + timedelta(days=2)
+    assert version == 2 and saved.staged and saved.staged.candidate.day_start_nav_usd == 1000
+    assert _parse(_cap(p)[0]).trade_date == DAY + timedelta(days=int(point == "cap"))
     assert not p.ib.writes
 
 
@@ -158,7 +163,7 @@ def test_continuous_gateway_covers_gap_without_confirmations(monkeypatch):
 
 CREATE = ["baseline", "initial_signal", "initialized", "initial_cap"]
 RESUME = ["continue_init", "observation_marker", "clear_evidence"]
-ROLL = ["stage", "gap", "marker", "recover", "signal", "publish"]
+ROLL = ["stage", "gap", "marker", "recover", "current_marker", "current_result", "signal", "publish"]
 
 
 @pytest.mark.parametrize("point", CREATE + RESUME + ROLL)
