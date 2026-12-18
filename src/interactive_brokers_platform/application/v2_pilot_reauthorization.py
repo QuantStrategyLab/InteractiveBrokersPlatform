@@ -110,6 +110,8 @@ def _recover(cycle: _PilotCycle) -> tuple[str, ...]:
         measurement, facts = _overnight_facts(cycle, guard, saved.baseline, state)
         require(guard.read_state() == state)
     else:
+        # Hold the lease if the quote recheck fails after sampling a new daily breach.
+        cycle.trade.observation_pending = True
         facts = _fresh_facts(cycle, saved.baseline)
     track_writes()
     if measurement is not None:

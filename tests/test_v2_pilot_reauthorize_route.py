@@ -20,9 +20,12 @@ from interactive_brokers_platform.application.v2_pilot_run_lease import PilotSto
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, REAUTHORIZATION
 from interactive_brokers_platform.entrypoints import v2_pilot_reauthorize_route as route
 from interactive_brokers_platform.entrypoints import v2_pilot_register_route as registration
+from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
+from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.test_v2_pilot_config import NOW
 from tests.test_v2_pilot_day_roll import _next, _report
 from tests.test_v2_pilot_execute_route import _settings
+from tests.test_v2_pilot_live_working_settlement import _count_reserves
 from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, check_call
 from tests.test_v2_pilot_register_route import OPS_CLAIMS, _capture_and_pin, service as service
 from tests.test_v2_pilot_renewal import CAP_NAME, LIMITS_NAME, pin_successor
@@ -108,7 +111,7 @@ def _stop(monkeypatch, service):
 def locked(request, monkeypatch, service):
     post = _enable(monkeypatch, service)
     monkeypatch.setenv(FLAG, "false")
-    latched, shares = getattr(request, "param", (NOW, 0))
+    latched, shares, daily = getattr(request, "param", (NOW, 0, True))
     if shares:
         ib = service.pilot.ib
         ib.positions = [Position(service.pilot.ns.account_id, Stock("QLD", "SMART", "USD"), shares, 50)]
@@ -122,8 +125,9 @@ def locked(request, monkeypatch, service):
     initial = _parse(raw)
     signed = AFTER if latched == NOW else latched + timedelta(minutes=10)
     guard = replace(_parse_state(initial.guard), latched_at=latched)
-    before = replace(initial, guard=guard.dump(), daily_latched_at=latched, daily_latched_on=latched.date(),
-                     watermark=latched)
+    before = replace(initial, guard=guard.dump(), watermark=latched)
+    if daily:
+        before = replace(before, daily_latched_at=latched, daily_latched_on=latched.date())
     assert store.compare_and_set(before._dump(), version)
     service.store, service.before = store, before
     _stop(monkeypatch, service)
@@ -183,6 +187,90 @@ def test_recovery_changes_only_approved_terms_and_cumulative_lock(monkeypatch, s
     assert _parse(service.store.load()[0]) == after
 
 
+@pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
+@pytest.mark.parametrize("locked", [(NOW, 5, False)], indirect=True)
+class TestSameDayReauthorization:
+    @pytest.fixture(autouse=True)
+    def cumulative_only(self, monkeypatch, service, locked):
+        state = _parse(service.store.load()[0])
+        assert state.max_loss_latched_at == NOW and state.daily_latched_at is None
+        monkeypatch.setattr(route, "_utc_now", service.pilot.runtime.now)
+        grants = _count_reserves(monkeypatch)
+        yield
+        assert not grants and not service.pilot.ib.writes
+
+    @staticmethod
+    def _sample(pilot, *, breach):
+        pilot.ib.now += timedelta(seconds=10)
+        event = pilot.ib.now - timedelta(seconds=8)
+        price = 39 if breach else 50
+        pilot.quote = replace(pilot.quote, event_time=event, trade_time=event,
+                              bid=price - 0.01, ask=price, trade_price=price)
+        pilot.ib.values["NetLiquidation"].value = "945" if breach else "1000"
+        pilot.ib.values["UnrealizedPnL"].value = "-55" if breach else "0"
+
+    def test_delayed_quote_recheck_holds_original_lease_across_rebound(self, monkeypatch, service, locked):
+        pilot = service.pilot
+        lease = service.deployment.lease_state
+        before = service.store.load()
+        self._sample(pilot, breach=True)
+        received = pilot.ib.now
+        positions = pilot.ib.reqPositions
+        reads = 0
+
+        def delay_second_read():
+            nonlocal reads
+            reads += 1
+            if reads == 2:
+                pilot.ib.now += timedelta(seconds=2)
+            return positions()
+
+        with monkeypatch.context() as delay:
+            delay.setattr(pilot.ib, "reqPositions", delay_second_read)
+            first = locked()
+        assert reads == 2 and first.json["status"] == "blocked"
+        mode = service.deployment.mode
+        receipt = json.loads(check_call(service.blob, first, "reauthorize", "blocked", mode=mode,
+                                        artifact=mode + "/receipts/", received=received))
+        checks = receipt["evidence"]["decision"]["pre_trade"]
+        assert checks["quote_age_seconds"]["QLD.quote"]["result"] == "failed"
+        assert service.store.load() == before
+        held = pilot.objects[lease]
+        assert json.loads(held)["state"] == "held"
+
+        self._sample(pilot, breach=False)
+        retry = locked().json
+        assert retry["status"] == "blocked" and retry["reasons"] == ["PILOT_RUN_LEASE_UNAVAILABLE"]
+        assert pilot.objects[lease] == held
+        entry = run_pilot_rehearsal if mode == "paper" else run_pilot_live
+        runtime = replace(service.runtime, guard=pilot.runtime.guard)
+        result = entry(signal_date=NOW.date() - timedelta(days=1), runtime=runtime)
+        assert result.status == "blocked" and result.reasons == ("PILOT_RUN_LEASE_UNAVAILABLE",)
+        assert pilot.objects[lease] == held and service.store.load() == before
+
+    def test_confirmed_breach_keeps_daily_lock_after_rebound(self, service, locked):
+        self._sample(service.pilot, breach=True)
+        assert locked().json["status"] == "blocked"
+        stopped = _parse(service.store.load()[0])
+        assert stopped.max_loss_latched_at == NOW and stopped.daily_latched_at == service.pilot.ib.now
+
+        self._sample(service.pilot, breach=False)
+        retry = locked().json
+        assert retry["status"] == "completed" and retry["reasons"] == ["PILOT_DAILY_LOSS_LATCHED"]
+        after = _parse(service.store.load()[0])
+        assert after.approval_id == "approval-b" and after.max_loss_latched_at is None
+        assert after.daily_latched_at == stopped.daily_latched_at
+        assert json.loads(service.pilot.objects[service.deployment.lease_state])["state"] == "released"
+
+    def test_success_without_new_breach_releases_lease(self, service, locked):
+        self._sample(service.pilot, breach=False)
+        result = locked().json
+        assert result["status"] == "completed" and not result["reasons"]
+        after = _parse(service.store.load()[0])
+        assert after.approval_id == "approval-b" and not after.max_loss_latched_at and not after.daily_latched_at
+        assert json.loads(service.pilot.objects[service.deployment.lease_state])["state"] == "released"
+
+
 def _check_permit_required(monkeypatch, runtime, mode):
     assert not runtime.guard.paper_enabled and not runtime.guard.pilot_live_enabled
     enabled = replace(runtime.guard, paper_enabled=mode == "paper", pilot_live_enabled=mode == "live")
@@ -232,7 +320,7 @@ def _morning(monkeypatch, service, closes=(1000,), **report):
     return start
 
 
-@pytest.mark.parametrize("locked", [(LATCH, 0)], indirect=True)
+@pytest.mark.parametrize("locked", [(LATCH, 0, True)], indirect=True)
 @pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
 @pytest.mark.parametrize("closes", [(1000,), (1000, 1000)])
 def test_owner_recovers_before_publishing_each_verified_day(monkeypatch, service, locked, closes):
@@ -276,7 +364,7 @@ def test_owner_recovers_before_publishing_each_verified_day(monkeypatch, service
         service.control.assert_called_once()
 
 
-@pytest.mark.parametrize("locked", [(LATCH, 0)], indirect=True)
+@pytest.mark.parametrize("locked", [(LATCH, 0, True)], indirect=True)
 @pytest.mark.parametrize("fault", ["evidence", "loss", "daily", "close", "enabled", "unreadable", "quotes", "closed"])
 def test_overnight_refusals_keep_both_locks_and_old_book(monkeypatch, service, locked, fault):
     _morning(monkeypatch, service, closes=(1020,) if fault == "daily" else (1000,),
@@ -325,7 +413,7 @@ def _pin_limits(monkeypatch, service, data):
     monkeypatch.setenv(PREFIX + "LIMITS_SHA256", sha256(data).hexdigest())
 
 
-@pytest.mark.parametrize("locked", [(LATCH, 5)], indirect=True)
+@pytest.mark.parametrize("locked", [(LATCH, 5, True)], indirect=True)
 @pytest.mark.parametrize("raised_limit", [False, True])
 def test_rebound_cannot_replace_the_current_day_loss_during_reauthorization(monkeypatch, service, locked, raised_limit):
     pilot = service.pilot
@@ -367,7 +455,7 @@ def test_rebound_cannot_replace_the_current_day_loss_during_reauthorization(monk
     assert _parse(service.store.load()[0]) == state and service.permit.load() == permit
 
 
-@pytest.mark.parametrize("locked", [(LATCH, 0)], indirect=True)
+@pytest.mark.parametrize("locked", [(LATCH, 0, True)], indirect=True)
 @pytest.mark.parametrize("closes", [(1000,), (1000, 1000)])
 def test_owner_holds_lease_through_final_publication(monkeypatch, service, locked, closes):
     morning = _morning(monkeypatch, service, closes)
