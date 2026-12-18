@@ -24,7 +24,7 @@ from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED, parse_pilot
 from .broker_reconciliation import load_read_only_open_trades
 from .v2_paper_execute_route import _utc_now
 from .v2_pilot_facts import _ET
-from .v2_pilot_order_keys import order_key_reader, order_readers
+from .v2_pilot_order_keys import PilotAttemptUnresolved, order_key_reader, order_readers
 from .v2_pilot_status import _permit
 from .v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object
 from .v2_pilot_wiring_config import PilotDeployment
@@ -41,30 +41,43 @@ def _sample(fields, names, reason, read, *, sampled_at=None):
         fields[name] = dict(value=value, reason=reason if value is None else None, sampled_at=sampled_at)
 
 
-def _book(main, d: PilotDeployment) -> dict:
-    session = connect_broker(
-        connect_ib, host=main.get_ib_host(), port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
-        timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=True,
-    )
-    wiring = PilotWiring(d, broker_session=session)
-    ib = wiring.broker()
+def _pilot_count(d: PilotDeployment, ib, orders, sampled_at: datetime) -> tuple[int | None, str | None]:
     try:
-        wiring.read_identity()
-        orders = [trade.order for trade in load_read_only_open_trades(ib)]
-        if any(order.account != d.namespace.account_id for order in orders):
-            raise ValueError
-        result = {"working_orders": len(orders)}
+        # Freeze the book before the identity reader can refresh IB's mutable Trade objects.
+        identities = [(order.permId, order.clientId, order.orderId) for order in orders]
+        keys = order_key_reader(d, ib, _utc_now, status_day=sampled_at.astimezone(_ET).date())()
+        return sum(identity in keys for identity in identities), None
+    except PilotAttemptUnresolved:
+        return None, "PILOT_ATTEMPT_UNRESOLVED"
+    except Exception:
+        return None, "PILOT_ORDER_KEYS_UNAVAILABLE"
+
+
+def _read_book(fields, main, d: PilotDeployment) -> None:
+    sampled_at = None
+    try:
+        session = connect_broker(
+            connect_ib, host=main.get_ib_host(), port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
+            timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=True,
+        )
+        wiring = PilotWiring(d, broker_session=session)
+        ib = wiring.broker()
         try:
-            # Freeze the book before the identity reader can refresh IB's mutable Trade objects.
-            identities = [(order.permId, order.clientId, order.orderId) for order in orders]
-            keys = order_key_reader(d, ib, _utc_now)()
-            result["pilot_working_orders"] = sum(identity in keys for identity in identities)
-        except Exception:
-            # The account-wide book does not depend on the pilot identity join.
-            pass
-        return result
-    finally:
-        ib.disconnect()
+            wiring.read_identity()
+            sampled_at = _utc_now()
+            orders = [trade.order for trade in load_read_only_open_trades(ib)]
+            if any(order.account != d.namespace.account_id for order in orders):
+                raise ValueError
+            count = len(orders)
+            matched, reason = _pilot_count(d, ib, orders, sampled_at)
+        finally:
+            ib.disconnect()
+    except Exception:
+        count = matched = None
+        reason = "BROKER_BOOK_UNAVAILABLE"
+    stamp = (sampled_at or _utc_now()).isoformat()
+    fields["working_orders"] = dict(value=count, reason=reason if count is None else None, sampled_at=stamp)
+    fields["pilot_working_orders"] = dict(value=matched, reason=reason, sampled_at=stamp)
 
 
 def _guard(d: PilotDeployment, root: str):
@@ -231,9 +244,7 @@ def _latest_call(d: PilotDeployment) -> dict:
 def read_status(main, d: PilotDeployment) -> dict:
     fields: dict = {}
     root = "v1/" + submission_binding_digest({"broker": "ibkr", "account_id": d.namespace.account_id})
-    _sample(fields, ("working_orders", "pilot_working_orders"), "BROKER_BOOK_UNAVAILABLE", lambda: _book(main, d))
-    if fields["working_orders"]["value"] is not None and fields["pilot_working_orders"]["value"] is None:
-        fields["pilot_working_orders"]["reason"] = "PILOT_ORDER_KEYS_UNAVAILABLE"
+    _read_book(fields, main, d)
     _read_risk(fields, d, root)
     _sample(fields, ("lease",), "LEASE_UNAVAILABLE", lambda: _lease(d, root))
     _sample(fields, ("stop",), "STOP_UNAVAILABLE", lambda: _stop(d))

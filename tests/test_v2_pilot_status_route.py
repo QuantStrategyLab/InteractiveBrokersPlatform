@@ -21,6 +21,7 @@ from interactive_brokers_platform.application import v2_pilot_ops_status as ops
 from interactive_brokers_platform.application import v2_pilot_route_auth as auth
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from interactive_brokers_platform.entrypoints import v2_pilot_status_route as route
+from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.pilot_live_support import Harness
 from tests.pilot_outcome_support import _broker_book, _unknown_submission
 from tests.test_v2_pilot_config import NOW
@@ -215,6 +216,84 @@ def test_publish_failure_is_not_success(service):
     assert result.status_code == 500 and result.json == {"error": "status_publish_failed"}
     service.upload.assert_called_once()
     assert not service.main.STRATEGY_RUN_LOCK.locked()
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+def test_interrupted_ack_keeps_pilot_count_unknown(monkeypatch, paper):
+    pilot = Harness(monkeypatch, paper=paper)
+    pilot.initialize()
+    create = pilot.objects.create_text
+
+    def interrupt_ack(uri, data, content_type):
+        if uri.endswith("/pilot_ack.json"):
+            raise SystemExit("interrupted before ACK persistence")
+        return create(uri, data, content_type)
+
+    monkeypatch.setattr(pilot.objects, "create_text", interrupt_ack)
+    with pytest.raises(SystemExit, match="before ACK"):
+        if paper:
+            run_pilot_rehearsal(signal_date=NOW.date(), runtime=pilot.runtime)
+        else:
+            pilot.run()
+    [attempt] = pilot.risk.session.read_state()["attempts"].values()
+    assert attempt["certainty"] == "PREPARED" and attempt["observation"] is None
+    [(_, order)] = pilot.ib.writes
+    assert order.orderRef == attempt["attempt_id"]
+    order.permId = 21
+    pilot.ib.active = [SimpleNamespace(order=order)]
+    s = _service(monkeypatch, pilot)
+    now = NOW
+    monkeypatch.setattr(ops, "_utc_now", lambda: now)
+    monkeypatch.setattr(route, "_utc_now", lambda: now)
+    assert ops.order_key_reader(s.d, pilot.ib, ops._utc_now)() == {}
+    response = s.post()
+    assert response.status_code == 200
+    fields = response.json["fields"]
+    assert fields["working_orders"]["value"] == 1
+    assert fields["pilot_working_orders"] == dict(
+        value=None, reason="PILOT_ATTEMPT_UNRESOLVED", sampled_at=NOW.isoformat(),
+    )
+    assert s.upload.call_args.args[0] == response.get_data(as_text=True)
+
+    # An empty book after UTC midnight is still on the same ET trading day.
+    pilot.ib.active = []
+    now = NOW + timedelta(hours=10)
+    fields = s.post().json["fields"]
+    assert fields["working_orders"]["value"] == 0
+    assert fields["pilot_working_orders"] == dict(
+        value=None, reason="PILOT_ATTEMPT_UNRESOLVED", sampled_at=now.isoformat(),
+    )
+    now = NOW + timedelta(days=1)
+    assert s.post().json["fields"]["pilot_working_orders"] == dict(value=0, reason=None, sampled_at=now.isoformat())
+    s.blocked.assert_not_called()
+
+
+def test_order_counts_sampled_after_connect_and_identity(monkeypatch, service):
+    now = NOW
+
+    def connect(*args, **kwargs):
+        nonlocal now
+        now += timedelta(seconds=40)
+        return service.ib
+
+    def accounts():
+        nonlocal now
+        now += timedelta(seconds=1)
+        return service.ib.accounts
+
+    def book():
+        nonlocal now
+        now += timedelta(seconds=2)
+        return []
+
+    monkeypatch.setattr(ops, "_utc_now", lambda: now)
+    monkeypatch.setattr(route, "_utc_now", lambda: now)
+    service.connect.side_effect = connect
+    monkeypatch.setattr(service.ib, "managedAccounts", accounts)
+    monkeypatch.setattr(service.ib, "reqAllOpenOrders", book)
+    fields = service.post().json["fields"]
+    for name in ("working_orders", "pilot_working_orders"):
+        assert fields[name] == dict(value=0, reason=None, sampled_at=(NOW + timedelta(seconds=41)).isoformat())
 
 
 def test_held_lease_and_unknown_with_two_working_orders(monkeypatch):
