@@ -19,7 +19,7 @@ from .order_settlement import SettlementStore
 from .v2_pilot_facts import OrderKeys
 from .v2_pilot_order_evidence import (
     _CONFLICT, _NOOP, _WAIT, _Settlement, _Verdict, _callbacks_conflict, _completed_verdict, _identity,
-    _identity_verdict, _verified_identity,
+    _identity_verdict, _session_evidence, _verified_identity,
 )
 from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_rehearsal import PilotReconciliation
@@ -162,11 +162,11 @@ def _judge_closed(
         return _Settlement(identity)
     gross = sum((f.notional_usd for f in fills.values()), Decimal(0))
     # Every related callback is checked before choosing the proof source, so no fallback can skip a conflict.
-    if _callbacks_conflict(book.ib, identity, facts.exposure.account_id, item.order, filled, gross):
+    _, callbacks = _session_evidence(book.ib, identity)
+    if _callbacks_conflict(callbacks, identity, facts.exposure.account_id, item.order, filled, gross):
         return _CONFLICT
-    terminal = _completed_verdict(book, facts, item, identity)
-    if terminal is None:
-        return _full_fill(facts, attempt_id, item, identity, filled, gross)
+    full_fill = _full_fill(facts, attempt_id, item, identity, filled, gross)
+    terminal = _completed_verdict(book, facts, item, identity, full_fill=full_fill)
     if terminal.resolution and not _proof_backed(facts, item, terminal.resolution):
         return _CONFLICT
     return terminal
@@ -254,7 +254,7 @@ def _unknown_resolution(
     # A local Trade can still hold the reference we sent. Require the broker
     # to echo it on a unique completed order, including after a timeout.
     terminal = _completed_verdict(book, facts, item, expected)
-    if terminal is None or terminal.verdict is not _Verdict.VERIFIED:
+    if terminal.verdict is not _Verdict.VERIFIED:
         return None
     # The same proof-versus-executions check as a still-known order: a claim the account's fills cannot back is no proof.
     return terminal.resolution if _proof_backed(facts, item, terminal.resolution) else None

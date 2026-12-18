@@ -77,6 +77,7 @@ def _closed(pilot, filled=0, status="Cancelled", *, callback=False):
 
     pilot.ib.reqCompletedOrders = completed
     pilot.ib.trades = sdk.trades
+    pilot.ib.wrapper = sdk.wrapper
 
 
 def _restart(pilot):

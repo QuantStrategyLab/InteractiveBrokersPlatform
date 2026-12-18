@@ -7,6 +7,8 @@ from decimal import Decimal
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from ib_insync import OrderStatus
+from ib_insync.util import UNSET_DOUBLE
 from quant_platform_kit.common.pilot_reservations import (
     PilotOrderReservation, PilotRiskFacts, PilotUnknownResolution,
 )
@@ -44,17 +46,33 @@ def _identity(row: Any) -> tuple[int, int, int, str]:
             getattr(row, "orderId", 0), getattr(row, "orderRef", ""))
 
 
-def _callbacks_conflict(
-    ib, expected: tuple[int, int, int, str], account: str, order, filled: Decimal, gross: Decimal,
-) -> bool:
-    """Any related SDK callback must agree with the account, identity, quantities and amount."""
-    perm, client, number, _ = expected
+def _session_evidence(ib, expected: tuple[int, int, int, str]) -> tuple[list, list]:
+    """Separate completedOrder records cached at connect from independent statuses."""
+    cached, callbacks = [], []
     for trade in ib.trades():
         if not _matches_expected(trade, expected):
             continue
+        # Only Decoder.completedOrder decodes Order.filledQuantity and omits the API order ID.
+        # Wrapper.completedOrder synthesizes this status even when connect later syncs fills.
+        if (trade.order.orderId == 0 and trade.order.filledQuantity != UNSET_DOUBLE
+                and trade.orderStatus == OrderStatus(status=trade.orderStatus.status)):
+            cached.append(trade)
+        else:
+            callbacks.append(trade)
+    return cached, callbacks
+
+
+def _callbacks_conflict(
+    callbacks, expected: tuple[int, int, int, str], account: str, order, filled: Decimal, gross: Decimal,
+    *, require_filled: bool = False,
+) -> bool:
+    """Any related SDK callback must agree with the account, identity, quantities and amount."""
+    perm, client, number, _ = expected
+    for trade in callbacks:
         callback = trade.orderStatus
         if (trade.order.account != account or not _consistent(_identity(trade.order), expected)
                 or (callback.permId, callback.clientId, callback.orderId) != (perm, client, number)
+                or (require_filled and callback.status != "Filled")
                 or callback.filled != filled or callback.remaining != order.quantity - filled
                 or (filled and filled * exact_decimal(callback.avgFillPrice, "price") != gross)):
             return True
@@ -183,13 +201,24 @@ def _terminal_conflict(trade, expected: tuple[int, int, int, str], account: str,
             or status not in ("Filled", "Cancelled", "ApiCancelled", "Rejected", "rejected"))
 
 
+def _completion_conflict(completed, cached, expected, account, order) -> bool:
+    """Require one fresh terminal and agreement with any copy from startup."""
+    if len(completed) != 1:
+        return True
+    trade = completed[0]
+    if _terminal_conflict(trade, expected, account, order):
+        return True
+    return any(_terminal_conflict(prior, expected, account, order)
+               or prior.orderStatus.status != trade.orderStatus.status
+               or prior.order.filledQuantity != trade.order.filledQuantity for prior in cached)
+
+
 def _callback_gross(
-    ib, trade, expected: tuple[int, int, int, str], account: str, filled: Decimal, order,
+    callbacks, trade, expected: tuple[int, int, int, str], account: str, filled: Decimal, order,
 ) -> Decimal | _Verdict:
     """Gross filled amount from the one independent callback, else INSUFFICIENT (absent) or CONFLICT."""
     perm, client, number, _ = expected
     status = trade.orderStatus.status
-    callbacks = [t for t in ib.trades() if _matches_expected(t, expected) and t is not trade]
     if not (filled or callbacks):
         return Decimal(0)
     if not callbacks:
@@ -207,22 +236,34 @@ def _callback_gross(
 
 def _completed_verdict(
     book: _OrderBook, facts: PilotRiskFacts, item: PilotOrderReservation, expected: tuple[int, int, int, str],
-) -> _Settlement | None:
-    """Terminal proof from the broker's unique completed order; None when it has no record yet."""
+    *, full_fill: _Settlement = _WAIT,
+) -> _Settlement:
+    """Only a known working order can supply an independent full-fill proof."""
     ib, account, order = book.ib, facts.exposure.account_id, item.order
     try:
         completed = _completed_orders(ib, expected)
     except Exception:
         return _WAIT
+    cached, callbacks = _session_evidence(ib, expected)
     if not completed:
-        return None
-    if len(completed) != 1 or _terminal_conflict(completed[0], expected, account, order):
+        proof = full_fill.resolution
+        if cached or proof is None:
+            return _WAIT
+        # Native statuses can change while reqCompletedOrders is waiting.
+        if _callbacks_conflict(callbacks, expected, account, order, proof.filled_quantity,
+                               proof.filled_notional_usd, require_filled=True):
+            return _CONFLICT
+        return full_fill
+    if _completion_conflict(completed, cached, expected, account, order):
         return _CONFLICT
     trade = completed[0]
     # ib_insync gives completed orders a default zero OrderStatus. Take the
     # explicit quantity and use only an independent orderStatus average.
     filled = exact_decimal(trade.order.filledQuantity, "filled")
-    gross = _callback_gross(ib, trade, expected, account, filled, order)
+    callbacks = [t for t in callbacks if t is not trade]
+    gross = _callback_gross(callbacks, trade, expected, account, filled, order)
+    if gross is _Verdict.INSUFFICIENT and full_fill.resolution is not None:
+        return full_fill if trade.orderStatus.status == "Filled" and filled == order.quantity else _CONFLICT
     if isinstance(gross, _Verdict):
         return _Settlement(gross)
     _, client, number, attempt_id = expected
