@@ -159,16 +159,16 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     cycle.trade.decision.final_check_completed = True
 
 
-def _ack_totals(executions) -> dict[str, str]:
+def _ack_totals(executions) -> dict[str, Any]:
     """Bind the exact gross to the receipt's distinct execution IDs, even before commissions arrive."""
-    if not executions or any(not hasattr(ex, "shares") or not hasattr(ex, "price") for ex in executions):
-        return {}
     fills = {}
     for ex in executions:
         quantity, price = _shares(ex.shares), _number(ex.price)
         if quantity <= 0 or price <= 0 or fills.setdefault(ex.execId, (quantity, price)) != (quantity, price):
             raise ValueError(_REVIEW)
     return {
+        "execution_ids": sorted(fills),
+        "executions": {eid: {"quantity": str(q), "price": str(price)} for eid, (q, price) in fills.items()},
         "filled_quantity": str(sum(q for q, _ in fills.values())),
         "filled_notional_usd": str(sum(q * price for q, price in fills.values())),
     }
@@ -193,13 +193,12 @@ def _place(cycle: _PilotCycle, contract, broker_order):
         # must never be mistaken for one on restart.
         submitted = trade.order if trade is not None else broker_order
         executions = [f.execution for f in getattr(trade, "fills", ())]
-        acknowledged_ids = {ex.execId for ex in executions}
         cycle.settlement._create(attempt_id, "pilot_ack", {
             **({"acknowledged_at": acknowledged_at} if acknowledged_at else {}),
             "account": submitted.account, "order_ref": submitted.orderRef,
             "identities": [list(_identity(row)) for row in
                            (submitted, getattr(trade, "orderStatus", None), *executions)],
-            "execution_ids": sorted(acknowledged_ids), **_ack_totals(executions),
+            **_ack_totals(executions),
         })
     if trade is None or getattr(trade.orderStatus, "filled", None) is None:
         raise ValueError(_REVIEW)

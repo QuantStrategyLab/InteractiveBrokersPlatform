@@ -51,7 +51,7 @@ def _unknown_submission(live, fault):
             if fault in ("ack-different", "fill-0"):
                 placed.orderStatus.filled = 1
                 placed.orderStatus.avgFillPrice = 50
-                placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId=fault))]
+                placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId=fault, shares=1, price=50))]
             return placed
         if fault == "guard_after_place":
             raise SessionGuardRejected("late")
@@ -102,7 +102,8 @@ def _partial_ack(live, initial_ack):
     def partial(*args):
         placed = original(*args)
         placed.orderStatus = SimpleNamespace(status="PartiallyFilled", filled=1, avgFillPrice=49.9)
-        placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId=initial_ack))]
+        if initial_ack is not None:
+            placed.fills = [SimpleNamespace(execution=SimpleNamespace(execId=initial_ack, shares=1, price=49.9))]
         return placed
 
     live.ib.placeOrder = partial

@@ -44,7 +44,7 @@ class _SettlementConflict(PilotCapRejected):
 
 
 def _check_prior_fills(
-    item: PilotOrderReservation, prior: dict, acknowledged: frozenset[str],
+    item: PilotOrderReservation, prior: dict, ack: dict,
     fills: dict, persisted: tuple[PilotFill, ...], previous: Decimal,
 ) -> None:
     order = item.order
@@ -53,9 +53,12 @@ def _check_prior_fills(
         raise PilotCapRejected(_REVIEW)
     # QPK retains disputed fills for turnover. Until it accepts a working
     # order, only the original acknowledgement identifies the partial fill.
-    ids = acknowledged if item.working is None else history.keys()
+    ids = set(ack["execution_ids"]) if item.working is None else history.keys()
     if not ids <= fills.keys():
         raise PilotCapRejected(_REVIEW)
+    if item.working is None and "executions" in ack and Decimal(ack["filled_quantity"]) < previous:
+        # A partial receipt can be completed only if the entire snapshot proves the prior quantity.
+        ids = fills.keys()
     quantity = sum((fills[eid].quantity for eid in ids), Decimal(0))
     gross = sum((fills[eid].notional_usd for eid in ids), Decimal(0))
     if quantity != previous or _fill_average(gross, previous) != prior["observation"]["average_fill_price"]:
@@ -96,7 +99,7 @@ def _prior_conflict(
     if ack is None:
         return True
     try:
-        _check_prior_fills(item, attempt, frozenset(ack["execution_ids"]), fills, persisted, previous)
+        _check_prior_fills(item, attempt, ack, fills, persisted, previous)
     except PilotCapRejected:
         return True
     return False
@@ -140,7 +143,7 @@ def _judge_closed(
     gross = sum((f.notional_usd for f in fills.values()), Decimal(0))
     # Every related callback is checked before choosing the proof source, so no fallback can skip a conflict.
     _, callbacks = _session_evidence(book.ib, identity)
-    if _callbacks_conflict(callbacks, identity, facts.exposure.account_id, item.order, filled, gross):
+    if _callbacks_conflict(book, callbacks, identity, facts.exposure.account_id, item.order, filled, gross):
         return _CONFLICT
     full_fill = _full_fill(facts, attempt_id, item, identity, filled, gross)
     terminal = _completed_verdict(book, facts, item, identity, full_fill=full_fill)

@@ -27,6 +27,15 @@ class FlexCloseFacts(PilotRiskFacts):
     covered_until: datetime
 
 
+def _verified_gross(executions, quantity: Decimal, average: float) -> Decimal:
+    if sum(f.quantity for f in executions) != quantity:
+        raise PilotCapRejected(_REVIEW)
+    gross = sum(f.notional_usd for f in executions)
+    if _fill_average(gross, quantity) != average:
+        raise PilotCapRejected(_REVIEW)
+    return gross
+
+
 class _BoundGuard(PilotReservationGuard):
     """Retain the grant for the second binding check inside this synchronous dispatch."""
     session: PilotSession
@@ -96,12 +105,10 @@ class _BoundGuard(PilotReservationGuard):
             attempt = journal["attempts"][item.attempt_id]
             if "pilot_resolution" in attempt:
                 continue
-            quantity = exact_decimal(attempt["filled_quantity"], "filled")
             ack = self.settlement._read(item.attempt_id, "pilot_ack")
-            if ack and "filled_notional_usd" in ack and Decimal(ack["filled_quantity"]) == quantity:
-                gross = Decimal(ack["filled_notional_usd"])
-                if _fill_average(gross, quantity) == attempt["observation"]["average_fill_price"]:
-                    amounts[key] = gross
+            if ack and "executions" in ack:
+                # Until reconciliation only the acknowledged subtotal is proven.
+                amounts[key] = Decimal(ack["filled_notional_usd"])
         return amounts
 
     def _merge(self, state, facts, fills, journal, reconciliation, amounts, bound_attempt):
@@ -119,12 +126,13 @@ class _BoundGuard(PilotReservationGuard):
                 continue
             quantity = exact_decimal(attempt["filled_quantity"], "filled")
             executions = [f for f in fills.values() if f.order_key == key]
-            if sum(f.quantity for f in executions) != quantity:
-                raise PilotCapRejected(_REVIEW)
-            gross = sum(f.notional_usd for f in executions)
-            if _fill_average(gross, quantity) != attempt["observation"]["average_fill_price"]:
-                raise PilotCapRejected(_REVIEW)
-            amounts[key] = gross
+            gross = _verified_gross(executions, quantity, attempt["observation"]["average_fill_price"])
+            if amounts[key] != gross:
+                # Legacy receipts must still reproduce QPK's journal amount exactly.
+                ack = self.settlement._read(item.attempt_id, "pilot_ack")
+                if not ack or "executions" not in ack or Decimal(ack["filled_quantity"]) >= quantity:
+                    raise PilotCapRejected(_REVIEW)
+                amounts[key] = gross
         return super()._merge(state, facts, fills, journal, reconciliation, amounts, bound_attempt)
 
     def bind_submission(self, *, reservation_id: str, grant: AccountSubmissionGrant) -> None:
