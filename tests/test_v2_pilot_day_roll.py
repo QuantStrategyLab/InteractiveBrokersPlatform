@@ -79,6 +79,14 @@ def _saved(pilot):
     return saved, version
 
 
+def _assert_lease_refuses(pilot, run):
+    held = pilot.objects[pilot.runtime.lease_state]
+    assert json.loads(held)["state"] == "held"
+    for _ in range(2):
+        assert run().reasons == ("PILOT_RUN_LEASE_UNAVAILABLE",)
+        assert pilot.objects[pilot.runtime.lease_state] == held
+
+
 @pytest.mark.parametrize("paper", [True, False])
 def test_first_entry_only_recovers_then_next_cycle_can_run(monkeypatch, paper):
     pilot = _pilot(monkeypatch, paper)
@@ -167,18 +175,30 @@ def test_reconcile_every_settled_fill_before_pruning(monkeypatch, fault):
         with monkeypatch.context() as patch:
             failed = _timeout(patch, pilot, "cap")
             assert pilot.run().reasons == (REVIEW,) and failed
+        _assert_lease_refuses(pilot, pilot.run)
+        saved, version = _saved(pilot)
+        assert version == 2 and saved.staged
+        _assert_pruned(pilot, saved.staged.candidate)
+        assert len(pilot.ib.writes) == 1
+        return
     result = pilot.run()
     state = pilot.risk.read_state()
     saved, version = _saved(pilot)
-    if fault in ("none", "readback"):
+    if fault == "none":
         assert result.status == "completed", result.reasons
-        assert state.trade_date == NEXT and not state.fills and version == 3
-        assert saved.baseline.positions == {"QLD": 2} and saved.baseline.cash_usd == 900
-        assert not saved.baseline.execution_ids
+        assert version == 3
+        _assert_pruned(pilot, saved.baseline)
     else:
         assert result.reasons == (REVIEW,) and state.trade_date == DAY and version == 1
         assert len(state.fills) == 2
     assert len(pilot.ib.writes) == 1
+
+
+def _assert_pruned(pilot, baseline):
+    state = pilot.risk.read_state()
+    assert state.trade_date == NEXT and not state.fills
+    assert baseline.positions == {"QLD": 2} and baseline.cash_usd == 900
+    assert not baseline.execution_ids
 
 
 @pytest.mark.parametrize("fault", ["external", "gap", "pending", "close", "flex_only", "cash_gap", "period", "basis"])
@@ -207,7 +227,7 @@ def test_no_stage_over_unexplained_prior_history(monkeypatch, fault):
 
 
 @pytest.mark.parametrize("crash", ["staged", "recovered", "marker", "recovered_gap", "missing_stage"])
-def test_resume_staged_without_replaying_success_or_clearing_target_marker(monkeypatch, crash):
+def test_interrupted_roll_holds_lease_without_replaying_or_clearing_target_marker(monkeypatch, crash):
     pilot = _pilot(monkeypatch)
     _next(pilot)
     with monkeypatch.context() as patch:
@@ -226,29 +246,30 @@ def test_resume_staged_without_replaying_success_or_clearing_target_marker(monke
     recovery = Mock()
     if crash != "staged":
         monkeypatch.setattr(PilotReservationGuard, "recover", recovery)
-    result = pilot.run()
-    if crash in ("marker", "recovered_gap", "missing_stage"):
-        assert result.reasons == (REVIEW,) and before == (_saved(pilot), pilot.risk._store.load())
-    else:
-        assert result.status == "completed" and _saved(pilot)[1] == 3
+    _assert_lease_refuses(pilot, pilot.run)
+    assert before == (_saved(pilot), pilot.risk._store.load())
     recovery.assert_not_called()
     assert not pilot.ib.writes
 
 
-def test_recover_failure_and_normal_return_without_roll_both_block(monkeypatch):
+@pytest.mark.parametrize("timeout", [True, False])
+def test_recover_failure_and_normal_return_without_roll_both_block(monkeypatch, timeout):
     pilot = _pilot(monkeypatch, paper=True)
     _next(pilot)
-    failing = Mock(side_effect=[TimeoutError(), Mock(reasons=())])
+    failing = Mock(side_effect=TimeoutError) if timeout else Mock(return_value=Mock(reasons=()))
     monkeypatch.setattr(PilotReservationGuard, "recover", failing)
-    for _ in range(2):
-        receipt = run_pilot_rehearsal(signal_date=DAY, runtime=pilot.runtime)
-        assert receipt.reasons == (REVIEW,)
-        assert receipt.evidence and list(vars(receipt.evidence.reconciliation).values()) == ["matched"] * 6
-        saved, version = _saved(pilot)
-        assert saved.staged and version == 2 and pilot.risk.read_state().trade_date == DAY
+
+    def run():
+        return run_pilot_rehearsal(signal_date=DAY, runtime=pilot.runtime)
+
+    receipt = run()
+    assert receipt.reasons == (REVIEW,)
+    assert receipt.evidence and list(vars(receipt.evidence.reconciliation).values()) == ["matched"] * 6
+    saved, version = _saved(pilot)
+    assert saved.staged and version == 2 and pilot.risk.read_state().trade_date == DAY
     pilot.ib.reports = [fill()]
-    assert run_pilot_rehearsal(signal_date=DAY, runtime=pilot.runtime).reasons == (REVIEW,)
-    assert failing.call_count == 2 and not pilot.ib.writes and not pilot.ib.qualified
+    _assert_lease_refuses(pilot, run)
+    assert failing.call_count == 1 and not pilot.ib.writes and not pilot.ib.qualified
 
 
 def test_publish_generation_conflict_retries_only_publication(monkeypatch):

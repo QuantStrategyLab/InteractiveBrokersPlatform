@@ -55,6 +55,23 @@ class _BoundGuard(PilotReservationGuard):
                 self.trade.decision.reservation_id = state.pending[-1].reservation_id
         return saved
 
+    def _commit(self, facts, **kwargs):
+        if isinstance(facts, FlexCloseFacts):
+            return super()._commit(facts, **kwargs)
+        self.trade.observation_pending = True
+        result = super()._commit(facts, **kwargs)
+        self.trade.observation_pending = False
+        return result
+
+    def _missed(self, *args, **kwargs) -> None:
+        # QPK returns only after a confirmed stop CAS or journal append. A
+        # failed fallback must survive any later cleanup in this same call.
+        prior = self.trade.hold_lease
+        self.trade.hold_lease = True
+        super()._missed(*args, **kwargs)
+        self.trade.hold_lease = prior
+        self.trade.observation_pending = False
+
     def _evaluate_loss(self, facts, now, state=None, *, initializing=False):
         if isinstance(facts, FlexCloseFacts):
             # recover prepares the next opening before evaluating loss. Price

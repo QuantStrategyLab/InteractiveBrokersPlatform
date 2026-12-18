@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -85,7 +87,10 @@ def stable_book(book, values: dict[str, Decimal], stable: bool):
     return positions, executions
 
 
-def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None) -> Measurement:
+def measure(
+    r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None,
+    before_sample: Callable[[], None] | None = None,
+) -> Measurement:
     report = r.read_flex()
     ledger, through, sessions = activity_window(report, config, day, old)
     keys = dict(r.read_order_keys()) if old else {}
@@ -97,6 +102,9 @@ def measure(r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBa
     require(opened == sessions[day][0])
     now = r.now()
     cutoff = sessions[through][1]
+    if before_sample is not None:
+        # Let the caller protect the sample before it exists; no interruption can fall between the two.
+        before_sample()
     book, values, stable = _read_account(r.ib, config, old, now, market.quotes, keys, cutoff, include_overnight=True)
     positions, executions = stable_book(book, values, stable)
     requested = min(cutoff, old.observed_at) if old else cutoff

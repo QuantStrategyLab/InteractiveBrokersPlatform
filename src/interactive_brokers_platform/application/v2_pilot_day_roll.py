@@ -1,14 +1,10 @@
-"""Recover a verified day before any normal observation, claim or dispatch.
-
-QPK recovery uses Flex closes for pilot losses. The daily signal uses
-the roll's current broker NetLiquidation.
-"""
+"""Recover each Flex close and observe the current book before publishing the day."""
 
 from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
-from quant_platform_kit.common.pilot_reservations import PilotRecovery, PilotRiskFacts, PilotRiskState
+from quant_platform_kit.common.pilot_reservations import PilotRecovery, PilotRiskFacts, PilotRiskState, blocking
 from quant_platform_kit.risk.pilot_live_cap import _parse_state
 
 from .v2_pilot_baseline import REVIEW, BaselineState, Stage, initialized, load, matches, require, save
@@ -22,20 +18,25 @@ from .v2_pilot_run_lease import track_writes
 from .v2_pilot_runtime import PilotRuntime
 from .v2_pilot_signal_state import SignalError, roll_signal
 
+# Projected order costs affect admission only. The roll never requests a grant.
+_PROJECTED = {"PILOT_DAILY_LOSS_LIMIT", "PILOT_MAX_LOSS_LIMIT"}
+
 
 def _unencumbered(state: PilotRiskState, day: date) -> None:
     require(not state.pending and not state.provisional_fills and not state.init_incomplete)
-    require(not state.daily_latched_at and not state.max_loss_latched_at and not state.loss_evidence_stopped_at)
+    # A resumed publication can already carry today's loss locks. Never roll them forward.
+    if state.trade_date != day:
+        require(not state.daily_latched_at and not state.max_loss_latched_at)
+    require(not state.loss_evidence_stopped_at)
     require(not state.review_required or state.last_gap_at is not None)
-    require(all(item.trade_date < day for item in state.pending_observations))
-    require(all(d < day for d in state.blocked_days))
+    require(not state.pending_observations and not state.blocked_days)
 
 
 def _confirmed(guard: _BoundGuard, stage: Stage) -> None:
     state = guard.read_state()
     _unencumbered(state, stage.candidate.trade_date)
     require(guard._approved(state) and matches(stage.candidate, state))
-    require(not state.review_required and not state.pending_observations and not state.blocked_days)
+    require(not state.review_required)
     require(not state.fills and not state.filled_turnover_usd)
 
 
@@ -101,6 +102,12 @@ def _step(
         _recover_day(r, guard, m, stage, close)
     _confirmed(guard, stage)
     require(initialized(r.namespace.capital_state))
+    if candidate.trade_date == facts.exposure.trade_date:
+        # A retry measures a new sample, but coverage still starts at the staged opening.
+        current = replace(facts, continuous_since=stage.candidate.observed_at)
+        result = guard.observe_pilot_risk(facts=current)
+        require(set(blocking(result.reasons, True)) <= _PROJECTED)
+        guard.trade.hold_lease = False
     roll_signal(
         r.namespace.signal_state, saved.registration_sha256, r.risk_tier, stage.candidate, recovered, guard,
         ending_equity_usd=float(m.values["NetLiquidation"]),
@@ -117,7 +124,8 @@ def _roll(
     journal = guard.session.read_state()
     require(not journal["circuit_breaker_open"] and not journal["risk_reservations"])
     require(all(a["certainty"] == "TERMINAL" for a in journal["attempts"].values()))
-    m = measure(r, config, day, old)
+    # Hold from the account read until _step persists the final day's observation.
+    m = measure(r, config, day, old, before_sample=lambda: setattr(guard.trade, "hold_lease", True))
     candidates = closing_baselines(m, old, config)
     facts = m.facts(config, candidates[-1])
     track_writes()
@@ -156,6 +164,10 @@ def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard,
         if b.trade_date == day:
             require(saved.staged is None and matches(b, state))
             return None
+        if state.pending_observations or state.blocked_days:
+            # Neither a Flex close nor a new sample proves what the missing result contained.
+            guard.trade.hold_lease = True
+            raise ValueError(REVIEW)
         _roll(r, config, guard, day, saved, version)
         return PilotCycleResult("completed", (), guard.trade.evidence())
     except SignalError as exc:

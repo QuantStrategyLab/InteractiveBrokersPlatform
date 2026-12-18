@@ -147,7 +147,8 @@ def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
         uncertain = _UNCERTAIN.get()
         _UNCERTAIN.reset(token)
         try:
-            if not uncertain:
+            # A missing risk stop prevents re-entry without replacing the trade receipt.
+            if not uncertain and not trade.hold_lease and not trade.observation_pending:
                 manager.release(lease)
         except BaseException:
             if body_error is None:
