@@ -382,7 +382,9 @@ def test_observe_call_outcomes(monkeypatch, authorized, failure):
     upload = blob.return_value.upload_from_string
     connect = Mock()
     monkeypatch.setattr(route, "connect_ib", connect)
-    monkeypatch.setattr(route, "build_observe_runtime", Mock())
+    runtime = Mock()
+    runtime.config.limits.cap_record.replaces = None
+    monkeypatch.setattr(route, "build_observe_runtime", Mock(return_value=runtime))
     report = {"status": "blocked", "reasons": ["PILOT_BASELINE_MISSING"]}
     monkeypatch.setattr(route, "run_pilot_observe", lambda runtime: report)
     error = TimeoutError(ACCOUNT + "private")
@@ -397,7 +399,7 @@ def test_observe_call_outcomes(monkeypatch, authorized, failure):
     result = client.post(PATH, json={}, headers=HEADERS)
     assert not main.STRATEGY_RUN_LOCK.locked()
     if failure == "receipt":
-        assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
+        assert (result.status_code, result.json) == (500, {"error": "receipt_publish_failed"})
         assert upload.call_count == 2 and json.loads(upload.call_args_list[0].args[0]) == report
     elif failure == "blocked":
         assert result.status_code == 200

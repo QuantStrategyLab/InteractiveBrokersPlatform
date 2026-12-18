@@ -149,7 +149,9 @@ class PilotWiring:
         return {self.deployment.binding.account_key: self.deployment.namespace.account_id}
 
     def read_document(self, name: str) -> str:
-        """Read fresh on every call; the bytes must match the digest pinned in the deployment."""
+        """Deployment pins cover bytes. QPK verifies the archived cap by canonical digest."""
+        if isinstance(name, str) and re.fullmatch(r"pilot-live-cap[.]v1[.][0-9a-f]{64}[.]json", name):
+            return self.read_object(self.deployment.approval_prefix + name).decode("utf-8")
         digest = dict(self.deployment.document_digests).get(name) if isinstance(name, str) else None
         if name not in APPROVED_DOCUMENTS or digest is None:
             raise PilotWiringError("document_not_allowed")

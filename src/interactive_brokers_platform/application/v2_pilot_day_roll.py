@@ -9,6 +9,7 @@ from datetime import date
 from decimal import Decimal
 
 from quant_platform_kit.common.pilot_reservations import PilotRecovery, PilotRiskFacts, PilotRiskState
+from quant_platform_kit.risk.pilot_live_cap import _parse_state
 
 from .v2_pilot_baseline import REVIEW, BaselineState, Stage, initialized, load, matches, require, save
 from .v2_pilot_bound_guard import FlexCloseFacts, _BoundGuard
@@ -128,6 +129,19 @@ def _roll(
     require(saved.baseline.trade_date == day)
 
 
+def read_renewed_state(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard) -> PilotRiskState:
+    state = guard.read_state()
+    previous = config.limits.cap_record.replaces
+    if previous and previous == _parse_state(state.guard).digest:
+        predecessor = r.read_document(f"pilot-live-cap.v1.{previous}.json")
+        track_writes()
+        guard.renew_cap(predecessor_json=predecessor)
+        # Subsequent order writes use the normal unknown-outcome handling.
+        track_writes(enabled=False)
+        state = guard.read_state()
+    return state
+
+
 def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard, day: date) -> PilotCycleResult | None:
     try:
         saved, version = load(r.namespace.baseline_state)
@@ -137,7 +151,7 @@ def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard,
         require(saved.max_observation_gap == r.max_observation_gap)
         b = saved.baseline
         require(b.account_id == config.account_id and b.trade_date <= day)
-        state = guard.read_state()
+        state = read_renewed_state(r, config, guard)
         require(guard._approved(state) and not state.init_incomplete)
         if b.trade_date == day:
             require(saved.staged is None and matches(b, state))

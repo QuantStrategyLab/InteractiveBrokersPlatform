@@ -35,6 +35,7 @@ def _lease(marker, account):
 
 def env(**over):
     base = {
+        "WINDOW_POLICY": "xnys-close-minus-30m-v1",
         "SERVICE_NAME": "pilot-paper", "STRATEGY_ID": BINDING.strategy_id, "SPEC_DIGEST": BINDING.spec_digest,
         "WRITER_NAMESPACE": "paper-writer", "WRITER_GENERATION": "gen-1",
         "LEASE_STATE": _lease(B + "paper/marker", ACCOUNT),

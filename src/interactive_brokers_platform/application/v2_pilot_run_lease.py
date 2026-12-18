@@ -25,12 +25,12 @@ if TYPE_CHECKING:
 
 
 REVIEW = "PILOT_BASELINE_OWNER_REVIEW_REQUIRED"
-# None outside registration and roll. Nested scheduler entries have their own token.
+# None outside registration, roll and approval changes. Nested scheduler entries have their own token.
 _UNCERTAIN: ContextVar[bool | None] = ContextVar("pilot_uncertain_write", default=None)
 
 
-def track_writes() -> None:
-    _UNCERTAIN.set(False)
+def track_writes(*, enabled: bool = True) -> None:
+    _UNCERTAIN.set(False if enabled else None)
 
 
 def _conditional(write, read, document: str) -> bool:

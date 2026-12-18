@@ -41,11 +41,11 @@ When two publishers read the same generation, a pending healthy write can win th
 
 For PAPER, set `IBKR_V2_PILOT_STOP_OBJECT` to an isolated protected GCS object and use the same URI for the PAPER peer's `stop_object` in LIVE configuration. Its JSON fields are `schema_version` set to `pilot-paper-permit.v1`, a positive integer `stop_revision` and a boolean `enabled`. The Owner's permit writer must read the current object, reject `stop_revision` less than or equal to the stored revision and use a generation-matched CAS. Repeat these checks for stops, restarts and retries. Never delete and recreate the object. A disabled permit, a failed read or any generation change during a batch blocks PAPER submission. LIVE uses runtime control.
 
-The first execution entry on a later trading day only reconciles and recovers. It needs an Activity Flex report through the prior NYSE close with execution commissions, ending USD cash, summary positions with unrealized P&L, equity for each session, funds, cash events and corporate actions. QPK checks each Flex close during recovery. Only ordinary execution cycles sample intraday losses. The roll resumes any verified stage and advances one session at a time. A staged roll prevents ordinary execution until QPK confirms the new day. On `PILOT_BASELINE_OWNER_REVIEW_REQUIRED`, preserve all objects and review the broker and journal evidence before retrying. An uncertain registration or roll write leaves the account lease held. Only the Owner-approved stale release can free it after revision deletion and journal reconciliation. Use only `v2_pilot_registration.release_stale_pilot_lease(...)` for stale release. It rewrites the baseline, capital and signal objects at their current generations before releasing the lease, so a pending write from the old holder cannot commit later. Never call QPK `release_stale` directly for a pilot account. If the release refuses, keep everything as is, re-reconcile and start a fresh release. Do not fall back to a bare QPK release. Never recapture over history.
+The first execution entry on a later trading day only reconciles and recovers. It needs an Activity Flex report through the prior NYSE close with execution commissions, ending USD cash, summary positions with unrealized P&L, equity for each session, funds, cash events and corporate actions. QPK checks each Flex close during recovery. Only ordinary execution cycles sample intraday losses. The roll resumes any verified stage and advances one session at a time. A staged roll prevents ordinary execution until QPK confirms the new day. On `PILOT_BASELINE_OWNER_REVIEW_REQUIRED`, preserve all objects and review the broker and journal evidence before retrying. An uncertain registration, roll, renewal or re-authorization write leaves the account lease held. Only the Owner-approved stale release can free it after revision deletion and journal reconciliation. Use only `v2_pilot_registration.release_stale_pilot_lease(...)` for stale release. It rewrites the baseline, capital and signal objects at their current generations before releasing the lease, so a pending write from the old holder cannot commit later. Never call QPK `release_stale` directly for a pilot account. If the release refuses, keep everything as is, re-reconcile and start a fresh release. Do not fall back to a bare QPK release. Never recapture over history.
 
 ### Pilot services and Scheduler
 
-Use one private Cloud Run service per physical cash account with maximum instances set to **1**, a positive Gateway client ID and a pinned `strategy_release` in `RUNTIME_TARGET_JSON`. Each service exposes only its pilot routes. The registration, execution and observation switches default off and accept only the exact value `true`.
+Use one private Cloud Run service per physical cash account with maximum instances set to **1**, a positive Gateway client ID and a pinned `strategy_release` in `RUNTIME_TARGET_JSON`. Each service exposes only its pilot routes. The registration, re-authorization, execution and observation switches default off and accept only the exact value `true`.
 
 | Setting | PAPER service | LIVE service |
 | --- | --- | --- |
@@ -56,6 +56,7 @@ Use one private Cloud Run service per physical cash account with maximum instanc
 | `IBKR_V2_PILOT_OIDC_AUDIENCE` | PAPER service URL | LIVE service URL |
 | `IBKR_V2_PILOT_CALLER_SUBJECTS` | PAPER Scheduler invoker's OIDC `sub` | LIVE Scheduler invoker's OIDC `sub` |
 | `IBKR_V2_PILOT_REGISTER_ENABLED` | Enable only during registration | Enable only during registration |
+| `IBKR_V2_PILOT_REAUTHORIZE_ENABLED` | Enable only for Owner recovery | Enable only for Owner recovery |
 | `IBKR_V2_PILOT_REGISTRATION_CANDIDATES` | `gs://<bucket>/paper-candidates/` | `gs://<bucket>/live-candidates/` |
 | `IBKR_V2_PILOT_OBSERVE_REPORTS` | `gs://<bucket>/paper-observations/` | Unset |
 | `IBKR_V2_PILOT_RECEIPTS` | `gs://<bucket>/paper-receipts/` | `gs://<bucket>/live-receipts/` |
@@ -76,7 +77,37 @@ Complete both calls in **one regular XNYS session**. Choose a fresh start with n
 3. If approved, copy those bytes unchanged to `pilot-baseline-registration.v1` under `IBKR_V2_PILOT_APPROVAL_PREFIX`. Verify the digest and pin it in `IBKR_V2_PILOT_REGISTRATION_SHA256`.
 4. Run the same paused job again to register. Check for `completed` and review the full receipt under `IBKR_V2_PILOT_RECEIPTS`. Disable the registration route and retain the digest for subsequent cycles.
 
-Registration never places orders. An existing baseline returns HTTP 409 `already_registered` without changing state. If initialization was interrupted, preserve the objects for Owner review.
+Registration never places orders. An existing baseline returns HTTP 409 `already_registered` unless a pinned successor names the stored cap. In that case the job can only renew the existing guard. If initialization was interrupted, preserve the objects for Owner review.
+
+### Pilot approval manifest
+
+The Owner controls the protected deployment revision and the documents under `IBKR_V2_PILOT_APPROVAL_PREFIX`. Together the following pins form the approval manifest. Retain the revision, the exact approved files, the strategy release identity and the Owner's approval evidence. Each file pin is the lowercase SHA-256 of its original bytes.
+
+| Deployment pin | Approved value |
+| --- | --- |
+| `IBKR_V2_PILOT_CAP_SHA256` | `pilot-live-cap.v1` |
+| `IBKR_V2_PILOT_LIMITS_SHA256` | `pilot-execution-limits.v1` |
+| `IBKR_V2_PILOT_REGISTRATION_SHA256` | `pilot-baseline-registration.v1` after capture |
+| `IBKR_V2_PILOT_REAUTHORIZATION_SHA256` | `pilot-reauthorization.v1` for explicit cumulative loss recovery |
+| `IBKR_V2_PILOT_WINDOW_POLICY` | `xnys-close-minus-30m-v1` |
+| `RUNTIME_TARGET_JSON` | Pinned `strategy_release` for this service |
+
+Initial approvals, renewals and re-authorizations require `signed_at <= now < valid_until` and at most 90 days from signing to expiry. Set `allowed_quote_sources` to exactly `["feed"]`. This identifier selects the IB live tick-by-tick BidAsk and RTTradeVolume streams on the pinned contracts.
+
+### Renew the same approval
+
+1. Pause the account's Scheduler jobs and wait for all in-flight calls to finish. Check the lease and outstanding orders. Preserve the account binding, registration digest, state and journal paths, writer namespace and generation, and lease path.
+2. Read the current guard digest from protected state. Archive the original cap text under the approval prefix as `pilot-live-cap.v1.<digest>.json`. Use QPK's canonical `pilot_cap_record_digest` for this name and for the successor's `replaces`.
+3. Sign a successor with later signing and expiry times. Keep the approval ID, step, full capital and loss schedule, tier and execution terms identical. Update the limits' `cap_record_digest` to the successor's canonical digest and match both timestamps. Write both files and switch both byte pins in one deployment revision.
+4. For PAPER, run the paused observe job and verify the report and guard. For LIVE, enable registration for one manual run of the paused register job during the session, then disable it. Verify LIVE by protected state readback. Check that only the guard digest and signing time changed. All baselines, locks, turnover, fills and reservations carry forward.
+5. Resume Scheduler after verification. On failure or uncertain publication, keep the jobs paused and read back state before any retry. A normal execution call can also apply the transition under the lease and continue through its usual order checks.
+
+### Re-authorize after cumulative loss
+
+1. Keep the account stopped. Pause execution, wait for in-flight calls and disable the LIVE runtime permit or PAPER permit. Archive the predecessor as for renewal. Reconcile the account on the stored trading day. A renewal cannot clear the cumulative lock.
+2. The Owner signs a successor after the lock time with a new `approval_id`, the same binding and step, and equal or lower ceilings. Preserve historical initial NAV. Update the limits and write the Owner's evidence as `pilot-reauthorization.v1` under the approval prefix. Its JSON object contains exactly `schema_version` set to `pilot-reauthorization.v1`, the new `approval_id`, the successor's canonical `cap_record_digest` and the approved `max_loss_reapproval` reference from the limits.
+3. Deploy `IBKR_V2_PILOT_APPROVAL_ID`, both file pins and the evidence pin together. Set `IBKR_V2_PILOT_REAUTHORIZE_ENABLED=true`. Manually run a **paused** Scheduler job for `POST /v2-pilot-reauthorize` during the session with the same OIDC identity, JSON `{}`, no query and zero retries. It reads fresh facts under the lease and cannot place, cancel or reserve orders.
+4. Verify the protected receipt and read back the successor and cleared cumulative lock. A `completed` receipt can still list daily locks or other stops. Preserve them and reconcile any outstanding reservations separately. Disable the route. Only after all remaining stops are resolved may the Owner separately re-enable the applicable permit and resume execution.
 
 ### Recurring pilot jobs
 
@@ -124,7 +155,8 @@ After publishing a full artifact, the service writes one create-only `pilot-call
 | Execution receipt | `IBKR_V2_PILOT_RECEIPTS` | `completed`, `blocked`, `unknown` |
 | Observation report | `IBKR_V2_PILOT_OBSERVE_REPORTS` | `completed`, `blocked` |
 | Capture candidate | `IBKR_V2_PILOT_REGISTRATION_CANDIDATES` | `captured`, `error` |
-| Registration receipt | `IBKR_V2_PILOT_RECEIPTS` | `registered`, `blocked`, `error` |
+| Registration or register renewal receipt | `IBKR_V2_PILOT_RECEIPTS` | `registered`, `blocked`, `error` |
+| Re-authorization receipt | `IBKR_V2_PILOT_RECEIPTS` | `completed`, `blocked`, `error` |
 
 Each call receipt has a fresh UUID, even for a repeated schedule time. It records the bound service, operation, UTC `received_at`, HTTP status, public reason codes and any caught exception's class name. The `cycle_receipt_key` field references the full artifact. A valid `X-CloudScheduler-ScheduleTime` supplies `scheduled_at` for monitoring only. Missing or malformed timestamps produce null.
 
@@ -132,15 +164,15 @@ Requests that publish no artifact leave no call receipt. This includes session s
 
 ### PAPER observation
 
-`POST /v2-pilot-observe` accepts JSON `{}` with no query parameters. Each request opens a read-only Gateway connection and one set of pinned quote streams. The report shows Activity finality, trade-confirmation coverage, contract qualification, BidAsk and trade type callbacks and timestamps, Gateway error codes, and any refusal reasons. With a registered baseline and signal checkpoint it also previews session rolls, V2 targets and proposed limit orders. A preview grants no execution authority. The observer cannot claim a cycle, acquire the account lease, reserve funds, submit orders or update pilot state.
+`POST /v2-pilot-observe` accepts JSON `{}` with no query parameters. Each request opens a read-only Gateway connection and one set of pinned quote streams. The report shows Activity finality, trade-confirmation coverage, contract qualification, BidAsk and trade type callbacks and timestamps, Gateway error codes, and any refusal reasons. With a registered baseline and signal checkpoint it also previews session rolls, V2 targets and proposed limit orders. A preview grants no execution authority. Only a pending, pinned renewal takes the account lease and writer authority to update the guard before preview. Ordinary previews read pilot state without a lease. Neither path can claim a cycle, reserve funds or submit orders.
 
 A successful request returns the same JSON report it creates in protected storage. Check `status` and `reasons` even on HTTP 200. A blocked observation can still contain useful coverage and quote evidence. HTTP 409 indicates a busy strategy lock. HTTP 503 indicates a configuration, read or publication failure.
 
 #### Owner setup checklist
 
 1. Bind the private Cloud Run service `pilot-paper` to one physical PAPER cash account and its matching Gateway mode, port and client ID. Set maximum instances to **1**. Use `IBKR_V2_PILOT_SERVICE_NAME=pilot-paper` and the isolated account, peer, state, writer, lease and FUSE settings above. Keep execution switches off and LIVE credentials unmounted.
-2. Configure `IBKR_V2_PILOT_APPROVAL_PREFIX` and pin `IBKR_V2_PILOT_CAP_SHA256`, `IBKR_V2_PILOT_LIMITS_SHA256` and the registered baseline digest `IBKR_V2_PILOT_REGISTRATION_SHA256`. Use the approved quote source and contract pins. Mount `IBKR_FLEX_TOKEN`, `IBKR_FLEX_QUERY_ID`, `IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID` and `TIINGO_API_KEY` from protected secrets.
-3. Set `IBKR_V2_PILOT_OBSERVE_REPORTS` to an isolated prefix such as `gs://<bucket>/paper-observations/`, including the trailing slash. Give the service identity read access to the approved inputs and journal, and object creation only under the report prefix. Keep both accounts' state, approvals and legacy objects outside that prefix.
+2. Configure `IBKR_V2_PILOT_APPROVAL_PREFIX` and pin `IBKR_V2_PILOT_CAP_SHA256`, `IBKR_V2_PILOT_LIMITS_SHA256` and the registered baseline digest `IBKR_V2_PILOT_REGISTRATION_SHA256`. Set `IBKR_V2_PILOT_WINDOW_POLICY=xnys-close-minus-30m-v1` and use the approved quote source and contract pins. Mount `IBKR_FLEX_TOKEN`, `IBKR_FLEX_QUERY_ID`, `IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID` and `TIINGO_API_KEY` from protected secrets.
+3. Set `IBKR_V2_PILOT_OBSERVE_REPORTS` to an isolated prefix such as `gs://<bucket>/paper-observations/`, including the trailing slash. Give the service identity read access to the approved inputs and journal and create-only access to reports. Renewal uses the pilot's existing writer authority for the account lease and capital state. Keep both accounts' state, approvals and legacy objects outside that prefix.
 4. Grant `roles/run.invoker` only to the Scheduler service account. Set `IBKR_V2_PILOT_OIDC_AUDIENCE` to the service URL and `IBKR_V2_PILOT_CALLER_SUBJECTS` to the Scheduler account's OIDC subject. Enable the route with exactly `IBKR_V2_PILOT_OBSERVE_ENABLED=true`. The LIVE service never registers it.
 5. Configure the FUSE and observation jobs from the Scheduler table above. Review the protected report before scheduling any execution.
 

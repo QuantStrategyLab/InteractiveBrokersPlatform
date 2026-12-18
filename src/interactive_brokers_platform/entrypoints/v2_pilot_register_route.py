@@ -13,8 +13,9 @@ from quant_platform_kit.markets.sessions import resolve_market_session
 from .v2_pilot_execute_route import finish_call
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
+from ..application.v2_pilot_baseline import initialized
 from ..application.v2_pilot_facts import _ET
-from ..application.v2_pilot_registration import capture, register
+from ..application.v2_pilot_registration import capture, pending_renewal, register
 from ..application.v2_pilot_route_auth import (
     _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
 )
@@ -45,13 +46,13 @@ def _capture(runtime: PilotRuntime, day: date, prefix: str, call: dict):
         manager.release(lease)
 
 
-def _run(main, deployment, day: date, call: dict):
+def _run(main, deployment, day: date, call: dict, renewing: bool):
     capturing = deployment.registration_sha256 is None
     if capturing and signal_date_for(day).month != day.month:
         return {"status": "blocked", "reasons": ["PILOT_REGISTRATION_MONTH_START"]}, 200
     session = connect_broker(
         connect_ib, host=main.get_ib_host(), port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
-        timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=capturing,
+        timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=capturing or renewing,
     )
     wiring = PilotWiring(deployment, read_gcs_object, session)
     try:
@@ -60,7 +61,7 @@ def _run(main, deployment, day: date, call: dict):
         )
         if capturing:
             return _capture(runtime, day, deployment.registration_candidates, call)
-        receipt = register(runtime, call_id=call["call_id"])
+        receipt = register(runtime, call_id=call["call_id"], renewal_only=renewing)
         key = _publish(deployment.receipts, asdict(receipt))
         call["artifact"] = ("register-register", deployment.receipts, key)
         return public_summary(receipt), 200
@@ -74,15 +75,21 @@ def _registration(main, mode: str, call: dict):
         if not account_bound(main, mode, deployment):
             return {"error": "register_configuration_invalid"}, 503
         require_client_id(main.IB_CLIENT_ID)
-        if PilotStore(deployment.namespace.baseline_state).load()[0] is not None:
-            return {"error": "already_registered"}, 409
         now = _utc_now()
+        ns = deployment.namespace
+        renewing = PilotStore(ns.baseline_state).load()[0] is not None
+        if renewing:
+            if not deployment.registration_sha256 or not initialized(ns.capital_state):
+                return {"error": "already_registered"}, 409
+            config = PilotWiring(deployment, read_gcs_object).load_config(now)
+            if not pending_renewal(config.limits.cap_record, ns.capital_state):
+                return {"error": "already_registered"}, 409
         window, error = resolve_market_session(calendar_name="NYSE", now=now)
         if error is not None:
             return {"error": "register_not_started"}, 503
         if window is None or not window.is_open_at(now):
             return {"status": "skipped", "reasons": ["NOT_A_SESSION"]}, 200
-        return _run(main, deployment, now.astimezone(_ET).date(), call)
+        return _run(main, deployment, now.astimezone(_ET).date(), call, renewing)
     except Exception as exc:
         call["exception"] = type(exc).__name__
         return {"error": "registration_failed"}, 503

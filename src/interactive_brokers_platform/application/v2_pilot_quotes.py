@@ -17,6 +17,7 @@ from quant_platform_kit.common.observability_contracts import build_broker_heart
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError, PilotQuote
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from .v2_pilot_config import QUOTE_SOURCE
 from .v2_pilot_market import BrokerQuote
 
 
@@ -125,12 +126,12 @@ class _Capture:
         else:
             raise ValueError
 
-    def read(self, symbol: str, source: str) -> BrokerQuote:
+    def read(self, symbol: str) -> BrokerQuote:
         if self.invalid or self.book is None or self.trade is None:
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
         event_time, bid, ask = self.book
         trade_time, trade = self.trade
-        return BrokerQuote(symbol, "USD", "STK", source, 1, bid, ask, event_time, trade, trade_time)
+        return BrokerQuote(symbol, "USD", "STK", QUOTE_SOURCE, 1, bid, ask, event_time, trade, trade_time)
 
 
 @dataclass
@@ -219,13 +220,8 @@ def _subscribe(ib: Any, stack: ExitStack, requests: dict[int, _Capture], contrac
 
 
 def _open(
-    ib: Any, limits: PilotExecutionLimits, source: str, stack: ExitStack, evidence: QuoteEvidence,
+    ib: Any, limits: PilotExecutionLimits, timeout: float, stack: ExitStack, evidence: QuoteEvidence,
 ) -> Callable[[str], BrokerQuote]:
-    if not limits.allowed_symbols or not _text(source) or source not in limits.allowed_quote_sources:
-        raise PilotLimitError("PILOT_APPROVAL_INVALID")
-    timeout = float(exact_decimal(ib.RequestTimeout, "timeout"))
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
     pins = {s: contract_pin(limits, s) for s in sorted(limits.allowed_symbols)}
     requests: dict[int, _Capture] = {}
 
@@ -260,7 +256,7 @@ def _open(
         if symbol not in streams:
             raise PilotLimitError("PILOT_QUOTE_CONTRACT")
         check_contract(contracts[symbol], symbol, pins[symbol])
-        return streams[symbol].read(symbol, source)
+        return streams[symbol].read(symbol)
 
     _wait_for_ticks(ib, evidence, deadline)
     return read_quote
@@ -293,7 +289,12 @@ def build_quote_reader(
     started = time.monotonic()
     with ExitStack() as stack:
         try:
-            reader = _open(ib, limits, source, stack, evidence)
+            if not limits.allowed_symbols or source != QUOTE_SOURCE or limits.allowed_quote_sources != {QUOTE_SOURCE}:
+                raise PilotLimitError("PILOT_APPROVAL_INVALID")
+            timeout = float(exact_decimal(ib.RequestTimeout, "timeout"))
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
+            reader = _open(ib, limits, timeout, stack, evidence)
         except PilotLimitError:
             raise
         except Exception:

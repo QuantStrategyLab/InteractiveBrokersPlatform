@@ -53,7 +53,11 @@
     "src/interactive_brokers_platform/application/v2_pilot_route_auth.py",
     "src/interactive_brokers_platform/entrypoints/v2_pilot_execute_route.py",
     "tests/test_v2_pilot_execute_route.py",
+    "src/interactive_brokers_platform/application/v2_pilot_reauthorization.py",
+    "src/interactive_brokers_platform/entrypoints/v2_pilot_reauthorize_route.py",
     "src/interactive_brokers_platform/entrypoints/v2_pilot_register_route.py",
+    "tests/test_v2_pilot_renewal.py",
+    "tests/test_v2_pilot_reauthorize_route.py",
     "tests/test_v2_pilot_register_route.py"
   ],
   "extraPaths": [
