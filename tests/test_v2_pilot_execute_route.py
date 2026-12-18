@@ -12,8 +12,11 @@ from unittest.mock import Mock
 import ib_insync
 import pandas_market_calendars
 import pytest
+from google.auth.credentials import AnonymousCredentials
+from google.cloud.storage import Client as StorageClient
 from quant_platform_kit.common.strategy_release import StrategyReleaseIdentity
 from quant_platform_kit.risk.central_halt import build_halt_marker
+from requests import Request, Response
 
 from interactive_brokers_platform.entrypoints import v2_pilot_execute_route as route
 from interactive_brokers_platform.application import v2_pilot_fuse as fuse
@@ -30,8 +33,8 @@ from tests.pilot_live_support import Harness
 from tests.test_v2_paper_execute_route import _env, _group, _target
 from tests.test_v2_pilot_config import ACCOUNT, LIMITS, NOW
 from tests.test_v2_pilot_flex import SECRETS
-from tests.test_v2_pilot_observe_route import AUDIENCE, CLAIMS, HEADERS, REPORTS
-from tests.test_v2_pilot_wiring import B, DOCS, LIVE_ACCOUNT, env, live_env
+from tests.test_v2_pilot_observe_route import AUDIENCE, CLAIMS, HEADERS, REPORTS, check_call
+from tests.test_v2_pilot_wiring import B, DOCS, LIVE_ACCOUNT, PEER, env, live_env
 
 PAPER = "/v2-pilot-paper"
 LIVE = "/v2-pilot-live"
@@ -107,8 +110,11 @@ def service(monkeypatch, strategy_module_factory, request):
     run, other = Mock(), Mock(side_effect=AssertionError)
     monkeypatch.setattr(route, "run_pilot_rehearsal", run if mode == "paper" else other)
     monkeypatch.setattr(route, "run_pilot_live", run if mode == "live" else other)
-    return SimpleNamespace(main=main, client=main.app.test_client(), path="/v2-pilot-" + mode, mode=mode,
-                           verifier=verifier, connect=connect, storage=storage, run=run, other=other)
+    reader = Mock(side_effect=lambda uri: DOCS[uri.rsplit("/", 1)[1]])
+    monkeypatch.setattr(route, "read_gcs_object", reader)
+    return SimpleNamespace(reader=reader, main=main, client=main.app.test_client(), path="/v2-pilot-" + mode, mode=mode,
+                           verifier=verifier, connect=connect, storage=storage, run=run, other=other,
+                           blob=storage.return_value.bucket.return_value.blob)
 
 
 @pytest.mark.parametrize("path", [PAPER, FUSE])
@@ -129,6 +135,8 @@ def test_auth_precedes_payload_and_deployment(monkeypatch, service, path, bad):
     if bad == "audience":
         assert service.verifier.call_args.kwargs["audience"] == AUDIENCE + "/other"
     publish.assert_not_called()
+    service.reader.assert_not_called()
+    service.storage.assert_not_called()
     service.connect.assert_not_called()
     assert not service.main.STRATEGY_RUN_LOCK.locked()
 
@@ -156,6 +164,8 @@ def test_no_request_parameters_and_no_concurrent_entry(monkeypatch, service):
         assert lock.locked()
     monkeypatch.setenv(PREFIX + "PAPER_ENABLED", "false")
     assert client.post(PAPER, headers=HEADERS, json={}).status_code == 404
+    service.reader.assert_not_called()
+    service.storage.assert_not_called()
     service.connect.assert_not_called()
 
 
@@ -170,6 +180,7 @@ def test_closed_session_skips_before_deployment(monkeypatch, service, instant):
     result = service.client.post(PAPER, headers=HEADERS, json={})
     assert result.status_code == 200 and result.json == {"status": "skipped", "reasons": ["NOT_A_SESSION"]}
     load.assert_not_called()
+    service.reader.assert_not_called()
     service.connect.assert_not_called()
     service.storage.assert_not_called()
     assert not service.main.STRATEGY_RUN_LOCK.locked()
@@ -244,6 +255,8 @@ def test_failed_preflight_never_connects(monkeypatch, service, failure):
     config = failure in ("release", "account", "multiple")
     assert response.status_code == 503
     assert response.json == {"error": "execute_configuration_invalid" if config else "execute_not_started"}
+    service.reader.assert_not_called()
+    service.storage.assert_not_called()
     if failure != "host":
         main.get_ib_host.assert_not_called()
     service.connect.assert_not_called()
@@ -270,7 +283,10 @@ def test_bound_runtime_public_summary_and_full_create_only_receipt(monkeypatch, 
     data = json.dumps(limits).encode()
     docs = DOCS | {"pilot-execution-limits.v1": data}
     monkeypatch.setenv(PREFIX + "LIMITS_SHA256", sha256(data).hexdigest())
-    monkeypatch.setattr(route, "read_gcs_object", lambda uri: docs[uri.rsplit("/", 1)[1]])
+    service.reader.side_effect = lambda uri: docs[uri.rsplit("/", 1)[1]]
+    events = Mock()
+    events.attach_mock(service.connect, "connect")
+    events.attach_mock(service.reader, "read")
     monkeypatch.setattr(v2_pilot_status, "_SOURCES", {})
     monkeypatch.setattr(v2_pilot_status, "load", lambda uri: (None, 0))
     ib = service.connect.return_value
@@ -280,6 +296,7 @@ def test_bound_runtime_public_summary_and_full_create_only_receipt(monkeypatch, 
     service.run.return_value = receipt
     result = service.client.post(service.path, headers=HEADERS, json={})
     assert result.status_code == (500 if status == "unknown" else 200), result.json
+    assert [event[0] for event in events.mock_calls if event[0] in ("read", "connect")] == ["connect"] + ["read"] * 6
     expected = {"status": status, "reasons": list(receipt.reasons), "signal_date": "2026-12-07", "risk_tier": "tier"}
     if status == "unknown":
         expected["error"] = "execute_outcome_unknown"
@@ -295,13 +312,10 @@ def test_bound_runtime_public_summary_and_full_create_only_receipt(monkeypatch, 
     assert runtime.guard.mode == ("paper" if service.mode == "paper" else "pilot_live")
     assert service.run.call_args.kwargs["signal_date"] == receipt.signal_date
     bucket = service.storage.return_value.bucket
-    bucket.assert_called_once_with(B[5:-1])
-    blob = bucket.return_value.blob
-    assert blob.call_args.args[0].startswith(service.mode + "/receipts/")
-    upload = blob.return_value.upload_from_string
-    upload.assert_called_once()
-    assert upload.call_args.kwargs == {"content_type": "application/json", "if_generation_match": 0}
-    assert json.loads(upload.call_args.args[0]) == json.loads(json.dumps(asdict(receipt), default=lambda value: value.isoformat()))
+    assert [c.args for c in bucket.call_args_list] == [(B[5:-1],)] * 2
+    payload = check_call(service.blob, result, "execute-" + service.mode, status, mode=service.mode,
+                         artifact=service.mode + "/receipts/")
+    assert json.loads(payload) == json.loads(json.dumps(asdict(receipt), default=lambda value: value.isoformat()))
     ib.disconnect.assert_called_once()
     assert not main.STRATEGY_RUN_LOCK.locked()
 
@@ -330,9 +344,9 @@ def test_pre_submit_halt_and_post_ack_state_timeout(monkeypatch, service, halt):
     else:
         monkeypatch.setattr(pilot.ib, "placeOrder", accept_then_fail_read)
     response = service.client.post(service.path, headers=HEADERS, json={})
-    upload = service.storage.return_value.bucket.return_value.blob.return_value.upload_from_string
-    upload.assert_called_once()
-    receipt = json.loads(upload.call_args.args[0])
+    payload = check_call(service.blob, response, "execute-" + service.mode, "blocked" if halt else "unknown",
+                         mode=service.mode, artifact=service.mode + "/receipts/")
+    receipt = json.loads(payload)
     if halt:
         assert response.status_code == 200 and response.json["status"] == receipt["status"] == "blocked"
         assert response.json["reasons"] == ["CENTRAL_HALT"] and not pilot.ib.writes
@@ -352,6 +366,7 @@ def test_public_reason_code_boundaries(monkeypatch, service):
     service.run.return_value = replace(_receipt("blocked"), reasons=reasons)
     response = service.client.post(PAPER, headers=HEADERS, json={})
     assert response.json["reasons"] == ["A", reasons[1]] + ["PILOT_REASON_REDACTED"] * 6
+    check_call(service.blob, response, "execute-paper", "blocked", artifact="paper/receipts/")
 
 
 @pytest.mark.parametrize("failure", ["connect", "assembly", "run", "disconnect", "upload"])
@@ -370,8 +385,84 @@ def test_broker_uncertainty_never_retries_or_reports_zero(monkeypatch, service, 
     if failure in ("upload", "disconnect"):
         expected["status"] = "completed"
     assert response.json == expected
-    assert upload.call_count == int(failure in ("upload", "disconnect"))
+    if failure == "disconnect":
+        check_call(service.blob, response, "execute-paper", "unknown", exception="TimeoutError",
+                   artifact="paper/receipts/")
+    elif failure == "upload":
+        upload.assert_called_once()
+        assert json.loads(upload.call_args.args[0])["status"] == "completed"
+    else:
+        service.storage.assert_not_called()
     service.connect.assert_called_once()
     assert service.run.call_count == int(failure not in ("connect", "assembly"))
     assert disconnect.call_count == int(failure != "connect")
     assert not service.main.STRATEGY_RUN_LOCK.locked()
+
+
+@pytest.mark.parametrize("header", [
+    "2026-12-07T20:15:00-05:00", "2026-12-08T01:15:00.123456789Z", "2026-02-30T00:00:00Z",
+    "2026-12-08", "private " + ACCOUNT,
+])
+def test_scheduled_at_is_metadata_only_and_duplicate_slots_are_distinct(monkeypatch, service, header):
+    monkeypatch.setattr(route, "build_pilot_runtime", Mock())
+    service.run.return_value = _receipt("completed")
+    headers = HEADERS | {"X-CloudScheduler-ScheduleTime": header}
+    scheduled = header if header.startswith("2026-12-0") and "T" in header else None
+    keys = set()
+    for _ in range(2):
+        result = service.client.post(PAPER, json={}, headers=headers)
+        assert result.status_code == 200
+        check_call(service.blob, result, "execute-paper", "completed", artifact="paper/receipts/", scheduled=scheduled)
+        keys.add(service.blob.call_args.args[0])
+        service.blob.reset_mock()
+    assert len(keys) == 2
+
+
+@pytest.mark.parametrize("status", ["completed", "unknown"])
+def test_call_upload_failure_preserves_errors_and_never_retries(monkeypatch, service, status):
+    monkeypatch.setattr(route, "build_pilot_runtime", Mock())
+    upload = service.blob.return_value.upload_from_string
+    upload.side_effect = [None, TimeoutError(ACCOUNT)]
+    service.run.return_value = _receipt(status)
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert upload.call_count == 2 and result.status_code == 500
+    assert result.json["error"] == ("receipt_publish_failed" if status == "completed" else "execute_outcome_unknown")
+    service.run.assert_called_once()
+    assert "/calls/" in service.blob.call_args.args[0]
+
+
+def test_storage_client_does_not_retry_call_upload(monkeypatch, service):
+    monkeypatch.setattr(route, "build_pilot_runtime", Mock())
+    service.run.return_value = _receipt("completed")
+    posts = []
+
+    def send(method, url, **kwargs):
+        response = Response()
+        response.request = Request(method, url).prepare()
+        response._content = b"{}"
+        response.status_code = 200
+        if method == "POST":
+            posts.append(url)
+            if len(posts) == 2:
+                response.status_code = 503
+        return response
+
+    transport = Mock()
+    transport.request.side_effect = send
+    service.storage.return_value = StorageClient(project="synthetic", credentials=AnonymousCredentials(), _http=transport)
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert len(posts) == 2 and all("ifGenerationMatch=0" in url for url in posts)
+    assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
+
+
+@pytest.mark.parametrize("key,value", [
+    (PREFIX + "LEASE_STATE", B + "paper/wrong-lease"),
+    (PREFIX + "SIGNAL_STATE", PEER["signal_state"]),
+    ("IBKR_V2_PAPER_STATE_GCS_URI", PEER["capital_state"]),
+])
+def test_execution_isolation_refusal_skips_even_disjoint_receipts(monkeypatch, service, key, value):
+    monkeypatch.setenv(key, value)
+    result = service.client.post(PAPER, json={}, headers=HEADERS)
+    assert result.status_code == 503 and result.json == {"error": "execute_not_started"}
+    service.storage.assert_not_called()
+    service.connect.assert_not_called()

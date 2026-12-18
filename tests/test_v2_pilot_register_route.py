@@ -29,7 +29,7 @@ from tests.pilot_live_support import Harness, initial_signal
 from tests.test_v2_paper_execute_route import _group
 from tests.test_v2_pilot_config import LIMITS, NOW
 from tests.test_v2_pilot_execute_route import _settings
-from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, REPORTS
+from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, REPORTS, check_call
 from tests.test_v2_pilot_wiring import B, DOCS, _lease
 from tests.test_v2_pre_submit_guard import _FakeGcsBucket
 
@@ -87,7 +87,8 @@ def service(request, monkeypatch, strategy_module_factory):
     monkeypatch.setattr(GcsPilotCapStateStore, "_get_client", lambda _: SimpleNamespace(bucket=lambda name: bucket))
     monkeypatch.setattr(status, "_SOURCES", {})
     monkeypatch.setattr(status, "flex_readers", lambda *_: (pilot.runtime.read_flex, pilot.ib.confirmations))
-    monkeypatch.setattr(route, "read_gcs_object", lambda uri: docs[uri.removeprefix(deployment.approval_prefix)])
+    reader = Mock(side_effect=lambda uri: docs[uri.removeprefix(deployment.approval_prefix)])
+    monkeypatch.setattr(route, "read_gcs_object", reader)
     monkeypatch.setattr(route, "_utc_now", lambda: NOW)
     assemble = route.build_registration_runtime
     monkeypatch.setattr(route, "build_registration_runtime", lambda *args, **kw: replace(
@@ -112,7 +113,7 @@ def service(request, monkeypatch, strategy_module_factory):
         main=main, client=client, post=lambda: client.post(PATH, headers=HEADERS, json={}),
         pilot=pilot, deployment=deployment, docs=docs, connect=connect, signals=signals,
         bucket=bucket, blob=blob, upload=blob.return_value.upload_from_string,
-        verifier=verifier, days=days, prices=prices,
+        verifier=verifier, days=days, prices=prices, reader=reader,
     )
 
 
@@ -134,6 +135,8 @@ def test_oidc_empty_body_mode_and_lock_precede_storage(monkeypatch, service):
     monkeypatch.setenv(FLAG, "false")
     assert service.post().status_code == 404
     read.assert_not_called()
+    service.reader.assert_not_called()
+    service.upload.assert_not_called()
     service.connect.assert_not_called()
 
 
@@ -148,6 +151,7 @@ def test_preflight(monkeypatch, service, failure):
     else:
         monkeypatch.setattr(main, "ACCOUNT_IDS", ["other"] if failure == "account" else main.ACCOUNT_IDS * 2)
     assert service.post().status_code == 503
+    service.upload.assert_not_called()
     service.connect.assert_not_called()
     assert not main.STRATEGY_RUN_LOCK.locked()
 
@@ -164,9 +168,13 @@ def test_candidates_must_be_isolated(monkeypatch, service, prefix):
         monkeypatch.delenv(CANDIDATES)
     else:
         monkeypatch.setenv(CANDIDATES, prefix)
-    with pytest.raises(PilotWiringError):
+    with pytest.raises(PilotWiringError) as caught:
         load_deployment()
-    assert service.post().status_code == 503
+    result = service.post()
+    assert result.status_code == 503
+    if prefix is not None and prefix.endswith("/"):
+        assert caught.value.reason in {"namespace_overlap", "legacy_namespace_overlap"}
+    service.upload.assert_not_called()
     service.connect.assert_not_called()
 
 
@@ -203,23 +211,22 @@ def test_capture_bytes_are_opaque_and_lease_held(monkeypatch, service):
     monkeypatch.setattr(route, "capture", capture)
     result = service.post()
     assert result.json == {"status": "captured", "digest": sha256(text.encode()).hexdigest()}
-    assert service.blob.call_args.args[0].startswith("paper/candidates/")
-    service.upload.assert_called_once_with(text.encode(), content_type="application/json", if_generation_match=0)
+    assert check_call(service.blob, result, "register-capture", "captured", artifact="paper/candidates/") == text.encode()
     assert json.loads(service.pilot.objects[service.deployment.lease_state])["state"] == "released"
 
 
 def _capture_and_pin(monkeypatch, service):
     result = service.post()
     assert result.status_code == 200, result.json
-    service.upload.assert_called_once()
-    payload = service.upload.call_args.args[0]
+    mode = service.deployment.mode
+    payload = check_call(service.blob, result, "register-capture", "captured", mode=mode, artifact=mode + "/candidates/")
     digest = sha256(payload).hexdigest()
     assert result.json == {"status": "captured", "digest": digest}
     assert service.connect.call_args.kwargs["readonly"] is True
     assert not service.bucket.documents
     service.docs[REGISTRATION] = payload
     monkeypatch.setenv(PIN, digest)
-    service.upload.reset_mock()
+    service.blob.reset_mock()
     return digest
 
 
@@ -229,6 +236,8 @@ def test_owner_sequence_with_execution_off(monkeypatch, service, close, regime):
     service.prices.return_value[service.days[-1]] = close
     service.pilot.ib.values["NetLiquidation"].value = "999.99"
     digest = _capture_and_pin(monkeypatch, service)
+    assert service.reader.call_count == 8
+    service.reader.reset_mock()
     candidate = json.loads(service.docs[REGISTRATION])
     assert candidate["measured_nav_usd"] == "999.99"
     initial = initial_signal(regime=regime)
@@ -240,13 +249,17 @@ def test_owner_sequence_with_execution_off(monkeypatch, service, close, regime):
         "status": "completed", "reasons": [], "signal_date": NOW.date().isoformat(), "risk_tier": initial.risk_tier,
     }
     assert service.pilot.ns.account_id.encode() not in result.data
-    assert service.blob.call_args.args[0].startswith(service.deployment.mode + "/receipts/")
-    service.upload.assert_called_once()
-    assert service.upload.call_args.kwargs == {"content_type": "application/json", "if_generation_match": 0}
-    receipt = json.loads(service.upload.call_args.args[0])
+    assert service.reader.call_count == 8
+    mode = service.deployment.mode
+    receipt = json.loads(check_call(service.blob, result, "register-register", "registered",
+                                    mode=mode, artifact=mode + "/receipts/"))
+    service.blob.reset_mock()
     assert receipt["status"] == "completed" and receipt["approval_id"] == LIMITS["approval_id"]
     _check_registered_state(service, initial, digest)
-    assert service.post().status_code == 409
+    repeat = service.post()
+    assert repeat.status_code == 409
+    service.upload.assert_not_called()
+    assert service.reader.call_count == 8
     service.prices.assert_called_once_with("SPY", service.days[0], service.days[-1], "<test>")
     assert service.pilot.ib.disconnect.call_count == 2 and not service.pilot.ib.writes
     service.signals.assert_not_called()
@@ -273,7 +286,8 @@ def test_registration_refuses_changed_bytes_or_another_session(monkeypatch, serv
         monkeypatch.setenv(PIN, sha256(payload).hexdigest())
     result = service.post()
     assert result.json["status"] == "blocked" and result.json["reasons"] == [REVIEW]
-    assert json.loads(service.upload.call_args.args[0])["status"] == "blocked"
+    payload = check_call(service.blob, result, "register-register", "blocked", artifact="paper/receipts/")
+    assert json.loads(payload)["status"] == "blocked"
     assert service.pilot.ib.refreshes == reads
     assert not service.bucket.documents and not service.pilot.ib.writes
 
@@ -305,3 +319,90 @@ def test_pin_requires_receipts_even_with_execution_disabled(monkeypatch, service
     monkeypatch.delenv(PREFIX + "RECEIPTS")
     assert service.post().status_code == 503
     service.connect.assert_not_called()
+    service.upload.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["calendar", "closed", "connect", "assembly", "disconnect", "candidate", "full"])
+def test_registration_call_failures(monkeypatch, service, failure):
+    error = TimeoutError("private " + service.pilot.ns.account_id)
+    if failure == "calendar":
+        monkeypatch.setattr(route, "resolve_market_session", lambda **kwargs: (None, error))
+    elif failure == "closed":
+        monkeypatch.setattr(route, "_utc_now", lambda: NOW.replace(hour=22))
+    elif failure == "connect":
+        service.connect.side_effect = error
+    elif failure == "assembly":
+        monkeypatch.setattr(route, "build_registration_runtime", Mock(side_effect=error))
+    elif failure == "disconnect":
+        service.pilot.ib.disconnect.side_effect = error
+    else:
+        if failure == "full":
+            _capture_and_pin(monkeypatch, service)
+        service.upload.side_effect = error
+    result = service.post()
+    assert result.status_code == (200 if failure == "closed" else 503)
+    if failure in ("calendar", "closed"):
+        service.connect.assert_not_called()
+    if failure == "disconnect":
+        check_call(service.blob, result, "register-capture", "error", exception="TimeoutError",
+                   artifact="paper/candidates/")
+    elif failure in ("candidate", "full"):
+        service.upload.assert_called_once()
+        assert "/calls/" not in service.blob.call_args.args[0]
+    else:
+        service.upload.assert_not_called()
+    assert not service.main.STRATEGY_RUN_LOCK.locked()
+
+
+def test_capture_call_uses_candidate_prefix_without_receipts(monkeypatch, service):
+    monkeypatch.delenv(PREFIX + "RECEIPTS")
+    result = service.post()
+    assert result.status_code == 200
+    payload = check_call(service.blob, result, "register-capture", "captured", artifact="paper/candidates/")
+    assert result.json == {"status": "captured", "digest": sha256(payload).hexdigest()}
+
+
+@pytest.mark.parametrize("register", [False, True])
+def test_call_upload_failure_keeps_registration_artifact(monkeypatch, service, register):
+    if register:
+        _capture_and_pin(monkeypatch, service)
+    service.upload.side_effect = [None, TimeoutError("private")]
+    result = service.post()
+    assert result.status_code == 500 and result.json == {"error": "receipt_publish_failed"}
+    assert service.upload.call_count == 2
+    prefix = "paper/receipts/" if register else "paper/candidates/"
+    assert service.blob.call_args_list[0].args[0].startswith(prefix)
+    assert service.blob.call_args.args[0].startswith(prefix + "calls/")
+    artifact = json.loads(service.upload.call_args_list[0].args[0])
+    if register:
+        assert artifact["status"] == "completed"
+        assert route.PilotStore(service.deployment.namespace.baseline_state).load()[1] == 1
+    else:
+        assert artifact["initial_signal"] and not service.bucket.documents
+
+
+@pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
+def test_first_cap_read_failure_stops_registration(monkeypatch, service):
+    _capture_and_pin(monkeypatch, service)
+    service.reader.reset_mock()
+    read = service.reader.side_effect
+
+    def fail_once(uri):
+        service.reader.side_effect = read
+        raise TimeoutError()
+
+    service.reader.side_effect = fail_once
+    result = service.post()
+    assert result.status_code == 503 and result.json == {"error": "registration_failed"}
+    service.reader.assert_called_once_with(service.deployment.approval_prefix + "pilot-live-cap.v1")
+    service.upload.assert_not_called()
+    assert not service.bucket.documents
+
+
+def test_call_upload_failure_preserves_disconnect_error(service):
+    service.pilot.ib.disconnect.side_effect = OSError()
+    service.upload.side_effect = [None, TimeoutError()]
+    result = service.post()
+    assert result.status_code == 503 and result.json == {"error": "registration_failed"}
+    assert service.upload.call_count == 2
+    assert service.blob.call_args.args[0].startswith("paper/candidates/calls/")

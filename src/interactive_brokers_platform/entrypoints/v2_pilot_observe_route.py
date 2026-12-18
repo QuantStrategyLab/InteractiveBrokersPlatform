@@ -7,6 +7,7 @@ import os
 from flask import request
 from quant_platform_kit.ibkr.connection import connect_ib
 
+from .v2_pilot_execute_route import finish_call
 from .v2_pilot_observe import run_pilot_observe
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_observe import build_observe_runtime
@@ -35,6 +36,7 @@ def _observe(main, deployment):
 
 
 def handle_observe(main):
+    received_at = _utc_now()
     if not _enabled(main):
         return {"error": "observe_disabled"}, 404
     if not authenticate_scheduler():
@@ -48,8 +50,7 @@ def handle_observe(main):
         if not deployment.observe_reports or tuple(main.ACCOUNT_IDS) != (deployment.namespace.account_id,):
             return {"error": "observe_configuration_invalid"}, 503
         report = _observe(main, deployment)
-        _publish(deployment.observe_reports, report)
-        return report, 200
+        key = _publish(deployment.observe_reports, report)
     except PilotWiringError as exc:
         if exc.reason in {"fuse_binding_mismatch", "lease_binding_mismatch", "namespace_overlap", "legacy_namespace_overlap"}:
             return {"status": "blocked", "reasons": [exc.reason], "roll": None, "plan": None}, 503
@@ -58,6 +59,7 @@ def handle_observe(main):
         return {"error": "observe_read_or_publish_failed"}, 503
     finally:
         main.STRATEGY_RUN_LOCK.release()
+    return finish_call(main, received_at, (report, 200), {"artifact": ("observe", deployment.observe_reports, key)})
 
 
 def register_observe_route(main) -> None:

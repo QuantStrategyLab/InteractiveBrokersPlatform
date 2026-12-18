@@ -4,6 +4,7 @@ from datetime import date
 import json
 import os
 import re
+from typing import Any
 from uuid import uuid4
 
 from flask import request
@@ -88,14 +89,17 @@ def public_summary(receipt: PilotCycleReceipt) -> dict:
     }
 
 
-def _publish(prefix: str, report: dict) -> None:
-    publish_json(prefix, json.dumps(report, allow_nan=False, default=_iso_date))
+def _publish(prefix: str, report: dict) -> str:
+    return publish_json(prefix, json.dumps(report, allow_nan=False, default=_iso_date))
 
 
-def publish_json(prefix: str, payload: str | bytes) -> None:
+def publish_json(prefix: str, payload: str | bytes, *, call_id: str | None = None) -> str:
     bucket, _, path = prefix.removeprefix("gs://").partition("/")
-    blob = storage.Client().bucket(bucket).blob(path + uuid4().hex + ".json")
-    blob.upload_from_string(payload, content_type="application/json", if_generation_match=0)
+    key = path + (call_id or uuid4().hex) + ".json"
+    blob = storage.Client().bucket(bucket).blob(key)
+    options: dict[str, Any] = {"retry": None} if call_id is not None else {}
+    blob.upload_from_string(payload, content_type="application/json", if_generation_match=0, **options)
+    return key
 
 
 def _iso_date(value: object) -> str:

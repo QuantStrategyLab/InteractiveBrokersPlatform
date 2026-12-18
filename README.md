@@ -113,7 +113,22 @@ The next child requires a complete fill or a broker-confirmed cancellation reque
 
 Enable observation first and review the protected report before enabling PAPER execution. Leave LIVE execution and its execution job off until the Owner approves. Each enabled execution route requires its own create-only receipt prefix with a trailing slash. Keep it separate from approvals, both accounts' state and any configured report prefix, even when observation is off.
 
-Outside the regular XNYS session, execution returns `skipped` without connecting. During the session the server selects the preceding XNYS close. HTTP 200 carries a `completed` or `blocked` receipt summary with `status`, `reasons` (codes only), `signal_date` and `risk_tier`. An `unknown` receipt returns HTTP 500 with the same summary and `error` set to `execute_outcome_unknown`. The protected receipt retains the approval ID, original reasons and full evidence. HTTP 503 means execution did not start. A publication failure returns HTTP 500 with the receipt status. Reconcile before any further execution after HTTP 500. Never infer zero submissions from a missing receipt.
+Outside the regular XNYS session, execution returns `skipped` without connecting. During the session the server selects the preceding XNYS close. HTTP 200 carries a `completed` or `blocked` receipt summary with `status`, `reasons` (codes only), `signal_date` and `risk_tier`. An `unknown` receipt returns HTTP 500 with the same summary and `error` set to `execute_outcome_unknown`. The protected receipt retains the approval ID, original reasons and full evidence. HTTP 503 means execution did not start. Failure to publish the full execution receipt returns HTTP 500 with the receipt status. Reconcile before any further execution after HTTP 500. Never infer zero submissions from a missing receipt.
+
+### Pilot call receipts
+
+After publishing a full artifact, the service writes one create-only `pilot-call-receipt.v1` object at `<prefix>/calls/<YYYY-MM-DD>/<call_id>.json`. The date is the New York calendar date when the request arrived. The call receipt shares the artifact's bucket and prefix. Keep account identifiers out of all object paths, including candidate paths.
+
+| Full artifact | Prefix | Call outcome |
+| --- | --- | --- |
+| Execution receipt | `IBKR_V2_PILOT_RECEIPTS` | `completed`, `blocked`, `unknown` |
+| Observation report | `IBKR_V2_PILOT_OBSERVE_REPORTS` | `completed`, `blocked` |
+| Capture candidate | `IBKR_V2_PILOT_REGISTRATION_CANDIDATES` | `captured`, `error` |
+| Registration receipt | `IBKR_V2_PILOT_RECEIPTS` | `registered`, `blocked`, `error` |
+
+Each call receipt has a fresh UUID, even for a repeated schedule time. It records the bound service, operation, UTC `received_at`, HTTP status, public reason codes and any caught exception's class name. The `cycle_receipt_key` field references the full artifact. A valid `X-CloudScheduler-ScheduleTime` supplies `scheduled_at` for monitoring only. Missing or malformed timestamps produce null.
+
+Requests that publish no artifact leave no call receipt. This includes session skips, busy or rejected requests, repeat registrations and failed artifact uploads. If the call receipt upload fails after publication, HTTP 200 becomes HTTP 500 with `receipt_publish_failed`. Other responses keep their status. The service never retries or reconstructs a call receipt. The independent ops monitor compares scheduled calls with stored records to detect gaps.
 
 ### PAPER observation
 

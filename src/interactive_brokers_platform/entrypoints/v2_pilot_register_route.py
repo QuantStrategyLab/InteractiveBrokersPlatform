@@ -2,12 +2,14 @@
 
 from dataclasses import asdict
 from datetime import date
+from functools import partial
 from hashlib import sha256
 import os
 
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.markets.sessions import resolve_market_session
 
+from .v2_pilot_execute_route import finish_call
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_facts import _ET
@@ -29,20 +31,20 @@ def _enabled_mode(main) -> str | None:
     return None
 
 
-def _capture(runtime: PilotRuntime, day: date, prefix: str):
+def _capture(runtime: PilotRuntime, day: date, prefix: str, call: dict):
     manager = _manager(runtime, "capture")
     lease = manager.acquire("capture")
     try:
         manager.assert_held(lease)
         initial = fresh_start(day, runtime.approved().limits)
         payload = capture(runtime, initial).encode("utf-8")
-        publish_json(prefix, payload)
+        call["artifact"] = ("register-capture", prefix, publish_json(prefix, payload))
         return {"status": "captured", "digest": sha256(payload).hexdigest()}, 200
     finally:
         manager.release(lease)
 
 
-def _run(main, deployment, day: date):
+def _run(main, deployment, day: date, call: dict):
     capturing = deployment.registration_sha256 is None
     if capturing and signal_date_for(day).month != day.month:
         return {"status": "blocked", "reasons": ["PILOT_REGISTRATION_MONTH_START"]}, 200
@@ -56,15 +58,16 @@ def _run(main, deployment, day: date):
             wiring, now=_utc_now, strategy_release=main.RUNTIME_SETTINGS.runtime_target.strategy_release,
         )
         if capturing:
-            return _capture(runtime, day, deployment.registration_candidates)
+            return _capture(runtime, day, deployment.registration_candidates, call)
         receipt = register(runtime)
-        _publish(deployment.receipts, asdict(receipt))
+        key = _publish(deployment.receipts, asdict(receipt))
+        call["artifact"] = ("register-register", deployment.receipts, key)
         return public_summary(receipt), 200
     finally:
         wiring.broker().disconnect()
 
 
-def _registration(main, mode: str):
+def _registration(main, mode: str, call: dict):
     try:
         deployment = load_deployment()
         if not account_bound(main, mode, deployment):
@@ -78,8 +81,9 @@ def _registration(main, mode: str):
             return {"error": "register_not_started"}, 503
         if window is None or not window.is_open_at(now):
             return {"status": "skipped", "reasons": ["NOT_A_SESSION"]}, 200
-        return _run(main, deployment, now.astimezone(_ET).date())
-    except Exception:
+        return _run(main, deployment, now.astimezone(_ET).date(), call)
+    except Exception as exc:
+        call["exception"] = type(exc).__name__
         return {"error": "registration_failed"}, 503
 
 
@@ -88,4 +92,6 @@ def register_registration_route(main) -> None:
     if mode is not None:
         @main.app.post("/v2-pilot-register")
         def pilot_register():
-            return handle_bound_request(main, mode, "register", _enabled_mode, _registration)
+            received_at, call = _utc_now(), {}
+            response = handle_bound_request(main, mode, "register", _enabled_mode, partial(_registration, call=call))
+            return finish_call(main, received_at, response, call)
