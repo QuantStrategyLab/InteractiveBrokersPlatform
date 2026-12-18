@@ -21,7 +21,7 @@ from interactive_brokers_platform.entrypoints import v2_pilot_observe_route as o
 from tests.pilot_live_support import Harness
 from tests.pilot_outcome_support import _unknown_submission
 from tests.test_v2_pilot_config import CAP, LIMITS, NOW, config
-from tests.test_v2_pilot_observe_route import HEADERS, REPORTS, PATH as OBSERVE
+from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, REPORTS, PATH as OBSERVE
 from tests.test_v2_pilot_quotes import _attach_streams
 from tests.test_v2_pilot_register_route import _capture_and_pin, service as service
 from tests.test_v2_pilot_sell_after_loss_lock import _books, _lock
@@ -182,6 +182,7 @@ def test_observe_applies_only_pending_renewal(monkeypatch, service, missing):
     build = observe.build_observe_runtime
     monkeypatch.setattr(observe, "build_observe_runtime", lambda wiring, **kw: build(
         wiring, monotonic=pilot.runtime.monotonic, **kw))
+    service.verifier.return_value = CLAIMS
     response = service.client.post(OBSERVE, headers=HEADERS, json={})
     assert response.status_code == 200
     store = PilotStore(service.deployment.namespace.capital_state)

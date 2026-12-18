@@ -1,4 +1,4 @@
-"""Owner-triggered Scheduler entry for pilot cumulative loss recovery."""
+"""Owner-triggered ops entry for pilot cumulative loss recovery."""
 
 from dataclasses import asdict
 from functools import partial

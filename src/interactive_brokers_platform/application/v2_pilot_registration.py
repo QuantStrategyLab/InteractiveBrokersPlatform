@@ -160,7 +160,7 @@ def register(runtime: PilotRuntime, *, call_id: str | None = None, renewal_only:
 
     def invoke(lease: Lease) -> PilotCycleReceipt:
         try:
-            cycle = verified_cycle(runtime, lease, registration=True, capture_only=renewal_only, trade=trade)
+            cycle = verified_cycle(runtime, lease, registration=True, capture_only=True, trade=trade)
             if renewal_only or cycle.limits.cap_record.replaces:
                 _renew_registered(cycle)
             else:

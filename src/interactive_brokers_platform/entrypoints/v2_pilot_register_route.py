@@ -1,4 +1,4 @@
-"""Owner-triggered Scheduler entry for first-session pilot registration."""
+"""Owner-triggered ops entry for first-session pilot registration."""
 
 from dataclasses import asdict
 from datetime import date
@@ -52,7 +52,7 @@ def _run(main, deployment, day: date, call: dict, renewing: bool):
         return {"status": "blocked", "reasons": ["PILOT_REGISTRATION_MONTH_START"]}, 200
     session = connect_broker(
         connect_ib, host=main.get_ib_host(), port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
-        timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=capturing or renewing,
+        timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=True,
     )
     wiring = PilotWiring(deployment, read_gcs_object, session)
     try:

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 
 from interactive_brokers_platform.application.v2_pilot_baseline import REVIEW, BaselineState, initialized, load
 from interactive_brokers_platform.application.v2_pilot_registration import capture, register
@@ -194,12 +195,16 @@ def test_changed_gap_cannot_override_registered_value(monkeypatch):
     assert _cap(pilot) == before and not pilot.ib.writes
 
 
-def test_capture_accepts_read_only_live_connection_without_execution_authority(monkeypatch):
+def test_read_only_live_connection_can_capture_and_confirm_but_cannot_execute(monkeypatch):
     pilot = Harness(monkeypatch)
     pilot.identity = replace(pilot.identity, live_write_access=False)
     approve(pilot)
-    assert register(pilot.runtime).reasons == (REVIEW,)
-    assert _cap(pilot) == (None, 0) and not pilot.ib.writes
+    assert _cap(pilot) == (None, 0)
+    assert register(pilot.runtime).status == "completed"
+    assert initialized(pilot.ns.capital_state)
+    with pytest.raises(SessionGuardRejected, match="PILOT_IDENTITY_MISMATCH"):
+        pilot.run()
+    assert not pilot.ib.writes and not pilot.ib.cancels
 
 
 def test_writer_change_during_measurement_blocks_baseline_create(monkeypatch):
