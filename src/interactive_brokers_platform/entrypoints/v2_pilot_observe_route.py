@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from uuid import uuid4
 
 from flask import request
 from quant_platform_kit.ibkr.connection import connect_ib
@@ -36,7 +37,7 @@ def _observe(main, deployment):
 
 
 def handle_observe(main):
-    received_at = _utc_now()
+    received_at, call_id = _utc_now(), uuid4().hex
     if not _enabled(main):
         return {"error": "observe_disabled"}, 404
     if not authenticate_scheduler():
@@ -59,7 +60,8 @@ def handle_observe(main):
         return {"error": "observe_read_or_publish_failed"}, 503
     finally:
         main.STRATEGY_RUN_LOCK.release()
-    return finish_call(main, received_at, (report, 200), {"artifact": ("observe", deployment.observe_reports, key)})
+    call = {"call_id": call_id, "artifact": ("observe", deployment.observe_reports, key)}
+    return finish_call(main, received_at, (report, 200), call)
 
 
 def register_observe_route(main) -> None:

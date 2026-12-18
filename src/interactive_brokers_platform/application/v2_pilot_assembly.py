@@ -56,6 +56,7 @@ def _assemble(
             paper_enabled=signals is not None and paper and env.get(PREFIX + "PAPER_ENABLED") == "true",
             pilot_live_enabled=signals is not None and not paper and env.get(PREFIX + "LIVE_ENABLED") == "true",
         ),
+        approval_pins=d.document_digests,
         namespace=d.namespace, writer_identity=d.writer_identity, lease_state=d.lease_state,
         binding=d.binding, accounts_by_key=wiring.accounts_by_key, target_id=d.target_id,
         approval_id=d.approval_id, risk_tier=d.risk_tier, registration_sha256=d.registration_sha256,

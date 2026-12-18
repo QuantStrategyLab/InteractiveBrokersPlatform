@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import astuple, dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
+import re
 from typing import Literal, Protocol
 
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
@@ -125,26 +126,83 @@ class PilotReconciliation:
     corporate_actions: str | None = None
 
 
+def public_reason(reason: str) -> str:
+    code = reason.partition(":")[0]
+    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "PILOT_REASON_REDACTED"
+
+
+@dataclass(frozen=True)
+class PilotCheck:
+    value: str | None = None
+    limit: str | None = None
+    result: str = "not_checked"
+
+
+@dataclass
+class PilotChecks:
+    order_notional_usd: PilotCheck = PilotCheck()
+    daily_turnover_usd: PilotCheck = PilotCheck()
+    settled_cash_usd: PilotCheck = PilotCheck()
+    capital_usd: PilotCheck = PilotCheck()
+    limit_deviation: PilotCheck = PilotCheck()
+    facts_age_seconds: PilotCheck = PilotCheck()
+    clock_offset_seconds: PilotCheck = PilotCheck()
+    quote_age_seconds: dict[str, PilotCheck] = field(default_factory=dict)
+    fuse_sha256: str | None = None
+    control_revision: int | None = None
+    risk_revision: int | None = None
+    stop_revision: int | None = None
+
+
+@dataclass
+class PilotDecision:
+    """Stage A selects at most one new child per call."""
+    decision_id: str
+    approval_id: str
+    approval_pins: tuple[tuple[str, str], ...] = ()
+    cap_digest: str | None = None
+    reservation_id: str | None = None
+    attempt_id: str | None = None
+    pre_trade: PilotChecks = field(default_factory=PilotChecks)
+    final: PilotChecks | None = None
+    outcome: str | None = None
+    final_check_completed: bool = False
+    final_check_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PilotSettlement:
+    attempt_id: str
+    status: str
+    filled_quantity: str
+
+
 @dataclass(frozen=True)
 class PilotCycleEvidence:
     """Protected record. Missing observations are distinct from measured zeroes."""
 
-    cycle_id: str
-    trade_date: date
-    planned: int
-    reserved: int
-    submitted: int
-    rejected: int
+    cycle_id: str | None
+    trade_date: date | None
+    planned: int | None
+    reserved: int | None
+    submitted: int | None
+    rejected: int | None
     facts_from: datetime | None
     facts_through: datetime | None
     quote_age_seconds: float | None
     clock_skew_seconds: float | None
     fuse_as_of: datetime | None
     orders: tuple[PilotOrderResult, ...]
-    unresolved: int
+    unresolved: int | None
     reconciliation: PilotReconciliation
     alerts: tuple[str, ...]
     smoke: bool = False
+    place_calls: int | None = None
+    cancel_calls: int | None = None
+    count_states: dict[str, str] = field(default_factory=dict)
+    decision: PilotDecision | None = None
+    settlements: tuple[PilotSettlement, ...] = ()
+    close_proofs: tuple[tuple[date, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -162,6 +220,25 @@ class PilotCycleReceipt(PilotCycleResult):
     risk_tier: str = field(repr=False)
     calendar_version: str = field(repr=False)
     rehearsal: RehearsalWindow | None = field(repr=False)
+    call_id: str = field(default="", repr=False)
+    submitted: bool | None = field(init=False)
+    broker_terminal: bool = field(init=False)
+    reconciled: bool = field(init=False)
+
+    def __post_init__(self) -> None:
+        e = self.evidence
+        places = e.place_calls if e else None
+        decision = e.decision if e else None
+        if decision:
+            object.__setattr__(self, "call_id", decision.decision_id)
+        # A new placement always awaits a later settlement, even on an immediate fill.
+        settled = bool(e and e.settlements and not (decision and decision.attempt_id))
+        terminal = bool(places and decision and decision.outcome in (
+            "Filled", "Rejected", "rejected", "Cancelled", "ApiCancelled",
+        ))
+        object.__setattr__(self, "submitted", places > 0 if places is not None else None)
+        object.__setattr__(self, "broker_terminal", terminal or settled)
+        object.__setattr__(self, "reconciled", settled)
 
 
 class StrictPilotCycle(Protocol):

@@ -193,6 +193,7 @@ def test_08_unknown_after_write_blocks_replay_and_restored_backup(cycle, tmp_pat
     ib = cycle.ib
     ib.timeout = True
     evidence = drill(cycle, "submit-timeout", REVIEW, status="unknown", submissions=1)
+    assert evidence.decision and evidence.decision.pre_trade.facts_age_seconds.result == "unknown"
     attempt = evidence.orders[0]
     assert attempt.outcome == "UNKNOWN" and evidence.unresolved == 1
     assert evidence.reconciliation.orders is None
@@ -307,6 +308,7 @@ def test_receipt_keeps_protected_evidence_out_of_diagnostics(cycle):
     assert receipt.strategy_version == limits.strategy_version and receipt.calendar_version == limits.calendar_version
     assert receipt.evidence and receipt.evidence.orders[0].state_version
     assert receipt.evidence.facts_through == NOW and receipt.evidence.quote_age_seconds == 0
+    assert receipt.evidence.cycle_id
     for value in (PAPER.account_id, limits.approval_id, receipt.evidence.cycle_id):
         assert value not in repr(receipt)
 
@@ -319,6 +321,9 @@ def test_failed_identity_read_and_uncertain_cycle_are_distinct(cycle):
     cycle.read_identity = Mock(return_value=cycle.ib.identity)
     cycle.run = Mock(side_effect=TimeoutError(PAPER.account_id))
     receipt = run_pilot_rehearsal(signal_date=NOW.date(), runtime=cycle.runtime)
-    assert receipt.status == "unknown" and receipt.evidence is None and receipt.reasons == (REVIEW,)
+    assert receipt.status == "unknown" and receipt.reasons == (REVIEW,)
+    assert receipt.evidence is not None and receipt.submitted is None
+    assert receipt.evidence.place_calls is receipt.evidence.cancel_calls is None
+    assert set(receipt.evidence.count_states.values()) == {"unknown"}
     assert PAPER.account_id not in repr(receipt)
     cycle.run.assert_called_once()

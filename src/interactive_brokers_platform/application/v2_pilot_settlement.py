@@ -16,7 +16,8 @@ from .v2_pilot_facts import OrderKeys
 from .v2_pilot_live_outcomes import (
     _OPEN, _REVIEW, _apply_advance, _OrderBook, _scan_pending, _Scan, _WorkingAttempts,
 )
-from .v2_pilot_rehearsal import PilotReconciliation
+from .v2_pilot_rehearsal import PilotReconciliation, PilotSettlement
+from .v2_pilot_trade_evidence import TradeEvidence
 
 _OBSERVE_ONLY = "PILOT_OBSERVATION_ONLY"
 
@@ -180,7 +181,7 @@ def _filled_intent(
 
 
 def _reconcile_pilot_orders(
-    guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, book: _OrderBook,
+    guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _WorkingAttempts, book: _OrderBook, trade: TradeEvidence,
 ) -> tuple[PilotReconciliation, str | None]:
     scan = _scan_pending(guard, facts, owners, book)
     if not scan.bound:
@@ -194,5 +195,12 @@ def _reconcile_pilot_orders(
     released_id = _settle_cycle(guard, _bound_plan(scan), owners)
     result = PilotReconciliation(orders="matched", fills="matched")
     if released_id is not None:
+        aid = item.attempt_id
+        if proof := scan.proofs.get(aid):
+            status, quantity = proof.status, proof.filled_quantity
+        else:
+            attempt = scan.attempts[aid]
+            status, quantity = attempt["observation"]["status"], attempt["filled_quantity"]
+        trade.settlements.append(PilotSettlement(aid, status, str(quantity)))
         return replace(result, orders="settled"), _filled_intent(guard, item, released_id, facts)
     return (replace(result, orders="open") if guard.read_state().pending else result), None

@@ -16,7 +16,7 @@ from .v2_pilot_close import closing_baselines, reconcile_close
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_facts import PilotBaseline
 from .v2_pilot_measurement import Measurement, measure
-from .v2_pilot_rehearsal import PilotCycleResult
+from .v2_pilot_rehearsal import PilotCycleResult, PilotReconciliation
 from .v2_pilot_run_lease import track_writes
 from .v2_pilot_runtime import PilotRuntime
 from .v2_pilot_signal_state import SignalError, roll_signal
@@ -78,6 +78,12 @@ def _step(
     if not recovered:
         require(matches(old, state) and (not staged or state.watermark == staged.old_watermark))
     stage = reconcile_close(m, config, old, state, journal, staged, candidate)
+    # A later recovery or publication failure cannot undo the verified close.
+    guard.trade.reconciliation = PilotReconciliation(
+        orders="matched", fills="matched", cash="matched", positions="matched",
+        commissions="matched", corporate_actions="matched",
+    )
+    guard.trade.close_proofs.append((old.trade_date, stage.evidence_sha256))
     require(m.market.recheck is not None and m.market.recheck(r.now()) is None)
     if not staged:
         version = save(r.namespace.baseline_state, replace(saved, staged=stage), version, guard)
@@ -137,8 +143,8 @@ def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard,
             require(saved.staged is None and matches(b, state))
             return None
         _roll(r, config, guard, day, saved, version)
-        return PilotCycleResult("completed", (), None)
+        return PilotCycleResult("completed", (), guard.trade.evidence())
     except SignalError as exc:
-        return PilotCycleResult("blocked", exc.reasons, None)
+        return PilotCycleResult("blocked", exc.reasons, guard.trade.evidence(exc.reasons, interrupted=True))
     except Exception:
-        return PilotCycleResult("blocked", (REVIEW,), None)
+        return PilotCycleResult("blocked", (REVIEW,), guard.trade.evidence((REVIEW,), interrupted=True))

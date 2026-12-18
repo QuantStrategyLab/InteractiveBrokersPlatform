@@ -50,7 +50,7 @@ def finish_call(main, received_at: datetime, response, call: dict):
         outcome = "completed"
     elif operation == "register-register" and outcome == "completed":
         outcome = "registered"
-    call_id = uuid4().hex
+    call_id = call["call_id"]
     receipt = dict(
         schema_version="pilot-call-receipt.v1", call_id=call_id, received_at=received_at.isoformat(),
         service=main.SERVICE_NAME, operation=operation, scheduled_at=_scheduled_at(),
@@ -104,7 +104,7 @@ def _execute(main, mode: str, call: dict):
         try:
             runtime = build_pilot_runtime(wiring, now=_utc_now, strategy_release=release)
             run = run_pilot_rehearsal if mode == "paper" else run_pilot_live
-            receipt = run(signal_date=signal_date, runtime=runtime)
+            receipt = run(signal_date=signal_date, runtime=runtime, call_id=call["call_id"])
             key = _publish(deployment.receipts, asdict(receipt))
             call["artifact"] = ("execute-" + mode, deployment.receipts, key)
             summary = public_summary(receipt)
@@ -126,6 +126,6 @@ def register_execute_route(main) -> None:
     if mode is not None:
         @main.app.post("/v2-pilot-" + mode)
         def pilot_execute():
-            received_at, call = _utc_now(), {}
+            received_at, call = _utc_now(), {"call_id": uuid4().hex}
             response = handle_bound_request(main, mode, "execute", _enabled_mode, partial(_execute, call=call))
             return finish_call(main, received_at, response, call)

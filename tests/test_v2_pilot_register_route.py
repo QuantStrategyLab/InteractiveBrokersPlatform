@@ -253,6 +253,9 @@ def test_owner_sequence_with_execution_off(monkeypatch, service, close, regime):
     mode = service.deployment.mode
     receipt = json.loads(check_call(service.blob, result, "register-register", "registered",
                                     mode=mode, artifact=mode + "/receipts/"))
+    assert receipt["call_id"] == json.loads(service.upload.call_args.args[0])["call_id"]
+    assert receipt["evidence"]["count_states"]["planned"] == "not_checked"
+    assert receipt["evidence"]["place_calls"] == receipt["evidence"]["cancel_calls"] == 0
     service.blob.reset_mock()
     assert receipt["status"] == "completed" and receipt["approval_id"] == LIMITS["approval_id"]
     _check_registered_state(service, initial, digest)
@@ -288,6 +291,7 @@ def test_registration_refuses_changed_bytes_or_another_session(monkeypatch, serv
     assert result.json["status"] == "blocked" and result.json["reasons"] == [REVIEW]
     payload = check_call(service.blob, result, "register-register", "blocked", artifact="paper/receipts/")
     assert json.loads(payload)["status"] == "blocked"
+    assert json.loads(payload)["evidence"]["count_states"]["unresolved"] == "unknown"
     assert service.pilot.ib.refreshes == reads
     assert not service.bucket.documents and not service.pilot.ib.writes
 

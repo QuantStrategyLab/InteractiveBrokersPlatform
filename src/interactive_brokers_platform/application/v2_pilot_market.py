@@ -16,6 +16,9 @@ from quant_platform_kit.markets.sessions import MarketSessionWindow, resolve_mar
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError, PilotQuote
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from .v2_pilot_rehearsal import PilotChecks
+from .v2_pilot_trade_evidence import check
+
 PLACEMENT_CLOSED = "PILOT_PLACEMENT_WINDOW_CLOSED"
 
 
@@ -81,10 +84,15 @@ class _ClockSample:
     earliest: datetime
     latest: datetime
     offset: timedelta  # Request midpoint estimate for diagnostics only.
+    checks: PilotChecks | None = None
 
     def exceeds_skew(self, limits: PilotExecutionLimits) -> bool:
         worst = max(abs(self.earliest - self.local), abs(self.latest - self.local))
-        return _seconds(worst) > limits.max_clock_skew_seconds
+        seconds = _seconds(worst)
+        exceeds = seconds > limits.max_clock_skew_seconds
+        if self.checks is not None:
+            self.checks.clock_offset_seconds = check(seconds, limits.max_clock_skew_seconds, not exceeds)
+        return exceeds
 
     def in_session(self, window: MarketSessionWindow) -> bool:
         return all(window.is_open_at(t) for t in (self.local, self.earliest, self.latest))
@@ -97,7 +105,7 @@ class _ClockSample:
         duration = timedelta(seconds=float(elapsed))
         return _ClockSample(
             local, tick, self.earliest + min(wall, duration),
-            self.latest + max(wall, duration), self.offset,
+            self.latest + max(wall, duration), self.offset, self.checks,
         )
 
 
@@ -106,6 +114,7 @@ def _measure_clock(
     limits: PilotExecutionLimits,
     utc_now: Callable[[], datetime],
     monotonic: Callable[[], float],
+    checks: PilotChecks | None,
 ) -> _ClockSample:
     before = _utc(utc_now())
     start = monotonic()
@@ -120,7 +129,21 @@ def _measure_clock(
     # IB reports a whole second sampled anywhere between request and reply.
     # At receipt the broker may already be a full round trip past that second.
     latest = server + timedelta(seconds=1) + max(wall, timedelta(seconds=end - start))
-    return _ClockSample(after, end, server, latest, server - (before + wall / 2))
+    return _ClockSample(after, end, server, latest, server - (before + wall / 2), checks)
+
+
+def _quote_time(
+    symbol: str, event: BrokerQuote, limits: PilotExecutionLimits, window: MarketSessionWindow, clock: _ClockSample,
+) -> datetime:
+    as_of = _utc(event.event_time)
+    for kind, instant in (("quote", as_of), ("trade", _utc(event.trade_time))):
+        age = _seconds(clock.latest - instant)
+        invalid = not window.is_open_at(instant) or instant > clock.earliest or age > limits.max_quote_age_seconds
+        if clock.checks is not None:
+            clock.checks.quote_age_seconds[f"{symbol}.{kind}"] = check(age, limits.max_quote_age_seconds, not invalid)
+        if invalid:
+            raise PilotLimitError("PILOT_QUOTE_TIME")
+    return as_of
 
 
 def _quote(
@@ -137,12 +160,7 @@ def _quote(
     if not event.source or event.source not in limits.allowed_quote_sources:
         raise PilotLimitError("PILOT_QUOTE_SOURCE")
 
-    as_of = _utc(event.event_time)
-    for instant in (as_of, _utc(event.trade_time)):
-        age = _seconds(clock.latest - instant)
-        if not window.is_open_at(instant) or instant > clock.earliest or age > limits.max_quote_age_seconds:
-            raise PilotLimitError("PILOT_QUOTE_TIME")
-
+    as_of = _quote_time(symbol, event, limits, window, clock)
     bid = exact_decimal(event.bid, "bid")
     ask = exact_decimal(event.ask, "ask")
     trade = exact_decimal(event.trade_price, "trade_price")
@@ -176,9 +194,10 @@ def _initial_clock(
     limits: PilotExecutionLimits,
     utc_now: Callable[[], datetime],
     monotonic: Callable[[], float],
+    checks: PilotChecks | None,
 ) -> tuple[Any, PilotMarketDecision | None]:
     try:
-        clock = _measure_clock(ib, limits, utc_now, monotonic)
+        clock = _measure_clock(ib, limits, utc_now, monotonic, checks)
         if clock.exceeds_skew(limits):
             return clock, PilotMarketDecision("PILOT_CLOCK_SKEW", clock_offset=clock.offset)
     except Exception:
@@ -250,6 +269,7 @@ def read_pilot_market(
     read_quote: Callable[[str], BrokerQuote],
     utc_now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     monotonic: Callable[[], float] = time.monotonic,
+    checks: PilotChecks | None = None,
 ) -> PilotMarketDecision:
     """Apply the protected limits to the entire whitelist or return no prices.
 
@@ -259,7 +279,7 @@ def read_pilot_market(
     if not _limits_valid(limits):
         return PilotMarketDecision("PILOT_APPROVAL_INVALID")
 
-    clock, decision = _initial_clock(ib, limits, utc_now, monotonic)
+    clock, decision = _initial_clock(ib, limits, utc_now, monotonic, checks)
     if decision is not None:
         return decision
     offset = clock.offset

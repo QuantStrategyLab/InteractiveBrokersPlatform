@@ -149,10 +149,14 @@ def test_cancel_boundary_never_replays(monkeypatch, fault):
         with pytest.raises(RuntimeError, match="crash before send"):
             pilot.run()
     elif fault == "lost_create":
-        _call(pilot, 0)
+        assert _call(pilot, 0).cancel_calls == 0
     else:
         result = pilot.run()
         assert result.status == "unknown" and result.reasons == ("PILOT_RECONCILIATION_REQUIRED",)
+        assert result.evidence is not None
+        assert result.evidence.cancel_calls == 1 and result.evidence.place_calls == 0
+        assert result.evidence.count_states["cancelled"] == "measured"
+        assert not result.submitted and not result.broker_terminal and not result.reconciled
     monkeypatch.setattr(_PilotCycle, "_evidence", evidence)
     assert len(_requests(pilot)) == 1
     _restart(pilot)

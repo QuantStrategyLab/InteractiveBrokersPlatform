@@ -3,7 +3,6 @@
 from datetime import date
 import json
 import os
-import re
 from typing import Any
 from uuid import uuid4
 
@@ -13,7 +12,7 @@ from google.cloud import storage
 from google.oauth2 import id_token
 
 from .v2_paper_execute_route import PAPER_PORTS
-from .v2_pilot_rehearsal import PilotCycleReceipt
+from .v2_pilot_rehearsal import PilotCycleReceipt, public_reason
 from .v2_pilot_wiring_config import PREFIX, PilotDeployment
 
 
@@ -76,14 +75,9 @@ def handle_bound_request(main, mode: str, operation: str, enabled_mode, run):
         main.STRATEGY_RUN_LOCK.release()
 
 
-def _public_reason(reason: str) -> str:
-    code = reason.partition(":")[0]
-    return code if re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code) else "PILOT_REASON_REDACTED"
-
-
 def public_summary(receipt: PilotCycleReceipt) -> dict:
     return {
-        "status": receipt.status, "reasons": [_public_reason(reason) for reason in receipt.reasons],
+        "status": receipt.status, "reasons": [public_reason(reason) for reason in receipt.reasons],
         "signal_date": receipt.signal_date.isoformat(),
         "risk_tier": receipt.risk_tier,
     }

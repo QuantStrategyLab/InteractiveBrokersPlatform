@@ -20,6 +20,7 @@ from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_live_factory import _PilotCycle, verified_cycle
 from .v2_pilot_measurement import measure
 from .v2_pilot_rehearsal import PilotCycleReceipt
+from .v2_pilot_trade_evidence import TradeEvidence
 from .v2_pilot_run_lease import PilotStore, _manager, run_with_lease, track_writes
 from .v2_pilot_runtime import PilotRuntime
 from .v2_pilot_signal_state import SignalState, save_signal
@@ -128,18 +129,22 @@ def _register(cycle: _PilotCycle) -> None:
     require(confirmed is not None and not confirmed.init_incomplete)
 
 
-def register(runtime: PilotRuntime) -> PilotCycleReceipt:
+def register(runtime: PilotRuntime, *, call_id: str | None = None) -> PilotCycleReceipt:
     """Register once, or resume the exact approved first-day initialization."""
     day: date = runtime.now().astimezone(_ET).date()
 
+    trade = TradeEvidence.start(runtime, call_id)
+
     def invoke(lease: Lease) -> PilotCycleReceipt:
         try:
-            _register(verified_cycle(runtime, lease, registration=True))
+            _register(verified_cycle(runtime, lease, registration=True, trade=trade))
         except Exception:
-            return PilotCycleReceipt("blocked", (REVIEW,), None, day, runtime.approval_id, "", runtime.risk_tier, "", None)
-        return PilotCycleReceipt("completed", (), None, day, runtime.approval_id, "", runtime.risk_tier, "", None)
+            return PilotCycleReceipt("blocked", (REVIEW,), trade.evidence((REVIEW,), interrupted=True), day,
+                                     runtime.approval_id, "", runtime.risk_tier, "", None)
+        return PilotCycleReceipt("completed", (), trade.evidence(), day, runtime.approval_id, "",
+                                 runtime.risk_tier, "", None)
 
-    return run_with_lease(runtime, day, "register", invoke)
+    return run_with_lease(runtime, day, "register", invoke, trade)
 
 
 def _release_approval(manager: AccountRunLease, approval_json: str, pinned_digest: str) -> tuple[str, str]:

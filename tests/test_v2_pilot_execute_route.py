@@ -34,6 +34,7 @@ from tests.test_v2_paper_execute_route import _env, _group, _target
 from tests.test_v2_pilot_config import ACCOUNT, LIMITS, NOW
 from tests.test_v2_pilot_flex import SECRETS
 from tests.test_v2_pilot_observe_route import AUDIENCE, CLAIMS, HEADERS, REPORTS, check_call
+from tests.test_v2_pilot_per_call import _configure
 from tests.test_v2_pilot_wiring import B, DOCS, LIVE_ACCOUNT, PEER, env, live_env
 
 PAPER = "/v2-pilot-paper"
@@ -347,7 +348,17 @@ def test_pre_submit_halt_and_post_ack_state_timeout(monkeypatch, service, halt):
     payload = check_call(service.blob, response, "execute-" + service.mode, "blocked" if halt else "unknown",
                          mode=service.mode, artifact=service.mode + "/receipts/")
     receipt = json.loads(payload)
+    call = json.loads(service.blob.return_value.upload_from_string.call_args.args[0])
+    evidence = receipt["evidence"]
+    assert receipt["call_id"] == call["call_id"] == evidence["decision"]["decision_id"]
+    assert "accepted" not in receipt
+    assert receipt["submitted"] is (not halt)
+    assert not receipt["broker_terminal"] and not receipt["reconciled"]
     if halt:
+        assert evidence["place_calls"] == evidence["reserved"] == evidence["cancel_calls"] == 0
+        assert evidence["decision"]["attempt_id"] is None
+        assert evidence["alerts"] == ["CENTRAL_HALT"]
+        assert pilot.ns.account_id not in json.dumps(evidence)
         assert response.status_code == 200 and response.json["status"] == receipt["status"] == "blocked"
         assert response.json["reasons"] == ["CENTRAL_HALT"] and not pilot.ib.writes
         assert pilot.ns.account_id in receipt["reasons"][0] and pilot.ns.account_id.encode() not in response.data
@@ -356,8 +367,40 @@ def test_pre_submit_halt_and_post_ack_state_timeout(monkeypatch, service, halt):
         [attempt] = pilot.risk.session.read_state()["attempts"].values()
         assert attempt["certainty"] == "KNOWN_PENDING"
         assert response.status_code == 500 and response.json["error"] == "execute_outcome_unknown"
-        assert response.json["status"] == receipt["status"] == "unknown" and receipt["evidence"] is None
+        assert response.json["status"] == receipt["status"] == "unknown"
+        assert evidence["submitted"] == evidence["place_calls"] == evidence["reserved"] == 1
+        assert evidence["count_states"]["unresolved"] == "unknown"
+        assert evidence["decision"]["attempt_id"] == pilot.ib.writes[0][1].orderRef
         assert response.json["reasons"] == receipt["reasons"] == ["STATE_UNAVAILABLE", "PILOT_RECONCILIATION_REQUIRED"]
+
+
+def test_interrupted_paper_child_lookup_keeps_planning_unknown(monkeypatch, service):
+    monkeypatch.setitem(sys.modules, "ib_insync", ib_insync)
+    pilot = Harness(monkeypatch, paper=True)
+    _configure(pilot, {"QLD": 0.1})
+    exists = pilot.objects.exists
+    interrupted = []
+
+    def check_marker(key):
+        if "requote-limit" in key:
+            interrupted.append(key)
+            raise TimeoutError()
+        return exists(key)
+
+    monkeypatch.setattr(pilot.objects, "exists", check_marker)
+    monkeypatch.setattr(route, "build_pilot_runtime", Mock(return_value=pilot.runtime))
+    service.run.side_effect = run_pilot_rehearsal
+    response = service.client.post(PAPER, headers=HEADERS, json={})
+    assert response.status_code == 500 and response.json["reasons"] == ["PILOT_RECONCILIATION_REQUIRED"]
+    payload = check_call(service.blob, response, "execute-paper", "unknown", artifact="paper/receipts/")
+    evidence = json.loads(payload)["evidence"]
+    assert len(interrupted) == 1 and not pilot.ib.writes
+    assert evidence["planned"] is None and evidence["count_states"]["planned"] == "unknown"
+    assert evidence["place_calls"] == evidence["cancel_calls"] == evidence["reserved"] == 0
+    assert evidence["count_states"]["unresolved"] == "measured_zero"
+    checks = evidence["decision"]["pre_trade"]
+    assert checks["clock_offset_seconds"]["result"] == "passed"
+    assert checks["order_notional_usd"]["result"] == "unknown"
 
 
 def test_public_reason_code_boundaries(monkeypatch, service):

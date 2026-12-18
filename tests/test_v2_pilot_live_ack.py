@@ -72,6 +72,7 @@ def test_broker_confirmation_is_working_in_receipt_and_account_log(live_with, sc
     receipt = live.run()
     assert receipt.status == "completed", receipt.reasons
     assert [o.outcome for o in receipt.evidence.orders] == [status]
+    assert receipt.submitted and receipt.broker_terminal == (status == "Filled") and not receipt.reconciled
     assert _certainty(live) == ("TERMINAL" if status == "Filled" else "KNOWN_PENDING")
     assert len(live.ib.writes) == 1 and not live.ib.script
 
@@ -85,6 +86,7 @@ def test_partial_is_working_in_receipt_and_account_log(live_with, script, status
     receipt = live.run()
     assert receipt.status == "completed", receipt.reasons
     assert [o.outcome for o in receipt.evidence.orders] == [status]
+    assert receipt.submitted and not receipt.broker_terminal and not receipt.reconciled
     assert _certainty(live) == "KNOWN_PENDING"
     assert len(live.runtime._working) == 1 and len(live.ib.writes) == 1
 
@@ -101,6 +103,7 @@ def test_confirmed_cancel_or_reject_keeps_terminal_status_and_stops(live_with, s
     assert receipt.status == "unknown"
     assert receipt.reasons == ("PILOT_BROKER_ORDER_TERMINAL", "PILOT_RECONCILIATION_REQUIRED")
     assert [o.outcome for o in receipt.evidence.orders] == [status]
+    assert receipt.submitted and receipt.broker_terminal and not receipt.reconciled
     assert _certainty(live) == "TERMINAL" and not live.runtime._working
     assert len(live.ib.writes) == 1
     live.run()

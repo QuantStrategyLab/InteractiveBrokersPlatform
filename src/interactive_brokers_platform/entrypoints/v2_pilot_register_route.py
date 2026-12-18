@@ -5,6 +5,7 @@ from datetime import date
 from functools import partial
 from hashlib import sha256
 import os
+from uuid import uuid4
 
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.markets.sessions import resolve_market_session
@@ -59,7 +60,7 @@ def _run(main, deployment, day: date, call: dict):
         )
         if capturing:
             return _capture(runtime, day, deployment.registration_candidates, call)
-        receipt = register(runtime)
+        receipt = register(runtime, call_id=call["call_id"])
         key = _publish(deployment.receipts, asdict(receipt))
         call["artifact"] = ("register-register", deployment.receipts, key)
         return public_summary(receipt), 200
@@ -92,6 +93,6 @@ def register_registration_route(main) -> None:
     if mode is not None:
         @main.app.post("/v2-pilot-register")
         def pilot_register():
-            received_at, call = _utc_now(), {}
+            received_at, call = _utc_now(), {"call_id": uuid4().hex}
             response = handle_bound_request(main, mode, "register", _enabled_mode, partial(_registration, call=call))
             return finish_call(main, received_at, response, call)

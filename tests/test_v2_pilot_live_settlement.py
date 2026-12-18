@@ -64,12 +64,22 @@ def test_terminal_receipt_requires_matching_execution_identity(live, conflict, r
         del live.objects[next(key for key in live.objects if key.endswith("/pilot_ack.json"))]
     receipt = live.run()
     state = live.risk.read_state()
+    _assert_terminal_settlement(receipt, state, conflict, item)
+
+
+def _assert_terminal_settlement(receipt, state, conflict, item):
+    assert receipt.evidence
+    assert receipt.reconciled == (conflict is None)
     if conflict:
         assert receipt.status == "blocked" and "PILOT_RECONCILIATION_REQUIRED" in receipt.reasons
         assert state.review_required and state.pending == (item,)
     else:
         assert receipt.status == "completed" and not state.review_required and not state.pending
         assert {f.execution_id for f in state.fills} == {"fill-0", "fill-1"}
+
+        [settled] = receipt.evidence.settlements
+        assert settled.attempt_id == item.attempt_id and settled.status == "Filled"
+        assert float(settled.filled_quantity) == 2
 
 
 def test_ack_working_partial_then_filled(live):
@@ -322,7 +332,12 @@ def test_unreadable_cap_preserves_failure_receipt(live, monkeypatch, rejected):
     receipt = live.run()
     assert receipt.status == ("blocked" if rejected else "unknown")
     assert receipt.reasons[0] == ("STATE_CONFLICT" if rejected else "PILOT_RECONCILIATION_REQUIRED")
-    assert "STATE_UNAVAILABLE" in receipt.reasons and receipt.evidence is None
+    assert "STATE_UNAVAILABLE" in receipt.reasons and receipt.evidence is not None
+    assert receipt.evidence.place_calls == receipt.evidence.submitted == int(not rejected)
+    assert receipt.evidence.reserved == 1 and receipt.evidence.rejected == (1 if rejected else None)
+    assert receipt.evidence.count_states["rejected"] == ("measured" if rejected else "unknown")
+    assert receipt.evidence.count_states["unresolved"] == "unknown"
+    assert receipt.evidence.decision.attempt_id in live.risk.session.read_state()["attempts"]
     assert len(live.ib.writes) == (0 if rejected else 1)
     [attempt] = live.risk.session.read_state()["attempts"].values()
     assert attempt["certainty"] == ("TERMINAL" if rejected else "UNKNOWN")
