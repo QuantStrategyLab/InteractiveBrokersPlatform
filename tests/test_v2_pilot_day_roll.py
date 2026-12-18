@@ -338,6 +338,7 @@ def test_loss_at_1555_only_daily_recovers_at_1000_before_1005_buy(monkeypatch, l
     if lock == "review":
         pilot.risk.record_observation_gap()
     prior = pilot.risk.read_state()
+    assert prior.daily_latched_at is not None
     assert prior.daily_latched_at.replace(microsecond=0) == afternoon
     assert bool(prior.max_loss_latched_at) == (lock == "cumulative")
     assert prior.review_required == (lock == "review")
@@ -356,7 +357,8 @@ def test_loss_at_1555_only_daily_recovers_at_1000_before_1005_buy(monkeypatch, l
         assert json.loads(pilot.objects[pilot.runtime.lease_state])["state"] == "released"
         assert result.reasons == (REVIEW,) and state == prior and _saved(pilot)[1] == 1
         return
-    assert result.status == "completed" and result.evidence.close_proofs[0][0] == DAY
+    assert result.status == "completed" and result.evidence is not None
+    assert result.evidence.close_proofs[0][0] == DAY
     assert state.trade_date == NEXT and not state.daily_latched_at and not state.daily_latched_on
     assert not state.pending and not state.review_required
     later = morning + timedelta(minutes=5)

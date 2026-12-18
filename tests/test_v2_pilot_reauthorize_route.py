@@ -354,6 +354,7 @@ def test_owner_recovers_before_publishing_each_verified_day(monkeypatch, service
     assert state.approval_id == "approval-b" and state.max_daily_loss_usd == 18
     assert not state.max_loss_latched_at and not state.daily_latched_at and not state.review_required
     saved, version = load(ns.baseline_state)
+    assert saved is not None
     assert saved.baseline.trade_date == state.trade_date == start.date() and not saved.staged
     assert version == 1 + 2 * len(closes) and PilotStore(ns.signal_state).load()[1] == 1 + len(closes)
     assert state.initial_nav_usd == service.before.initial_nav_usd and state.review_version > 0
@@ -470,7 +471,8 @@ def test_owner_holds_lease_through_final_publication(monkeypatch, service, locke
     assert locked().json["status"] == "blocked"
     state = _parse(service.store.load()[0])
     assert state.approval_id == "approval-b" and state.trade_date == morning.date()
-    assert load(service.deployment.namespace.baseline_state)[0].staged
+    staged = load(service.deployment.namespace.baseline_state)[0]
+    assert staged is not None and staged.staged
     holder = service.pilot.objects[service.deployment.lease_state]
     assert json.loads(holder)["state"] == "held"
     assert locked().json["reasons"] == ["PILOT_RUN_LEASE_UNAVAILABLE"]
