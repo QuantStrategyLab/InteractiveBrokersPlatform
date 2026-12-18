@@ -99,6 +99,10 @@ def _permit(text: str) -> tuple[int, bool]:
 _STOPS: dict[str, tuple[int, int, bool, datetime]] = {}
 
 
+class PaperPermitDisabled(PilotControlRejected):
+    """Confirmed stop for Owner recovery, with the ordinary PAPER refusal code."""
+
+
 def paper_permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Callable[[], PilotControlPermit]:
     if d.mode != "paper":
         raise PilotWiringError("paper_permit_mode")
@@ -121,11 +125,13 @@ def paper_permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Call
                 elif (revision, enabled) != prior[1:3]:
                     raise PilotControlRejected()
                 if not enabled:
-                    raise PilotControlRejected()
+                    raise PaperPermitDisabled()
                 return PilotControlPermit(
                     "ibkr", d.binding.account_key, d.target_id, d.binding.strategy_id, d.risk_tier,
                     generation, revision, revision, as_of, _STOPS[uri][3],
                 )
+        except PaperPermitDisabled:
+            raise
         except Exception:
             raise PilotControlRejected() from None
 

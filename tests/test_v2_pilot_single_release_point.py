@@ -47,7 +47,7 @@ def test_day_recovery_cannot_supply_reservation_release_ids():
     assert len(proof.args) == 3
     assert {k.arg for k in proof.keywords} == {
         "previous_close_nav_usd", "day_opened_on", "day_opened_at", "gap_reconciled",
-        "previous_review_version", "previous_stop_sequence", "reviewed_at",
+        "previous_review_version", "previous_stop_sequence", "reviewed_at", "daily_loss_recovery",
     }
 
 

@@ -320,3 +320,63 @@ def test_commissions_and_realized_offset_come_from_close_not_current_nav(monkeyp
     assert new.cash_usd == Decimal("899.50") and new.realized_offset_usd == Decimal("-0.50")
     assert new.day_start_nav_usd == pilot.risk.read_state().day_start_nav_usd == Decimal("999.50")
     assert len(pilot.ib.writes) == 1
+
+
+@pytest.mark.parametrize("lock", ["daily", "cumulative", "review"])
+def test_loss_at_1555_only_daily_recovers_at_1000_before_1005_buy(monkeypatch, lock):
+    from tests.test_v2_pre_submit_guard import _clear_marker, _healthy_observations
+
+    pilot = _harness(monkeypatch, smoke_complete=True)
+    pilot.runtime = replace(pilot.runtime, max_observation_gap=timedelta(minutes=10))
+    afternoon = NOW.replace(hour=20, minute=55)
+    _next(pilot, pilot.runtime.read_flex(), afternoon)
+    pilot.initialize()
+    loss = 10 if lock == "cumulative" else 5
+    pilot.ib.values["NetLiquidation"].value = str(1000 - loss)
+    pilot.ib.values["UnrealizedPnL"].value = str(-loss)
+    assert pilot.run().status == "blocked"
+    if lock == "review":
+        pilot.risk.record_observation_gap()
+    prior = pilot.risk.read_state()
+    assert prior.daily_latched_at is not None
+    assert prior.daily_latched_at.replace(microsecond=0) == afternoon
+    assert bool(prior.max_loss_latched_at) == (lock == "cumulative")
+    assert prior.review_required == (lock == "review")
+    pilot.ib.values["NetLiquidation"].value = "1000"
+    pilot.ib.values["UnrealizedPnL"].value = "0"
+    morning = NOW + timedelta(days=1)
+    _next(pilot, start=morning)
+    permit = pilot.control.copy()
+    with monkeypatch.context() as patch:
+        patch.setattr(PilotReservationGuard, "reserve_order", reserve := Mock(side_effect=AssertionError))
+        result = pilot.run()
+        reserve.assert_not_called()
+    assert not pilot.ib.writes and not pilot.ib.cancels and pilot.control == permit
+    state = pilot.risk.read_state()
+    if lock != "daily":
+        assert json.loads(pilot.objects[pilot.runtime.lease_state])["state"] == "released"
+        assert result.reasons == (REVIEW,) and state == prior and _saved(pilot)[1] == 1
+        return
+    assert result.status == "completed" and result.evidence is not None
+    assert result.evidence.close_proofs[0][0] == DAY
+    assert state.trade_date == NEXT and not state.daily_latched_at and not state.daily_latched_on
+    assert not state.pending and not state.review_required
+    later = morning + timedelta(minutes=5)
+    _next(pilot, start=later)
+    pilot.heartbeats = _healthy_observations(later)
+    pilot.halt = _clear_marker(later)
+    receipt = pilot.run()
+    assert receipt.status == "completed", receipt.reasons
+    assert [order.action for _, order in pilot.ib.writes] == ["BUY"]
+
+
+@pytest.mark.parametrize("latched_on", [DAY, NEXT, NEXT + timedelta(days=1)])
+def test_only_the_stored_days_lock_can_enter_day_recovery(monkeypatch, latched_on):
+    state = replace(_pilot(monkeypatch).risk.read_state(), daily_latched_at=NOW, daily_latched_on=latched_on)
+    with pytest.raises(ValueError, match=REVIEW):
+        roll._unencumbered(state, NEXT)
+    if latched_on == DAY:
+        roll._unencumbered(state, NEXT, rolling=True)
+    else:
+        with pytest.raises(ValueError, match=REVIEW):
+            roll._unencumbered(state, NEXT, rolling=True)
