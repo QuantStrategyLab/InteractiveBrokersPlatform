@@ -7,25 +7,31 @@ import json
 from unittest.mock import Mock
 
 import pytest
+from ib_insync import Position, Stock
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, _parse
 from quant_platform_kit.common.runtime_control_client import PilotControlRejected
 from quant_platform_kit.risk.pilot_live_cap import _parse_state, parse_pilot_cap_record
 
+from interactive_brokers_platform.application import v2_pilot_day_roll as roll
 from interactive_brokers_platform.application import v2_pilot_live_factory as factory
+from interactive_brokers_platform.application import v2_pilot_status as status
+from interactive_brokers_platform.application.v2_pilot_baseline import load
 from interactive_brokers_platform.application.v2_pilot_run_lease import PilotStore, _manager
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, REAUTHORIZATION
 from interactive_brokers_platform.entrypoints import v2_pilot_reauthorize_route as route
 from interactive_brokers_platform.entrypoints import v2_pilot_register_route as registration
 from tests.test_v2_pilot_config import NOW
+from tests.test_v2_pilot_day_roll import _next, _report
 from tests.test_v2_pilot_execute_route import _settings
 from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, check_call
 from tests.test_v2_pilot_register_route import OPS_CLAIMS, _capture_and_pin, service as service
-from tests.test_v2_pilot_renewal import CAP_NAME, pin_successor
+from tests.test_v2_pilot_renewal import CAP_NAME, LIMITS_NAME, pin_successor
 
 PATH = "/v2-pilot-reauthorize"
 FLAG = PREFIX + "REAUTHORIZE_ENABLED"
 PIN = PREFIX + "REAUTHORIZATION_SHA256"
 AFTER = NOW + timedelta(seconds=1)
+LATCH = NOW.replace(hour=20, minute=55)
 
 
 @pytest.mark.parametrize("mode", ["paper", "live"])
@@ -87,21 +93,41 @@ def test_preflight_required(monkeypatch, service, fault):
     service.connect.assert_not_called()
 
 
+def _stop(monkeypatch, service):
+    if service.deployment.mode == "paper":
+        monkeypatch.setattr(status, "_STOPS", {})
+        service.permit = PilotStore(service.deployment.namespace.stop_object)
+        text = json.dumps(dict(schema_version="pilot-paper-permit.v1", enabled=False, stop_revision=1))
+        assert service.permit.compare_and_set(text, 0)
+    else:
+        service.control = Mock(side_effect=PilotControlRejected("PILOT_STOP_ACTIVE"))
+        monkeypatch.setattr(factory, "require_pilot_runtime_control", service.control)
+
+
 @pytest.fixture
-def locked(monkeypatch, service):
+def locked(request, monkeypatch, service):
     post = _enable(monkeypatch, service)
     monkeypatch.setenv(FLAG, "false")
+    latched, shares = getattr(request, "param", (NOW, 0))
+    if shares:
+        ib = service.pilot.ib
+        ib.positions = [Position(service.pilot.ns.account_id, Stock("QLD", "SMART", "USD"), shares, 50)]
+        for tag in ("TotalCashValue", "SettledCash"):
+            ib.values[tag].value = str(1000 - 50 * shares)
     _capture_and_pin(monkeypatch, service)
     assert service.post().json["status"] == "completed"
     service.blob.reset_mock()
     store = PilotStore(service.deployment.namespace.capital_state)
     raw, version = store.load()
     initial = _parse(raw)
-    guard = replace(_parse_state(initial.guard), latched_at=NOW)
-    before = replace(initial, guard=guard.dump(), daily_latched_at=NOW, daily_latched_on=NOW.date())
+    signed = AFTER if latched == NOW else latched + timedelta(minutes=10)
+    guard = replace(_parse_state(initial.guard), latched_at=latched)
+    before = replace(initial, guard=guard.dump(), daily_latched_at=latched, daily_latched_on=latched.date(),
+                     watermark=latched)
     assert store.compare_and_set(before._dump(), version)
     service.store, service.before = store, before
-    service.archive = pin_successor(monkeypatch, service, signed=AFTER, approval_id="approval-b", max_daily_loss_usd="18")
+    _stop(monkeypatch, service)
+    service.archive = pin_successor(monkeypatch, service, signed=signed, approval_id="approval-b", max_daily_loss_usd="18")
     successor = parse_pilot_cap_record(service.docs[CAP_NAME].decode())
     proof = dict(schema_version=REAUTHORIZATION, approval_id="approval-b",
                  cap_record_digest=successor.digest, max_loss_reapproval="owner")
@@ -196,3 +222,168 @@ def test_refusal_preserves_locks(monkeypatch, service, locked, fault):
     result = locked()
     assert result.json["status"] == "blocked" and result.json["reasons"]
     assert _parse(service.store.load()[0]) == service.before
+
+
+def _morning(monkeypatch, service, closes=(1000,), **report):
+    pilot = service.pilot
+    start = NOW + timedelta(days=len(closes))
+    _next(pilot, _report(pilot, closes=closes, **report), start)
+    monkeypatch.setattr(route, "_utc_now", pilot.runtime.now)
+    return start
+
+
+@pytest.mark.parametrize("locked", [(LATCH, 0)], indirect=True)
+@pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
+@pytest.mark.parametrize("closes", [(1000,), (1000, 1000)])
+def test_owner_recovers_before_publishing_each_verified_day(monkeypatch, service, locked, closes):
+    start = _morning(monkeypatch, service, closes)
+    ns = service.deployment.namespace
+    permit = service.permit.load() if service.deployment.mode == "paper" else None
+    recover = PilotReservationGuard.recover
+    proofs = []
+
+    def verify(guard, *, facts, recovery):
+        assert json.loads(service.pilot.objects[service.deployment.lease_state])["state"] == "held"
+        guard.session.require_writer_authority()
+        assert not recovery.unsubmitted_reservation_ids
+        assert facts.loss.observed_at >= start
+        before = guard.read_state()
+        if recovery.predecessor_json:
+            assert before.max_loss_latched_at == LATCH and not proofs
+            assert load(ns.baseline_state)[1] == 1 and PilotStore(ns.signal_state).load()[1] == 1
+        else:
+            assert before.max_loss_latched_at is None
+            assert recovery.daily_loss_recovery == "next-day-review"
+        proofs.append(recovery)
+        return recover(guard, facts=facts, recovery=recovery)
+
+    monkeypatch.setattr(PilotReservationGuard, "recover", verify)
+    response = locked()
+    assert response.json["status"] == "completed" and not response.json["reasons"], response.json
+    state = _parse(service.store.load()[0])
+    assert json.loads(service.pilot.objects[service.deployment.lease_state])["state"] == "released"
+    assert len(proofs) == 1 + len(closes)
+    assert state.approval_id == "approval-b" and state.max_daily_loss_usd == 18
+    assert not state.max_loss_latched_at and not state.daily_latched_at and not state.review_required
+    saved, version = load(ns.baseline_state)
+    assert saved.baseline.trade_date == state.trade_date == start.date() and not saved.staged
+    assert version == 1 + 2 * len(closes) and PilotStore(ns.signal_state).load()[1] == 1 + len(closes)
+    assert state.initial_nav_usd == service.before.initial_nav_usd and state.review_version > 0
+    assert not state.pending and not service.pilot.ib.writes
+    if permit:
+        assert service.permit.load() == permit
+    else:
+        service.control.assert_called_once()
+
+
+@pytest.mark.parametrize("locked", [(LATCH, 0)], indirect=True)
+@pytest.mark.parametrize("fault", ["evidence", "loss", "daily", "close", "enabled", "unreadable", "quotes", "closed"])
+def test_overnight_refusals_keep_both_locks_and_old_book(monkeypatch, service, locked, fault):
+    _morning(monkeypatch, service, closes=(1020,) if fault == "daily" else (1000,),
+             cash="999" if fault == "close" else "1000")
+    if fault == "evidence":
+        del service.docs[REAUTHORIZATION]
+    elif fault == "loss":
+        service.pilot.ib.values["NetLiquidation"].value = "940"
+        service.pilot.ib.values["UnrealizedPnL"].value = "-60"
+    elif fault == "daily":
+        service.pilot.ib.values["UnrealizedPnL"].value = "-20"
+    elif fault in ("enabled", "unreadable"):
+        text = json.dumps(dict(schema_version="pilot-paper-permit.v1", enabled=True, stop_revision=2))
+        assert service.permit.compare_and_set(text if fault == "enabled" else "{}", 1)
+    elif fault == "quotes":
+        service.pilot.quote = replace(service.pilot.quote, event_time=NOW)
+    elif fault == "closed":
+        monkeypatch.setattr(route, "_utc_now", lambda: NOW.replace(hour=22))
+    permit = service.permit.load()
+    monkeypatch.setattr(PilotReservationGuard, "recover", recover := Mock(side_effect=AssertionError))
+    response = locked()
+    assert response.json["status"] == ("skipped" if fault == "closed" else "blocked")
+    recover.assert_not_called()
+    assert _parse(service.store.load()[0]) == service.before and service.permit.load() == permit
+    ns = service.deployment.namespace
+    assert load(ns.baseline_state)[1] == PilotStore(ns.signal_state).load()[1] == 1
+
+
+def test_successor_signed_before_lock_cannot_publish_a_new_day(monkeypatch, service, locked):
+    _morning(monkeypatch, service)
+    state = service.before
+    guard = replace(_parse_state(state.guard), latched_at=LATCH)
+    locked_state = replace(state, guard=guard.dump(), watermark=LATCH)
+    assert service.store.compare_and_set(locked_state._dump(), service.store.load()[1])
+    result = locked()
+    assert result.json["status"] == "blocked"
+    after = _parse(service.store.load()[0])
+    assert after.max_loss_latched_at == LATCH and after.daily_latched_at == state.daily_latched_at
+    assert after.approval_id == state.approval_id and after.trade_date == state.trade_date
+    ns = service.deployment.namespace
+    assert load(ns.baseline_state)[1] == PilotStore(ns.signal_state).load()[1] == 1
+
+
+def _pin_limits(monkeypatch, service, data):
+    service.docs[LIMITS_NAME] = data
+    monkeypatch.setenv(PREFIX + "LIMITS_SHA256", sha256(data).hexdigest())
+
+
+@pytest.mark.parametrize("locked", [(LATCH, 5)], indirect=True)
+@pytest.mark.parametrize("raised_limit", [False, True])
+def test_rebound_cannot_replace_the_current_day_loss_during_reauthorization(monkeypatch, service, locked, raised_limit):
+    pilot = service.pilot
+    original = service.docs[LIMITS_NAME]
+    if raised_limit:
+        higher = json.loads(original) | {"max_daily_loss_usd": "25"}
+        _pin_limits(monkeypatch, service, json.dumps(higher).encode())
+    morning = _morning(monkeypatch, service, shares=5, cash="750")
+    pilot.quote = replace(pilot.quote, bid=45.99, ask=46, trade_price=46)
+    pilot.ib.values["NetLiquidation"].value = "980"
+    pilot.ib.values["UnrealizedPnL"].value = "-20"
+    permit = service.permit.load()
+    seen = []
+    evaluate = PilotReservationGuard._evaluate_loss
+
+    def observe(guard, facts, now, *args, **kwargs):
+        result = evaluate(guard, facts, now, *args, **kwargs)
+        seen.append(result[0].reasons)
+        return result
+
+    monkeypatch.setattr(PilotReservationGuard, "_evaluate_loss", observe)
+    assert locked().json["status"] == "blocked"
+    if raised_limit:
+        assert seen[0] == () and service.before.max_daily_loss_usd == 20
+        _pin_limits(monkeypatch, service, original)
+    else:
+        assert seen == [("PILOT_DAILY_LOSS_LATCHED",)]
+        assert _parse(service.store.load()[0]) == service.before
+    state = _parse(service.store.load()[0])
+    assert state.max_loss_latched_at == state.daily_latched_at == LATCH
+    holder = pilot.objects[service.deployment.lease_state]
+    assert json.loads(holder)["state"] == "held"
+    _next(pilot, pilot.runtime.read_flex(), morning + timedelta(minutes=5))
+    pilot.quote = replace(pilot.quote, bid=49.99, ask=50, trade_price=50)
+    pilot.ib.values["NetLiquidation"].value = "1000"
+    pilot.ib.values["UnrealizedPnL"].value = "0"
+    assert locked().json["status"] == "blocked"
+    assert pilot.objects[service.deployment.lease_state] == holder
+    assert _parse(service.store.load()[0]) == state and service.permit.load() == permit
+
+
+@pytest.mark.parametrize("locked", [(LATCH, 0)], indirect=True)
+@pytest.mark.parametrize("closes", [(1000,), (1000, 1000)])
+def test_owner_holds_lease_through_final_publication(monkeypatch, service, locked, closes):
+    morning = _morning(monkeypatch, service, closes)
+    publish = roll.roll_signal
+
+    def interrupt(uri, registration, tier, candidate, *args, **kwargs):
+        if candidate.trade_date == morning.date():
+            raise TimeoutError
+        return publish(uri, registration, tier, candidate, *args, **kwargs)
+
+    monkeypatch.setattr(roll, "roll_signal", interrupt)
+    assert locked().json["status"] == "blocked"
+    state = _parse(service.store.load()[0])
+    assert state.approval_id == "approval-b" and state.trade_date == morning.date()
+    assert load(service.deployment.namespace.baseline_state)[0].staged
+    holder = service.pilot.objects[service.deployment.lease_state]
+    assert json.loads(holder)["state"] == "held"
+    assert locked().json["reasons"] == ["PILOT_RUN_LEASE_UNAVAILABLE"]
+    assert service.pilot.objects[service.deployment.lease_state] == holder

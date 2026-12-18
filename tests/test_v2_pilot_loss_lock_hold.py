@@ -231,8 +231,9 @@ def test_unconfirmed_review_after_placement_preserves_unknown(monkeypatch):
     assert len(p.ib.writes) == len(p.risk.read_state().pending) == 1
 
 
+@pytest.mark.parametrize("same_day", [False, True])
 @pytest.mark.parametrize("folded", [False, True])
-def test_old_unprocessed_observation_stops_before_day_recovery(monkeypatch, folded):
+def test_old_unprocessed_observation_stops_before_day_recovery(monkeypatch, folded, same_day):
     p = _registered(monkeypatch)
     raw, version = _cap(p)
     state = _parse(raw)
@@ -242,8 +243,9 @@ def test_old_unprocessed_observation_stops_before_day_recovery(monkeypatch, fold
         state = replace(state, pending_observations=(Observation("original", SIGNAL),))
     assert GcsPilotCapStateStore(p.ns.capital_state).compare_and_set(state._dump(), version)
     before = _cap(p), _saved(p)
-    assert _run(p, 0).reasons == (REVIEW,)
-    _assert_held(p, 300)
+    seconds = (START - OPEN).total_seconds() + 300 if same_day else 0
+    assert _run(p, seconds).reasons == (REVIEW,)
+    _assert_held(p, seconds + 300)
     assert before == (_cap(p), _saved(p))
 
 
@@ -352,7 +354,7 @@ def test_first_roll_with_diverging_close_keeps_lease_before_staging(monkeypatch,
     samples = []
     checks = []
 
-    def interrupt(r, config, guard, m, saved, version, candidate, facts, journal):
+    def interrupt(r, config, guard, m, saved, version, candidate, facts, journal, **kwargs):
         read = guard.read_state
 
         def delayed_read():
@@ -369,7 +371,7 @@ def test_first_roll_with_diverging_close_keeps_lease_before_staging(monkeypatch,
 
         sample = replace(m, market=replace(m.market, recheck=recheck))
         with patch.object(guard, "read_state", delayed_read):
-            return step(r, config, guard, sample, saved, version, candidate, facts, journal)
+            return step(r, config, guard, sample, saved, version, candidate, facts, journal, **kwargs)
 
     with patch.object(roll, "_step", interrupt):
         assert _run(p, 0, diverging_close=True).reasons == (REVIEW,)
