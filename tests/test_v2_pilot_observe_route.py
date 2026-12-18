@@ -201,6 +201,7 @@ def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inpu
         return
     assert reader.call_count == 2
     assert result.status_code == 200 and result.json["status"] == "observed", result.json
+    assert result.json["book"]["working_orders"] == result.json["book"]["pending_reservations"] == 0
     assert [c.args for c in bucket.call_args_list] == [(B[5:-1],)] * 2
     assert json.loads(check_call(blob, result, "observe", "completed", artifact="reports/")) == result.json
     stream.check_cleanup()
@@ -217,6 +218,8 @@ def test_provisional_activity_preserves_public_reason(monkeypatch, authorized, i
     result = client.post(PATH, json={}, headers=HEADERS)
     assert result.status_code == 200 and result.json["status"] == "blocked"
     assert result.json["reasons"] == ["ACTIVITY_NOT_FINAL_" + section]
+    for field in ("working_orders", "pilot_working_orders", "pending_reservations"):
+        assert result.json["book"][field] is None and result.json["book"][field + "_reason"] == "NOT_READ"
     blob = storage.return_value.bucket.return_value.blob
     assert json.loads(check_call(blob, result, "observe", "blocked", artifact="reports/")) == result.json
 

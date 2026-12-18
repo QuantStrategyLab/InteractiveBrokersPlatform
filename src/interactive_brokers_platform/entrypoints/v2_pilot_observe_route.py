@@ -9,7 +9,7 @@ from flask import request
 from quant_platform_kit.ibkr.connection import connect_ib
 
 from .v2_pilot_execute_route import finish_call
-from .v2_pilot_observe import run_pilot_observe
+from .v2_pilot_observe import blocked_report, run_pilot_observe
 from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_registration import pending_renewal, register
@@ -39,7 +39,7 @@ def _observe(main, deployment):
             )
             receipt = register(renewal, renewal_only=True)
             if receipt.status != "completed":
-                return {"status": "blocked", "reasons": list(receipt.reasons), "roll": None, "plan": None}
+                return blocked_report(list(receipt.reasons))
         return run_pilot_observe(runtime)
     finally:
         ib.disconnect()
@@ -63,7 +63,7 @@ def handle_observe(main):
         key = _publish(deployment.observe_reports, report)
     except PilotWiringError as exc:
         if exc.reason in {"fuse_binding_mismatch", "lease_binding_mismatch", "namespace_overlap", "legacy_namespace_overlap"}:
-            return {"status": "blocked", "reasons": [exc.reason], "roll": None, "plan": None}, 503
+            return blocked_report([exc.reason]), 503
         return {"error": "observe_read_or_publish_failed"}, 503
     except Exception:
         return {"error": "observe_read_or_publish_failed"}, 503

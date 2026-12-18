@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import Mock
 
@@ -31,7 +32,7 @@ from interactive_brokers_platform.entrypoints.v2_pilot_observe import run_pilot_
 from tests.pilot_live_support import Harness, initial_signal
 from tests.test_v2_pilot_config import ACCOUNT, NOW
 from tests.test_v2_pilot_day_roll import _next, _pilot, _report
-from tests.test_v2_pilot_facts import fill
+from tests.test_v2_pilot_facts import fill, trade
 from tests.test_v2_pilot_flex import ROW, SECRETS, _session, _xml
 from tests.test_v2_pilot_plan import LIMITS
 from tests.test_v2_pilot_quotes import BID, BOOK, LAST, TRADE, TYPES, _attach_streams
@@ -126,6 +127,11 @@ def test_observe_cannot_write_and_projects_once(monkeypatch, roll):
     writes.assert_not_called()
     assert before == p.objects and not p.ib.writes
     assert report["status"] == "observed", report
+    assert report["book"] == dict(
+        working_orders=0, working_orders_reason=None,
+        pilot_working_orders=0, pilot_working_orders_reason=None,
+        pending_reservations=0, pending_reservations_reason=None,
+    )
     gap = report["coverage"]["flex_gap"]
     assert gap["passed"] and gap["rows"] == 0
     assert report["coverage"]["gateway"]["passed"]
@@ -140,6 +146,68 @@ def test_observe_cannot_write_and_projects_once(monkeypatch, roll):
     assert evidence["sampled_at"] == evidence["last_callback_at"] and evidence["trade_time"]
     assert ACCOUNT not in json.dumps(report) and "synthetic-private" not in json.dumps(report)
     stream.check_cleanup()
+
+
+def test_working_orders_count_account_and_matched_subset_before_refusal(monkeypatch):
+    runtime, p, stream = _runtime(monkeypatch)
+    p.ib.active = [trade("BUY"), trade("SELL")]
+    p.ib.cached = [p.ib.active[0]]
+    orders = Mock(wraps=p.ib.reqAllOpenOrders)
+    monkeypatch.setattr(p.ib, "reqAllOpenOrders", orders)
+    keys = Mock(return_value={(21, 1, 7): "private-pilot-key"})
+    journal = Mock(wraps=runtime.read_journal)
+    report = run_pilot_observe(replace(runtime, read_order_keys=keys, read_journal=journal))
+    assert report["status"] == "blocked" and report["reasons"] == ["PILOT_FACTS_INCOMPLETE"]
+    assert report["roll"] is report["plan"] is None
+    assert report["book"] == dict(
+        working_orders=2, working_orders_reason=None,
+        pilot_working_orders=1, pilot_working_orders_reason=None,
+        pending_reservations=None, pending_reservations_reason="NOT_READ",
+    )
+    assert orders.call_count == 2 and not p.ib.writes
+    keys.assert_called_once_with()
+    journal.assert_not_called()
+    stream.check_cleanup()
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_pending_count_comes_from_guard_state(monkeypatch, failed):
+    runtime, p, stream = _runtime(monkeypatch)
+    # An unsettled reservation lives in the guard state even when the journal lists none.
+    state = Mock(return_value=SimpleNamespace(pending=("cancelled-unsettled", "working")))
+    if failed:
+        state.side_effect = TimeoutError(ACCOUNT)
+    report = run_pilot_observe(replace(runtime, read_cap=state))
+    state.assert_called_once_with()
+    assert report["status"] == "blocked" and report["reasons"] == ["PILOT_ROLL_PREVIEW_FAILED"]
+    assert report["roll"] is report["plan"] is None
+    assert report["book"] == dict(
+        working_orders=0, working_orders_reason=None,
+        pilot_working_orders=0, pilot_working_orders_reason=None,
+        pending_reservations=None if failed else 2,
+        pending_reservations_reason="PILOT_STATE_UNAVAILABLE" if failed else None,
+    )
+    assert ACCOUNT not in json.dumps(report) and not p.ib.writes
+    stream.check_cleanup()
+
+
+@pytest.mark.parametrize("failure", ["keys", "first", "confirmation"])
+def test_failed_book_sources_never_report_zero(monkeypatch, failure):
+    runtime, p, _ = _runtime(monkeypatch)
+    error = TimeoutError(ACCOUNT)
+    if failure == "keys":
+        runtime = replace(runtime, read_order_keys=Mock(side_effect=error))
+    else:
+        orders = Mock(side_effect=[error] if failure == "first" else [[], error])
+        monkeypatch.setattr(p.ib, "reqAllOpenOrders", orders)
+    report = run_pilot_observe(runtime)
+    assert report["book"] == dict(
+        working_orders=None, working_orders_reason="NOT_READ" if failure == "keys" else "BROKER_BOOK_UNAVAILABLE",
+        pilot_working_orders=None,
+        pilot_working_orders_reason="PILOT_ORDER_KEYS_UNAVAILABLE" if failure == "keys" else "BROKER_BOOK_UNAVAILABLE",
+        pending_reservations=None, pending_reservations_reason="NOT_READ",
+    )
+    assert report["status"] == "blocked" and ACCOUNT not in json.dumps(report) and not p.ib.writes
 
 
 @pytest.mark.parametrize("missing,xml,reason", [
@@ -225,6 +293,11 @@ def test_missing_baseline_keeps_evidence_without_bootstrap(monkeypatch):
     result = run_pilot_observe(replace(runtime, read_baseline=lambda: None))
     assert result["coverage"]["flex_gap"]["passed"] and result["coverage"]["gateway"]["passed"]
     assert result["reasons"] == ["PILOT_BASELINE_MISSING"]
+    assert result["book"] == dict(
+        working_orders=0, working_orders_reason=None,
+        pilot_working_orders=None, pilot_working_orders_reason="NOT_READ",
+        pending_reservations=None, pending_reservations_reason="NOT_READ",
+    )
     assert result["roll"] is None and result["plan"] is None and not p.ib.writes
     stream.check_cleanup()
 

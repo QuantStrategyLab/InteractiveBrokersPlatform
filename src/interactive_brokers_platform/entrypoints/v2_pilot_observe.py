@@ -10,13 +10,49 @@ from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
 
 from ..application.v2_pilot_baseline import BaselineState, require
 from ..application.v2_pilot_coverage import TradeConfirmation, check_coverage
-from ..application.v2_pilot_facts import _ET
+from ..application.v2_pilot_facts import OrderKeys, _ET
 from ..application.v2_pilot_flex import FlexEvidenceError
 from ..application.v2_pilot_measurement import Measurement, activity_window, stable_book
 from ..application.v2_pilot_observe import ObserveRuntime, preview_plan, preview_roll
 from ..application.v2_pilot_quotes import QuoteEvidence
 from ..application.v2_pilot_signal_state import SignalError
 from ..application.ibkr_flex_source import FlexReport
+
+
+def blocked_report(reasons: list[str]) -> dict[str, Any]:
+    return dict(
+        status="blocked", reasons=reasons, roll=None, plan=None,
+        book=dict(
+            working_orders=None, working_orders_reason="NOT_READ",
+            pilot_working_orders=None, pilot_working_orders_reason="NOT_READ",
+            pending_reservations=None, pending_reservations_reason="NOT_READ",
+        ),
+    )
+
+
+def _working_counts(counts: dict[str, Any], orders: dict, keys: OrderKeys | None) -> None:
+    # A stable book with working orders still blocks the roll preview.
+    counts.update(working_orders=len(orders), working_orders_reason=None)
+    if keys is not None:
+        matched = len(orders.keys() & set(keys.values()))
+        counts.update(pilot_working_orders=matched, pilot_working_orders_reason=None)
+
+
+def _read_keys(r: ObserveRuntime, counts: dict[str, Any], reason: str) -> OrderKeys:
+    counts["pilot_working_orders_reason"] = reason
+    keys = r.read_order_keys()
+    counts["pilot_working_orders_reason"] = "NOT_READ"
+    return keys
+
+
+def _read_book(r: ObserveRuntime, counts: dict[str, Any], keys: OrderKeys | None, args: tuple) -> tuple:
+    counts["working_orders_reason"] = "BROKER_BOOK_UNAVAILABLE"
+    if keys is not None:
+        counts["pilot_working_orders_reason"] = "BROKER_BOOK_UNAVAILABLE"
+    book, values, stable = r.read_account(*args)
+    if stable:
+        _working_counts(counts, book[1], keys)
+    return book, values, stable
 
 
 @dataclass(frozen=True)
@@ -70,10 +106,11 @@ def _measure(
     evidence = QuoteEvidence()
     sampled = {}
     gateway = result["coverage"]["gateway"]
+    counts = result["book"]
     reason = "PILOT_ORDER_KEYS_UNAVAILABLE"
     try:
         old = saved.baseline if saved else None
-        keys = r.read_order_keys() if old and coverage else {}
+        keys = _read_keys(r, counts, reason) if old and coverage else None
         reason = "PILOT_QUOTE_UNAVAILABLE"
         with r.open_market(evidence) as market:
             sampled = market.quotes
@@ -86,7 +123,7 @@ def _measure(
             cutoff = coverage.sessions[coverage.through][1]
             now = r.now()
             gateway.update(reason=reason, end=now.isoformat())
-            book, values, stable = r.read_account(old, now, market, keys, cutoff)
+            book, values, stable = _read_book(r, counts, keys, (old, now, market, keys or {}, cutoff))
             positions, executions = stable_book(book, values, stable)
             if any(row[3] >= cutoff for row in executions.values()):
                 gateway["reason"] = "EXECUTION_SINCE_CUTOFF"
@@ -117,10 +154,10 @@ def run_pilot_observe(runtime: ObserveRuntime) -> dict[str, Any]:
         raise TypeError("readonly_paper_required")
     now = runtime.now()
     day = now.astimezone(_ET).date()
-    report: dict[str, Any] = dict(
-        target_id=runtime.config.limits.target_id, observed_at=now.isoformat(), status="blocked",
+    report = blocked_report([])
+    report.update(
+        target_id=runtime.config.limits.target_id, observed_at=now.isoformat(),
         coverage=dict(flex_gap=dict(passed=False), gateway=dict(passed=False, reason="NOT_CHECKED")),
-        roll=None, plan=None, reasons=[],
     )
     try:
         saved = runtime.read_baseline()
@@ -135,7 +172,7 @@ def run_pilot_observe(runtime: ObserveRuntime) -> dict[str, Any]:
         return report
     reason = "PILOT_ROLL_PREVIEW_FAILED"
     try:
-        candidates, snapshot, signal = preview_roll(runtime, saved, measurement)
+        candidates, snapshot, signal = preview_roll(runtime, saved, measurement, report["book"])
         report["roll"] = dict(
             from_date=saved.baseline.trade_date.isoformat(),
             sessions=[dict(trade_date=b.trade_date.isoformat(), flex_through=b.flex_through.isoformat(),

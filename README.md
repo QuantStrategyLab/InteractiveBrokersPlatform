@@ -168,6 +168,8 @@ Requests that publish no artifact leave no call receipt. This includes session s
 
 A successful request returns the same JSON report it creates in protected storage. Check `status` and `reasons` even on HTTP 200. A blocked observation can still contain useful coverage and quote evidence. HTTP 409 indicates a busy strategy lock. HTTP 503 indicates a configuration, read or publication failure.
 
+For the QIO emergency stop check (`docs/pilot-emergency-stop.md`), verify that a fresh report shows both `book.working_orders` (all working orders on the account) and `book.pending_reservations` (pending pilot journal reservations) equal to zero. `book.pilot_working_orders` counts only the orders matched to pilot attempts. A skipped or failed read leaves the affected count `null` with a fixed code in its corresponding `_reason` field. A missing or `null` count cannot confirm zero.
+
 #### Owner setup checklist
 
 1. Bind the private Cloud Run service `pilot-paper` to one physical PAPER cash account and its matching Gateway mode, port and client ID. Set maximum instances to **1**. Use `IBKR_V2_PILOT_SERVICE_NAME=pilot-paper` and the isolated account, peer, state, writer, lease and FUSE settings above. Keep execution switches off and LIVE credentials unmounted.
