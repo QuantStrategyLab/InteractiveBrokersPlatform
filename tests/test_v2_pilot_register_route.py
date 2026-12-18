@@ -1,4 +1,4 @@
-"""Offline first-session Scheduler calls with real approvals, leases and state."""
+"""Offline first-session ops calls with real approvals, leases and state."""
 
 from dataclasses import replace
 from hashlib import sha256
@@ -33,6 +33,7 @@ from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, REPORTS, check_ca
 from tests.test_v2_pilot_wiring import B, DOCS, _lease
 from tests.test_v2_pre_submit_guard import _FakeGcsBucket
 
+OPS_CLAIMS = CLAIMS | {"sub": "ops"}
 PATH = "/v2-pilot-register"
 FLAG = PREFIX + "REGISTER_ENABLED"
 CANDIDATES = PREFIX + "REGISTRATION_CANDIDATES"
@@ -99,7 +100,7 @@ def service(request, monkeypatch, strategy_module_factory):
     monkeypatch.setattr(pilot.ib, "disconnect", Mock(), raising=False)
     connect = Mock(return_value=pilot.ib)
     monkeypatch.setattr(route, "connect_ib", connect)
-    verifier, storage = Mock(return_value=CLAIMS), Mock()
+    verifier, storage = Mock(return_value=OPS_CLAIMS), Mock()
     monkeypatch.setattr(auth.id_token, "verify_oauth2_token", verifier)
     monkeypatch.setattr(auth.storage, "Client", storage)
     signals = Mock(side_effect=AssertionError)
@@ -125,7 +126,7 @@ def test_oidc_empty_body_mode_and_lock_precede_storage(monkeypatch, service):
     assert client.post(PATH, json={}).status_code == 403
     service.verifier.return_value = CLAIMS | {"sub": "other"}
     assert service.post().status_code == 403
-    service.verifier.return_value = CLAIMS
+    service.verifier.return_value = OPS_CLAIMS
     for body in ({"step": "register"}, {"digest": "a" * 64}, [], None):
         assert client.post(PATH, headers=HEADERS, json=body).status_code == 400
     assert client.post(PATH + "?mode=live", headers=HEADERS, json={}).status_code == 400
@@ -258,6 +259,7 @@ def test_owner_sequence_with_execution_off(monkeypatch, service, close, regime):
     assert receipt["evidence"]["place_calls"] == receipt["evidence"]["cancel_calls"] == 0
     service.blob.reset_mock()
     assert receipt["status"] == "completed" and receipt["approval_id"] == LIMITS["approval_id"]
+    assert service.connect.call_args.kwargs["readonly"] is True
     _check_registered_state(service, initial, digest)
     _check_repeat_registration(service)
     service.prices.assert_called_once_with("SPY", service.days[0], service.days[-1], "<test>")

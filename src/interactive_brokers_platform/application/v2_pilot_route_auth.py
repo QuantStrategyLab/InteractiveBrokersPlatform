@@ -1,4 +1,4 @@
-"""Shared Scheduler authentication and create-only pilot report storage."""
+"""Route-specific pilot authentication and create-only pilot report storage."""
 
 from datetime import date
 import json
@@ -13,7 +13,7 @@ from google.oauth2 import id_token
 
 from .v2_paper_execute_route import PAPER_PORTS
 from .v2_pilot_rehearsal import PilotCycleReceipt, public_reason
-from .v2_pilot_wiring_config import PREFIX, PilotDeployment
+from .v2_pilot_wiring_config import PREFIX, PilotDeployment, PilotWiringError, caller_subjects
 
 
 def paper_service_bound(main) -> bool:
@@ -47,8 +47,20 @@ def account_bound(main, mode: str, deployment: PilotDeployment) -> bool:
 
 
 def authenticate_scheduler() -> bool:
+    return _authenticate(ops=False)
+
+
+def authenticate_ops() -> bool:
+    return _authenticate(ops=True)
+
+
+def _authenticate(*, ops: bool) -> bool:
     audience = os.getenv(PREFIX + "OIDC_AUDIENCE")
-    subjects = {s.strip() for s in os.getenv(PREFIX + "CALLER_SUBJECTS", "").split(",") if s.strip()}
+    try:
+        scheduler, operations = caller_subjects(os.environ)
+    except PilotWiringError:
+        return False
+    subjects = operations if ops else scheduler
     header = request.headers.get("Authorization", "")
     if not audience or audience != audience.strip() or not subjects or not header.startswith("Bearer "):
         return False
@@ -61,7 +73,8 @@ def authenticate_scheduler() -> bool:
 
 
 def handle_bound_request(main, mode: str, operation: str, enabled_mode, run):
-    if not authenticate_scheduler():
+    authenticate = authenticate_scheduler if operation == "execute" else authenticate_ops
+    if not authenticate():
         return {"error": f"{operation}_unauthorized"}, 403
     if request.args or request.get_json(silent=True) != {}:
         return {"error": f"{operation}_empty_object_required"}, 400

@@ -53,7 +53,7 @@ def _settings(mode):
         IB_ACCOUNT_GROUP_CONFIG_JSON=_group(ACCOUNT if paper else LIVE_ACCOUNT, mode),
     )
     return base | (env() if paper else live_env()) | SECRETS | {
-        PREFIX + "OIDC_AUDIENCE": AUDIENCE, PREFIX + "CALLER_SUBJECTS": "scheduler",
+        PREFIX + "OIDC_AUDIENCE": AUDIENCE, PREFIX + "CALLER_SUBJECTS": "scheduler", PREFIX + "OPS_SUBJECTS": "ops",
         PREFIX + "REGISTRATION_SHA256": "c"*64, PREFIX + "RECEIPTS": B + mode + "/receipts/",
         PREFIX + mode.upper() + "_ENABLED": "true",
     }

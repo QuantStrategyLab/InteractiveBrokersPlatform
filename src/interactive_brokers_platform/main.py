@@ -206,7 +206,9 @@ if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME") or SERVICE_NAME in ("pilot-paper
 
 if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
     from interactive_brokers_platform.application.v2_pilot_fuse import handle_pilot_fuse
+    from interactive_brokers_platform.application.v2_pilot_wiring_config import caller_subjects
 
+    caller_subjects(os.environ)
     app.post("/v2-pilot-fuse")(handle_pilot_fuse)
 
 __all__ = [
@@ -406,10 +408,12 @@ if os.environ.get("IBKR_V2_PILOT_SERVICE_NAME"):
     from interactive_brokers_platform.entrypoints.v2_pilot_execute_route import register_execute_route
     from interactive_brokers_platform.entrypoints.v2_pilot_reauthorize_route import register_reauthorize_route
     from interactive_brokers_platform.entrypoints.v2_pilot_register_route import register_registration_route
+    from interactive_brokers_platform.entrypoints.v2_pilot_status_route import register_status_route
 
     register_execute_route(sys.modules[__name__])
     register_reauthorize_route(sys.modules[__name__])
     register_registration_route(sys.modules[__name__])
+    register_status_route(sys.modules[__name__])
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import re
 from typing import Any
 
@@ -19,6 +19,10 @@ from .order_settlement import SettlementStore
 from .v2_pilot_facts import OrderKeys, _ET
 from .v2_pilot_order_evidence import _identity
 from .v2_pilot_wiring_config import PilotDeployment
+
+
+class PilotAttemptUnresolved(Exception):
+    """Status cannot attribute a possible submission without an ACK or observation."""
 
 
 def _check(valid: bool) -> None:
@@ -116,6 +120,12 @@ def _link(store: SettlementStore, attempt: dict, record: dict) -> _Link | None:
     return link
 
 
+def _check_skipped_receipt(record: dict, status_day: date) -> None:
+    # The pre-place reader skips both confirmed non-submissions and pending receipts without an ACK.
+    if record["submitted"] and datetime.fromisoformat(record["submitted_at"]).astimezone(_ET).date() == status_day:
+        raise PilotAttemptUnresolved
+
+
 def _supplement(ib: Any, account: str, links: dict[str, _Link], now: datetime) -> None:
     """Only independent broker responses with an exact orderRef may supply missing IDs."""
     start = datetime.combine(now.astimezone(_ET).date() - timedelta(days=1), time(20), _ET)
@@ -157,6 +167,7 @@ def _index(links: list[_Link]) -> OrderKeys:
 
 def order_readers(
     deployment: PilotDeployment, ib: Any, now: Callable[[], datetime],
+    *, status_day: date | None = None,
 ) -> tuple[Callable[[], OrderKeys], Callable[[], dict[str, Any]]]:
     ns, profile = deployment.namespace, deployment.binding.strategy_id
     markers = _ReceiptMarkers(local_dir=None, cloud_prefix_uri=ns.execution_marker)
@@ -178,9 +189,14 @@ def order_readers(
             seen.add(aid)
             if link := _link(store, attempts[aid], record):
                 links.append(link)
+            elif status_day is not None:
+                _check_skipped_receipt(record, status_day)
         for aid in attempts.keys() - seen:
             attempt = attempts[aid]
             _check(attempt["profile"] == profile and not (attempt["observation"] or {}).get("broker_order_id"))
+            if status_day is not None and attempt["observation"] is None:
+                # Without the pending receipt we cannot establish the submission date.
+                raise PilotAttemptUnresolved
         missing = {link.attempt_id: link for link in links if not (link.perm and link.number)}
         if missing:
             _supplement(ib, ns.account_id, missing, now())
@@ -194,5 +210,6 @@ def order_readers(
 
 def order_key_reader(
     deployment: PilotDeployment, ib: Any, now: Callable[[], datetime],
+    *, status_day: date | None = None,
 ) -> Callable[[], OrderKeys]:
-    return order_readers(deployment, ib, now)[0]
+    return order_readers(deployment, ib, now, status_day=status_day)[0]

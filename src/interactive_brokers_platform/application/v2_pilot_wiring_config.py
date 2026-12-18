@@ -25,6 +25,7 @@ from .v2_pilot_rehearsal import PilotNamespace
 
 PREFIX = "IBKR_V2_PILOT_"
 _ROUTE_ENV = frozenset(PREFIX + suffix for suffix in (
+    "STATUS_ENABLED", "OPS_SUBJECTS",
     "REAUTHORIZE_ENABLED", "REAUTHORIZATION_SHA256",
     "REGISTER_ENABLED", "REGISTRATION_CANDIDATES",
     "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS", "RECEIPTS",
@@ -241,7 +242,8 @@ def _output_prefixes(env: Mapping[str, str], mode: str) -> dict[str, str]:
         prefixes["candidates"] = _output_prefix(env, "REGISTRATION_CANDIDATES")
     execute = env.get(PREFIX + mode.upper() + "_ENABLED") == "true"
     reauthorize = env.get(PREFIX + "REAUTHORIZE_ENABLED") == "true"
-    if execute or reauthorize or (registration and pinned) or PREFIX + "RECEIPTS" in env:
+    status = env.get(PREFIX + "STATUS_ENABLED") == "true"
+    if status or execute or reauthorize or (registration and pinned) or PREFIX + "RECEIPTS" in env:
         prefixes["receipts"] = _output_prefix(env, "RECEIPTS")
     return prefixes
 
@@ -256,12 +258,31 @@ def _approval_pins(env: Mapping[str, str]) -> dict[str, str]:
     return pins
 
 
+def caller_subjects(env: Mapping[str, str]) -> tuple[set[str], set[str]]:
+    required = any(env.get(PREFIX + route + "_ENABLED") == "true"
+                   for route in ("STATUS", "REGISTER", "REAUTHORIZE"))
+
+    def parse(suffix: str) -> set[str]:
+        if not required and PREFIX + suffix not in env:
+            return set()
+        entries = _read(env, suffix, None).split(",")
+        if any(not _ID.fullmatch(value) for value in entries):
+            raise PilotWiringError("malformed", PREFIX + suffix)
+        return set(entries)
+
+    scheduler, ops = parse("CALLER_SUBJECTS"), parse("OPS_SUBJECTS")
+    if scheduler & ops:
+        raise PilotWiringError("caller_subjects_overlap")
+    return scheduler, ops
+
+
 def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment:
     """Parse the whole wiring configuration or raise ``PilotWiringError``."""
     env = os.environ if environ is None else environ
     unexpected = sorted(name for name in env if name.startswith(PREFIX) and name not in ENV_NAMES | _ROUTE_ENV)
     if unexpected:
         raise PilotWiringError("unexpected_variable", unexpected[0])
+    caller_subjects(env)
     raw = {name: _read(env, suffix, pattern) for name, suffix, pattern in _FIELDS}
     raw.update(_approval_pins(env))
     mode = SERVICE_MODES.get(raw["service_name"])

@@ -1,0 +1,254 @@
+"""Read the bound pilot account without an execution runtime or writer lease."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import localcontext
+import os
+import re
+from urllib import error, request
+
+from google.cloud import storage
+from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
+from quant_platform_kit.common import runtime_control_client as control
+from quant_platform_kit.common._account_run_lease import _validate_record
+from quant_platform_kit.common._pilot_loss_basis import _LossBasis
+from quant_platform_kit.common._pilot_loss_lock import _DAILY, _unknown
+from quant_platform_kit.common.execution_state import submission_binding_digest
+from quant_platform_kit.common.jsonio import strict_json_loads
+from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, _parse
+from quant_platform_kit.ibkr.connection import connect_ib
+from quant_platform_kit.risk.pilot_execution_limits import _CONTEXT
+from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED, parse_pilot_cap_record
+
+from .broker_reconciliation import load_read_only_open_trades
+from .v2_paper_execute_route import _utc_now
+from .v2_pilot_facts import _ET
+from .v2_pilot_order_keys import PilotAttemptUnresolved, order_key_reader, order_readers
+from .v2_pilot_status import _permit
+from .v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object
+from .v2_pilot_wiring_config import PilotDeployment
+
+
+def _sample(fields, names, reason, read, *, sampled_at=None):
+    sampled_at = sampled_at or _utc_now().isoformat()
+    try:
+        values = read()
+    except Exception:
+        values = {}
+    for name in names:
+        value = values.get(name)
+        fields[name] = dict(value=value, reason=reason if value is None else None, sampled_at=sampled_at)
+
+
+def _pilot_count(d: PilotDeployment, ib, orders, sampled_at: datetime) -> tuple[int | None, str | None]:
+    try:
+        # Freeze the book before the identity reader can refresh IB's mutable Trade objects.
+        identities = [(order.permId, order.clientId, order.orderId) for order in orders]
+        keys = order_key_reader(d, ib, _utc_now, status_day=sampled_at.astimezone(_ET).date())()
+        return sum(identity in keys for identity in identities), None
+    except PilotAttemptUnresolved:
+        return None, "PILOT_ATTEMPT_UNRESOLVED"
+    except Exception:
+        return None, "PILOT_ORDER_KEYS_UNAVAILABLE"
+
+
+def _read_book(fields, main, d: PilotDeployment) -> None:
+    sampled_at = None
+    try:
+        session = connect_broker(
+            connect_ib, host=main.get_ib_host(), port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
+            timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=True,
+        )
+        wiring = PilotWiring(d, broker_session=session)
+        ib = wiring.broker()
+        try:
+            wiring.read_identity()
+            sampled_at = _utc_now()
+            orders = [trade.order for trade in load_read_only_open_trades(ib)]
+            if any(order.account != d.namespace.account_id for order in orders):
+                raise ValueError
+            count = len(orders)
+            matched, reason = _pilot_count(d, ib, orders, sampled_at)
+        finally:
+            ib.disconnect()
+    except Exception:
+        count = matched = None
+        reason = "BROKER_BOOK_UNAVAILABLE"
+    stamp = (sampled_at or _utc_now()).isoformat()
+    fields["working_orders"] = dict(value=count, reason=reason if count is None else None, sampled_at=stamp)
+    fields["pilot_working_orders"] = dict(value=matched, reason=reason, sampled_at=stamp)
+
+
+def _guard(d: PilotDeployment, root: str):
+    text, generation = GcsPilotCapStateStore(d.namespace.capital_state).load()
+    with localcontext(_CONTEXT):
+        state = _parse(text)
+    if state.account_root != root or state.account_key != d.binding.account_key:
+        raise ValueError
+    return state, generation
+
+
+def _attempt_counts(state, journal: dict) -> tuple[int, int]:
+    attempts = journal["attempts"]
+    unknown = {key for key, item in attempts.items() if item["certainty"] == "UNKNOWN"}
+    unknown.update(_unknown(state, journal))
+    unresolved = {key for key, item in attempts.items() if item["certainty"] != "TERMINAL"}
+    unresolved.update(item.attempt_id for item in state.pending if item.attempt_id)
+    return len(unknown), len(unresolved)
+
+
+def _loss_locks(state, journal, stops) -> tuple[bool, bool]:
+    # A failed guard write can leave loss evidence only in the journal.
+    daily = state.daily_latched_at is not None
+    cumulative = state.max_loss_latched_at is not None
+    for sequence, _, day, day_stop, total_stop, losses in stops:
+        _, raw = journal.get("pilot_stop_evidence", {}).get(sequence, (False, None))
+        if raw and day == state.trade_date:
+            basis = _LossBasis(**raw)
+            if basis.start != state.day_start_nav_usd or basis.first_day is not state.first_day:
+                day_stop = False
+            with localcontext(_CONTEXT):
+                losses = basis.measure(state.initial_nav_usd, state.day_start_nav_usd, state.first_day)
+        breaches = PilotReservationGuard._accepted_breaches(state, losses)
+        daily = daily or day_stop or _DAILY in breaches
+        cumulative = cumulative or total_stop or MAX_LOSS_REACHED in breaches
+    return daily, cumulative
+
+
+def _risk(state, journal: dict) -> dict:
+    if state.stop_sequence > journal["generation"]:
+        raise ValueError
+    stops = [row for row in journal.get("pilot_stops", ()) if row[0] > state.stop_sequence]
+    daily, cumulative = _loss_locks(state, journal, stops)
+    unknown, unresolved = _attempt_counts(state, journal)
+    return dict(
+        daily_locked=daily, cumulative_locked=cumulative,
+        review_required=any((state.review_required, state.init_incomplete, state.pending_observations,
+                             state.blocked_days, stops, unknown, journal["circuit_breaker_open"])),
+        unknown_attempts=unknown, unresolved_attempts=unresolved,
+    )
+
+
+def _read_risk(fields, d: PilotDeployment, root: str) -> None:
+    state = journal = None
+
+    def guard():
+        nonlocal state
+        state, generation = _guard(d, root)
+        return dict(pending_reservations=len(state.pending), guard_generation=generation)
+
+    def ledger():
+        nonlocal journal
+        _, read = order_readers(d, None, _utc_now)
+        journal = read()
+        return dict(journal_head=journal["head_sha256"])
+
+    _sample(fields, ("pending_reservations", "guard_generation"), "PILOT_STATE_UNAVAILABLE", guard)
+    _sample(fields, ("journal_head",), "PILOT_JOURNAL_UNAVAILABLE", ledger)
+    names = ("daily_locked", "cumulative_locked", "review_required", "unknown_attempts", "unresolved_attempts")
+    _sample(fields, names, "PILOT_RISK_UNAVAILABLE", lambda: _risk(state, journal) if state and journal else {},
+            sampled_at=fields["pending_reservations"]["sampled_at"])
+
+
+def _lease(d: PilotDeployment, root: str) -> dict:
+    text, generation = GcsPilotCapStateStore(d.lease_state).load()
+    if text is None:
+        return {"lease": {"state": "free"}}
+    record = strict_json_loads(text)
+    _validate_record(record, root)
+    if record["state"] == "held":
+        return {"lease": {"state": "held", "holder_generation": generation}}
+    return {"lease": {"state": "free"}}
+
+
+def _live_stop(d: PilotDeployment) -> dict:
+    # The execution permit API discards the revision on a confirmed 409 stop.
+    query = dict(pilot="1", platform="ibkr", account=d.binding.account_key, target_id=d.target_id)
+    req = control._pilot_request(os.environ, query)
+    client = request.build_opener(control._NoRedirect())
+    try:
+        response = client.open(req, timeout=control.DEFAULT_TIMEOUT_SECONDS)
+    except error.HTTPError as exc:
+        response = exc
+    with response:
+        if response.status == 409:
+            data = strict_json_loads(response.read(65536).decode("utf-8"))
+            if data["ok"] is False and data["error"] == "pilot_stop_active" and control._confirmed_stop(data):
+                return dict(halted=True, stop_revision=data["stop_revision"])
+            raise ValueError
+        data = control._pilot_response(response, req.full_url)
+    ctrl = data["control"]
+    if (data["schema_version"] != "qsl.pilot_runtime_control.v1" or data["ok"] is not True
+            or any(data[k] != query[k] for k in ("platform", "account", "target_id"))
+            or type(ctrl["halted"]) is not bool or not control._valid_revision(ctrl["stop_revision"])):
+        raise ValueError
+    return dict(halted=ctrl["halted"], stop_revision=ctrl["stop_revision"])
+
+
+def _stop(d: PilotDeployment) -> dict:
+    if d.mode == "live":
+        return {"stop": _live_stop(d)}
+    text, generation = GcsPilotCapStateStore(d.namespace.stop_object).load()
+    if text is None:
+        raise ValueError
+    revision, enabled = _permit(text)
+    return {"stop": dict(enabled=enabled, stop_revision=revision, generation=generation)}
+
+
+def _expiry(d: PilotDeployment) -> dict:
+    cap = parse_pilot_cap_record(PilotWiring(d, read_gcs_object).read_document("pilot-live-cap.v1"))
+    if cap.binding != d.binding:
+        raise ValueError
+    return {"valid_until": cap.valid_until.isoformat()}
+
+
+def _latest_day(d: PilotDeployment) -> tuple[str, list]:
+    # A UUID has no time ordering. Compare received_at across all calls on the latest ET day.
+    client = storage.Client()
+    day, candidates = "", []
+    for source in ("receipts", "observe_reports", "registration_candidates"):
+        prefix = getattr(d, source)
+        if not prefix:
+            continue
+        bucket, _, path = prefix.removeprefix("gs://").partition("/")
+        for blob in client.list_blobs(bucket, prefix=path + "calls/"):
+            key = blob.name.removeprefix(path)
+            match = re.fullmatch(r"calls/([0-9]{4}-[0-9]{2}-[0-9]{2})/([0-9a-f]{32})[.]json", key)
+            if not match:
+                raise ValueError
+            if match[1] > day:
+                day, candidates = match[1], []
+            if match[1] == day:
+                candidates.append((blob, source, key, match[2]))
+    return day, candidates
+
+
+def _latest_call(d: PilotDeployment) -> dict:
+    day, candidates = _latest_day(d)
+    latest = None
+    result = {}
+    for blob, source, key, call_id in candidates:
+        receipt = strict_json_loads(blob.download_as_bytes().decode("utf-8"))
+        received = datetime.fromisoformat(receipt["received_at"])
+        if (receipt["schema_version"] != "pilot-call-receipt.v1" or receipt["call_id"] != call_id
+                or receipt["service"] != d.service_name or received.utcoffset() is None
+                or received.astimezone(_ET).date().isoformat() != day):
+            raise ValueError
+        if latest is None or received > latest:
+            latest = received
+            result["latest_call"] = dict(prefix=source, key=key, received_at=received.isoformat())
+    return result
+
+
+def read_status(main, d: PilotDeployment) -> dict:
+    fields: dict = {}
+    root = "v1/" + submission_binding_digest({"broker": "ibkr", "account_id": d.namespace.account_id})
+    _read_book(fields, main, d)
+    _read_risk(fields, d, root)
+    _sample(fields, ("lease",), "LEASE_UNAVAILABLE", lambda: _lease(d, root))
+    _sample(fields, ("stop",), "STOP_UNAVAILABLE", lambda: _stop(d))
+    _sample(fields, ("approval_digests",), "PINS_UNAVAILABLE", lambda: {"approval_digests": dict(d.document_digests)})
+    _sample(fields, ("valid_until",), "APPROVAL_UNAVAILABLE", lambda: _expiry(d))
+    _sample(fields, ("latest_call",), "CALL_RECEIPT_UNAVAILABLE", lambda: _latest_call(d))
+    return fields

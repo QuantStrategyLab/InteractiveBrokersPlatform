@@ -19,7 +19,7 @@ from interactive_brokers_platform.entrypoints import v2_pilot_register_route as 
 from tests.test_v2_pilot_config import NOW
 from tests.test_v2_pilot_execute_route import _settings
 from tests.test_v2_pilot_observe_route import CLAIMS, HEADERS, check_call
-from tests.test_v2_pilot_register_route import _capture_and_pin, service as service
+from tests.test_v2_pilot_register_route import OPS_CLAIMS, _capture_and_pin, service as service
 from tests.test_v2_pilot_renewal import CAP_NAME, pin_successor
 
 PATH = "/v2-pilot-reauthorize"
@@ -54,7 +54,7 @@ def test_auth_body_service_and_lock_before_io(monkeypatch, service):
     assert client.post(PATH, json={}).status_code == 403
     service.verifier.return_value = CLAIMS | {"sub": "other"}
     assert post().status_code == 403
-    service.verifier.return_value = CLAIMS
+    service.verifier.return_value = OPS_CLAIMS
     for body in ({"approval_id": "other"}, [], None):
         assert client.post(PATH, headers=HEADERS, json=body).status_code == 400
     assert client.post(PATH + "?mode=live", headers=HEADERS, json={}).status_code == 400
