@@ -1,4 +1,4 @@
-"""Synthetic ops callers with isolated books, guard, journal and snapshot publication."""
+"""Synthetic status readers with isolated books, guard, journal and snapshot publication."""
 
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -32,6 +32,7 @@ from tests.test_v2_pilot_wiring import B, DOCS, env
 
 PATH = "/v2-pilot-status"
 FLAG = PREFIX + "STATUS_ENABLED"
+STATUS_CLAIMS = CLAIMS | {"sub": "reader"}
 LATER = NOW + timedelta(days=10)
 RISK = ("daily_locked", "cumulative_locked", "review_required", "unknown_attempts", "unresolved_attempts")
 
@@ -43,39 +44,64 @@ def test_disjoint_route_matrix(strategy_module_factory, monkeypatch, mode):
         settings[PREFIX + "OBSERVE_ENABLED"] = "true"
     settings[PREFIX + "CALLER_SUBJECTS"] = "first,scheduler"
     settings[PREFIX + "OPS_SUBJECTS"] = "second,ops"
+    settings[PREFIX + "STATUS_SUBJECTS"] = "third,reader"
     main = strategy_module_factory(**settings)
     client = main.app.test_client()
     verify = Mock()
     monkeypatch.setattr(auth.id_token, "verify_oauth2_token", verify)
     scheduler = [mode, "fuse"] + (["observe"] if mode == "paper" else [])
-    for routes, claims in ((scheduler, OPS_CLAIMS), (["register", "reauthorize", "status"], CLAIMS)):
+    operations = ["register", "reauthorize"]
+    for claims, forbidden in (
+        (CLAIMS, operations + ["status"]),
+        (OPS_CLAIMS, scheduler + ["status"]),
+        (STATUS_CLAIMS, scheduler + operations),
+    ):
         verify.return_value = claims
-        for name in routes:
-            assert client.post("/v2-pilot-" + name, headers=HEADERS, json={}).status_code == 403
-    verify.return_value = OPS_CLAIMS
+        for name in forbidden:
+            response = client.post("/v2-pilot-" + name, headers=HEADERS, json={})
+            assert response.status_code == 403, (claims["sub"], name)
+    verify.return_value = STATUS_CLAIMS
     with main.STRATEGY_RUN_LOCK:
         assert client.post(PATH, headers=HEADERS, json={}).status_code == 409
 
 
 @pytest.mark.parametrize("op", ["STATUS", "REGISTER", "REAUTHORIZE"])
 @pytest.mark.parametrize("setting", ["OPS_SUBJECTS", "CALLER_SUBJECTS"])
-@pytest.mark.parametrize("bad", [None, "", " ", "a,,b", "a, b", "a,", "a,shared"])
+@pytest.mark.parametrize("bad", [None, "", " ", "a,,b", "a, b", "a,"])
 def test_strict_subject_lists(op, setting, bad):
-    values = dict(OPS_SUBJECTS="ops,shared", CALLER_SUBJECTS="scheduler,shared")
+    values = dict(OPS_SUBJECTS="ops", CALLER_SUBJECTS="scheduler", STATUS_SUBJECTS="reader")
     values[setting] = bad
-    with pytest.raises(PilotWiringError, match="missing|blank|malformed|caller_subjects_overlap"):
+    with pytest.raises(PilotWiringError, match=f"(missing|blank|malformed):{PREFIX}{setting}"):
         load_deployment(env(**values, **{op + "_ENABLED": "true"}, REGISTRATION_SHA256="c" * 64,
                             REAUTHORIZATION_SHA256="b" * 64, RECEIPTS=B + "out/"))
 
 
-def test_overlap_refused_even_with_ops_disabled(strategy_module_factory):
+@pytest.mark.parametrize("mode", ["paper", "live"])
+@pytest.mark.parametrize("bad", [None, "", " ", "a,,b", "a, b", "a,", "a,*"])
+def test_status_requires_valid_readers_at_startup(strategy_module_factory, mode, bad):
+    settings = _settings(mode) | {FLAG: "true", PREFIX + "STATUS_SUBJECTS": bad}
+    with pytest.raises(PilotWiringError, match=f"(missing|blank|malformed):{PREFIX}STATUS_SUBJECTS"):
+        strategy_module_factory(**settings)
+
+
+@pytest.mark.parametrize("left,right", [
+    ("CALLER_SUBJECTS", "OPS_SUBJECTS"),
+    ("CALLER_SUBJECTS", "STATUS_SUBJECTS"),
+    ("OPS_SUBJECTS", "STATUS_SUBJECTS"),
+])
+def test_overlap_refused_even_with_ops_and_status_disabled(strategy_module_factory, left, right):
+    values = {left: "a,shared", right: "shared,b"}
     with pytest.raises(PilotWiringError, match="caller_subjects_overlap"):
-        strategy_module_factory(**(_settings("paper") | {PREFIX + "OPS_SUBJECTS": "scheduler"}))
+        load_deployment(env(**values))
+    settings = _settings("paper") | {PREFIX + key: value for key, value in values.items()}
+    with pytest.raises(PilotWiringError, match="caller_subjects_overlap"):
+        strategy_module_factory(**settings)
 
 
 def test_receipts_required_in_status_only_service():
     with pytest.raises(PilotWiringError, match="missing:IBKR_V2_PILOT_RECEIPTS"):
-        load_deployment(env(STATUS_ENABLED="true", OPS_SUBJECTS="ops", CALLER_SUBJECTS="scheduler"))
+        load_deployment(env(STATUS_ENABLED="true", STATUS_SUBJECTS="reader",
+                            OPS_SUBJECTS="ops", CALLER_SUBJECTS="scheduler"))
 
 
 def _receipt(mode, digit, at):
@@ -91,7 +117,9 @@ def _receipt(mode, digit, at):
 
 def _service(monkeypatch, pilot):
     mode, ns = pilot.ns.gateway_session, pilot.ns
-    settings = _settings(mode) | {FLAG: "true", PREFIX + mode.upper() + "_ENABLED": "false"}
+    settings = _settings(mode) | {
+        FLAG: "true", PREFIX + "STATUS_SUBJECTS": "reader", PREFIX + mode.upper() + "_ENABLED": "false",
+    }
     for key in ("APPROVAL_PREFIX", "FUSE_URI", "HALT_MARKER_URI", "RECEIPTS", "STOP_OBJECT"):
         settings[PREFIX + key] = settings[PREFIX + key].replace(B + mode + "/", B + "protected/")
     for key in ("account_id", "execution_marker", "capital_state", "baseline_state", "signal_state"):
@@ -115,7 +143,7 @@ def _service(monkeypatch, pilot):
     ib.disconnect = Mock()
     connect = Mock(return_value=ib)
     monkeypatch.setattr(ops, "connect_ib", connect)
-    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", Mock(return_value=OPS_CLAIMS))
+    monkeypatch.setattr(auth.id_token, "verify_oauth2_token", Mock(return_value=STATUS_CLAIMS))
     monkeypatch.setattr(ops, "_utc_now", lambda: LATER)
     monkeypatch.setattr(route, "_utc_now", lambda: LATER)
     read = Mock(return_value=DOCS["pilot-live-cap.v1"])

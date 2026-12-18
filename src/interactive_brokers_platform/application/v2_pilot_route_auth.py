@@ -47,20 +47,16 @@ def account_bound(main, mode: str, deployment: PilotDeployment) -> bool:
 
 
 def authenticate_scheduler() -> bool:
-    return _authenticate(ops=False)
+    return _authenticate("execute")
 
 
-def authenticate_ops() -> bool:
-    return _authenticate(ops=True)
-
-
-def _authenticate(*, ops: bool) -> bool:
+def _authenticate(operation: str) -> bool:
     audience = os.getenv(PREFIX + "OIDC_AUDIENCE")
     try:
-        scheduler, operations = caller_subjects(os.environ)
+        scheduler, ops, status = caller_subjects(os.environ)
     except PilotWiringError:
         return False
-    subjects = operations if ops else scheduler
+    subjects = {"execute": scheduler, "register": ops, "reauthorize": ops, "status": status}.get(operation)
     header = request.headers.get("Authorization", "")
     if not audience or audience != audience.strip() or not subjects or not header.startswith("Bearer "):
         return False
@@ -73,8 +69,7 @@ def _authenticate(*, ops: bool) -> bool:
 
 
 def handle_bound_request(main, mode: str, operation: str, enabled_mode, run):
-    authenticate = authenticate_scheduler if operation == "execute" else authenticate_ops
-    if not authenticate():
+    if not _authenticate(operation):
         return {"error": f"{operation}_unauthorized"}, 403
     if request.args or request.get_json(silent=True) != {}:
         return {"error": f"{operation}_empty_object_required"}, 400
