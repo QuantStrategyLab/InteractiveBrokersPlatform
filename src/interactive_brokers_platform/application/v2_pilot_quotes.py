@@ -99,7 +99,19 @@ class _Capture:
         self.types: dict[int, int] = {}
         self.book: tuple[datetime, Decimal, Decimal] | None = None
         self.trade: tuple[datetime, Decimal] | None = None
+        self.tbt_closed = False
         self.invalid = False
+
+    def _check_closed_quote(self, fields: tuple[Any, ...]) -> None:
+        tick, price, *_ = fields
+        if tick not in (1, 2):
+            return
+        if self.book is None:
+            raise ValueError
+        live_px = exact_decimal(price, "quote")
+        expected = self.book[1] if tick == 1 else self.book[2]
+        if live_px <= 0 or live_px != expected:
+            raise ValueError
 
     def _record(self, method: str, req_id: int, fields: tuple[Any, ...]) -> None:
         if type(req_id) is not int:
@@ -185,12 +197,18 @@ def _intercept(
         if capture is None:
             original(req_id, *fields)
             return
-        # reqMktData also emits ordinary price and size ticks. They have no
-        # broker timestamp and the SDK has no Ticker for these raw requests.
-        if method in ("priceSizeTick", "tickSize"):
+        # reqMktData also emits ordinary price and size ticks. Ignore tickSize
+        # and active-stream priceSizeTick; after a batch closes its tick-by-tick
+        # stream, priceSizeTick detects any live bid/ask change fail-closed.
+        if method == "tickSize" or (method == "priceSizeTick" and not capture.tbt_closed):
             return
         try:
-            capture._record(method, req_id, fields)
+            if method == "priceSizeTick":
+                if req_id != capture.last_id:
+                    raise ValueError
+                capture._check_closed_quote(fields)
+            else:
+                capture._record(method, req_id, fields)
         except (ValueError, TypeError, ArithmeticError, OSError):
             # The SDK may swallow exceptions. A bad tick or downgrade is
             # terminal for this cycle even if a good tick follows it.
@@ -212,7 +230,13 @@ def _pace(con_id: int) -> None:
         _last_request[con_id] = now
 
 
-def _subscribe(ib: Any, stack: ExitStack, requests: dict[int, _Capture], contract: Stock) -> _Capture:
+def _subscribe(
+    ib: Any,
+    tbt_stack: ExitStack,
+    mkt_stack: ExitStack,
+    requests: dict[int, _Capture],
+    contract: Stock,
+) -> _Capture:
     # Bind both IDs before the first callback. The shared SDK Ticker
     # defaults to type 1 even without live confirmation.
     book, last = ib.client.getReqId(), ib.client.getReqId()
@@ -220,9 +244,9 @@ def _subscribe(ib: Any, stack: ExitStack, requests: dict[int, _Capture], contrac
         raise PilotLimitError("PILOT_QUOTE_INVALID")
     capture = requests[book] = requests[last] = _Capture(book, last)
     _pace(contract.conId)
-    stack.callback(ib.client.cancelTickByTickData, book)
+    tbt_stack.callback(ib.client.cancelTickByTickData, book)
     ib.client.reqTickByTickData(book, contract, "BidAsk", 0, False)
-    stack.callback(ib.client.cancelMktData, last)
+    mkt_stack.callback(ib.client.cancelMktData, last)
     ib.client.reqMktData(last, contract, "375", False, False, [])
     return capture
 
@@ -243,20 +267,20 @@ def _subscribe_batches(
     ]
     for idx, batch in enumerate(batches):
         is_last = idx == len(batches) - 1
-        batch_stack = stack if is_last else ExitStack()
+        tbt_stack = stack if is_last else ExitStack()
         batch_captures: dict[str, _Capture] = {}
         try:
             for symbol, contract in batch:
-                capture = _subscribe(ib, batch_stack, requests, contract)
+                capture = _subscribe(ib, tbt_stack, stack, requests, contract)
                 evidence.streams[symbol] = batch_captures[symbol] = capture
             _wait_for_ticks(ib, evidence, deadline, batch_captures)
         finally:
             if not is_last:
-                batch_stack.close()
+                tbt_stack.close()
                 for capture in batch_captures.values():
+                    capture.tbt_closed = True
                     requests.pop(capture.bid_ask_id, None)
-                    requests.pop(capture.last_id, None)
-                    closed_req_ids.update((capture.bid_ask_id, capture.last_id))
+                    closed_req_ids.add(capture.bid_ask_id)
 
 
 def _open(

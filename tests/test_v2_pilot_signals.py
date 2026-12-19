@@ -384,6 +384,7 @@ def test_simplified_fallback_plans_under_2000_real_etf_prices_within_signed_caps
     plan = provider.plan(SIGNAL, snapshot, limits, scaling)
     assert plan.is_valid and not plan.reason_codes
     assert set(plan.targets) == expected_symbols
+    assert plan.frozen_targets == plan.targets
     assert plan.orders
     assert all(order.symbol in expected_symbols for order in plan.orders)
     assert all(order.quantity * real_asks[order.symbol] <= Decimal("600.00") for order in plan.orders)
