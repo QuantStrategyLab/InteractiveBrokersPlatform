@@ -297,6 +297,6 @@ def build_pilot_planner(
         if not decision.allowed:
             return PilotPlan(frozen, targets, False, decision.reasons, ())
         orders = _orders(snapshot, limits, targets, table, lookup)
-        return PilotPlan(frozen, targets, True, (), orders)
+        return PilotPlan(reference_targets, targets, True, (), orders)
 
     return plan
