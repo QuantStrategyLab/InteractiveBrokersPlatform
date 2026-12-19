@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import partial
 import math
@@ -14,12 +14,15 @@ from ib_insync import Stock
 from quant_platform_kit.common.execution_state import AccountSubmissionError
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
+from quant_platform_kit.common.pilot_reservations import PilotRiskState
 from quant_platform_kit.common.runtime_control_client import DEFAULT_TIMEOUT_SECONDS, PilotControlRejected
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 from quant_platform_kit.ibkr.execution import submit_order_intent
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, require_pilot_fuse
-from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, evaluate_symbol_exposure
+from quant_platform_kit.risk.pilot_execution_limits import (
+    PilotExposureFacts, PilotLimitError, evaluate_symbol_exposure,
+)
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import track_submission
@@ -36,19 +39,27 @@ if TYPE_CHECKING:
     from .v2_pilot_live_factory import _PilotCycle
 
 
-def check_order(cycle: _PilotCycle, order: OrderIntent, *, bound: bool) -> None:
+def check_order(cycle: _PilotCycle, order: OrderIntent, *, bound: bool) -> PilotRiskState:
     state = cycle.risk.read_state()
-    facts, limits = cycle.current.risk, cycle.limits
+    _check_exposure(cycle, order, state, cycle.current.risk.exposure, cycle.r.now(), bound=bound)
+    return state
+
+
+def _check_exposure(
+    cycle: _PilotCycle, order: OrderIntent, state: PilotRiskState, exposure: PilotExposureFacts,
+    now: datetime, *, bound: bool,
+) -> None:
+    limits = cycle.limits
     uncovered = [p.order for p in state.pending if p.working is None
                  and not (bound and p.reservation_id == cycle.risk.reservation_id)]
     decision = evaluate_symbol_exposure(
-        order=order, facts=facts.exposure, pending=uncovered, limits=limits, now=cycle.r.now(),
+        order=order, facts=exposure, pending=uncovered, limits=limits, now=now,
     )
     checks = cycle.trade.checks
     exposure_checks(checks, decision, limits)
     if not decision.allowed or decision.notional_bound is None:
         raise PilotCapRejected(*decision.reasons)
-    quote = facts.exposure.quotes[order.symbol]
+    quote = exposure.quotes[order.symbol]
     price = exact_decimal(order.limit_price, "price")
     if quote.ask is None:
         raise SessionGuardRejected("PILOT_QUOTE_INVALID")
@@ -59,7 +70,7 @@ def check_order(cycle: _PilotCycle, order: OrderIntent, *, bound: bool) -> None:
     checks.limit_deviation = check(deviation, limit, allowed)
     _require(allowed, "PILOT_LIMIT_DEVIATION")
     # Use V2's whole-share floor and the same trusted ask as the exposure guard.
-    exposure, symbol = facts.exposure, order.symbol
+    symbol = order.symbol
     target = exposure.nav_usd * cycle.weights.get(symbol, Decimal(0)) // quote.ask
     held = exposure.holdings.get(symbol, Decimal(0))
     remaining = target - held if order.side == "buy" else held - target
@@ -118,10 +129,11 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     r = cycle.r
     checks = cycle.trade.decision.final = PilotChecks()
     _require(r.approved() == cycle.config)
+    planned_quotes = cycle.current.risk.exposure.quotes
     cycle.current = cycle._snapshot()
     facts = cycle.current.risk
     cycle.risk.require_bound(reservation_id=cycle.risk.reservation_id, grant=cycle.risk.grant, facts=facts)
-    check_order(cycle, order, bound=True)
+    state = check_order(cycle, order, bound=True)
     scaling = cycle.read_scaling()
     _require(isinstance(scaling, CapitalScalingDecision) and not scaling.state.hold
              and scaling.lambda_eff == cycle.scaling.lambda_eff and scaling.action == cycle.scaling.action
@@ -142,19 +154,29 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     fresh = 0 <= age <= cycle.limits.max_facts_age_seconds
     checks.facts_age_seconds = check(age, cycle.limits.max_facts_age_seconds, fresh)
     _require(fresh, "FACTS_STALE")
-    reason = cycle.market.recheck(now) if cycle.market.recheck else "PILOT_CLOCK_INVALID"
-    if reason:
-        raise SessionGuardRejected(reason)
     try:
         check_contract(cycle.contract, order.symbol, cycle.pin)
     except PilotLimitError:
         raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
-    # Blocking reads can invalidate streams after the snapshot captured its prices.
+    recheck = cycle.market.recheck_quotes
+    if recheck is None:
+        raise SessionGuardRejected("PILOT_CLOCK_INVALID")
     try:
-        for symbol in cycle.limits.allowed_symbols:
-            cycle.read_quote(symbol)
+        quotes = recheck(now, cycle.read_quote)
     except PilotLimitError as exc:
         raise SessionGuardRejected(exc.code) from exc
+    # Even unchanged prices can expire during the permit read. Reuse the verified reservation state.
+    _check_exposure(cycle, order, state, replace(facts.exposure, quotes=quotes), now, bound=True)
+    # Asks bind portfolio selection, the no-trade band and deployed capital, even across symbols.
+    # The original authorization cannot cover a different set of inputs to those decisions.
+    for symbol, quote in quotes.items():
+        _require(quote.ask == facts.exposure.quotes[symbol].ask == planned_quotes[symbol].ask, "PILOT_QUOTE_CHANGED")
+        if quote.bid != planned_quotes[symbol].bid:
+            # The planner checks every candidate before child selection. Both endpoints are equidistant from mid.
+            assert quote.ask is not None
+            mid = (quote.bid + quote.ask) / 2
+            _require((quote.ask - mid) * 10_000 <= mid * cycle.limits.max_limit_deviation_bps, "PILOT_LIMIT_DEVIATION")
+    cycle.market = replace(cycle.market, quotes=quotes)
     cycle.checked_at = now
     cycle.trade.decision.final_check_completed = True
 

@@ -178,6 +178,64 @@ def test_clock_moves_during_control_read(live):
     assert not live.ib.writes and live.ib.qualified == 1
 
 
+@pytest.mark.parametrize("update,reason", [
+    (dict(trade_price=4), "PILOT_QUOTE_SPREAD"),
+    (dict(event_time=NOW + timedelta(seconds=1)), "PILOT_QUOTE_TIME"),
+    (dict(bid=50, ask=50.01), "PILOT_TARGET_MISMATCH"),
+])
+def test_final_permit_read_can_invalidate_the_reserved_order(live, update, reason):
+    def update_cache():
+        if live.reads == 2:
+            live.quote = replace(live.quote, **update)
+
+    live.on_control = update_cache
+    receipt = live.run()
+    assert receipt.reasons == (reason,)
+    assert not live.ib.writes and not live.risk.read_state().pending
+
+
+def test_unchanged_quote_expires_locally_during_final_permit_read(live):
+    # The broker's latest possible time is still one second behind the local clock.
+    live.ib.skew = -2
+    live.quote = replace(live.quote, event_time=NOW - timedelta(seconds=9), trade_time=NOW - timedelta(seconds=3))
+
+    def delay():
+        if live.reads == 2:
+            live.ib.now += timedelta(seconds=1.25)
+
+    live.on_control = delay
+    assert live.run().reasons == ("PILOT_QUOTE_INVALID",)
+    assert not live.ib.writes and not live.risk.read_state().pending
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+def test_final_ask_moves_full_delta_inside_no_trade_band(monkeypatch, paper):
+    import json
+
+    from tests.test_v2_pilot_per_call import _configure
+
+    pilot = Harness(monkeypatch, paper=paper)
+    name = "pilot-execution-limits.v1"
+    pilot.docs[name] = json.dumps(json.loads(pilot.docs[name]) | {"no_trade_band_bps": 999})
+    if approval := pilot.runtime.paper_approval:
+        pilot.runtime = replace(pilot.runtime, paper_approval=replace(approval, limits=pilot.runtime.approved().limits))
+    _configure(pilot, {"QLD": 0.1})
+    reads = 0
+
+    def positions():
+        nonlocal reads
+        reads += 1
+        if reads == 3:
+            # Two shares at the new ask equal the band, even though the smoke order is one share.
+            pilot.quote = replace(pilot.quote, bid=49.94, ask=49.95)
+        return pilot.ib.positions
+
+    pilot.ib.reqPositions = positions
+    receipt = run_pilot_rehearsal(runtime=pilot.runtime, signal_date=DAY) if paper else pilot.run()
+    assert reads >= 4 and receipt.reasons == ("PILOT_QUOTE_CHANGED",)
+    assert not pilot.ib.writes and not pilot.risk.read_state().pending
+
+
 @pytest.mark.parametrize("field", [
     "quote_source", "read_heartbeats", "read_halt", "read_document", "read_flex", "plan", "build_scaling_reader",
     "read_order_keys", "read_identity", "control_env", "now", "ib", "fuse", "namespace", "release",

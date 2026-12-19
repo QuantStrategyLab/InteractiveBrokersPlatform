@@ -61,7 +61,9 @@ def test_guard_operands_and_two_distinct_fuse_reads(live, monkeypatch):
     final = e.decision.final
     assert final.fuse_sha256 == sha256(payload + b" ").hexdigest()
     assert (final.control_revision, final.risk_revision, final.stop_revision) == (7, 8, 9)
-    for checks, decision in zip((e.decision.pre_trade, final), decisions, strict=True):
+    pre_trade, bound, before_placement = decisions
+    assert bound == before_placement
+    for checks, decision in ((e.decision.pre_trade, pre_trade), (final, before_placement)):
         _assert_check(checks.order_notional_usd, decision.notional_bound, limit.max_order_notional_usd)
         _assert_check(checks.daily_turnover_usd, decision.projected_turnover_usd, limit.max_daily_turnover_usd)
         _assert_check(checks.capital_usd, 100, limit.cap_record.max_capital)
