@@ -52,6 +52,9 @@ class PilotMarketDecision:
     recheck: Callable[[datetime], str | None] | None = field(default=None, compare=False, repr=False)
     market_open: datetime | None = None
     market_close: datetime | None = None
+    recheck_quotes: Callable[[datetime, Callable[[str], BrokerQuote]], Mapping[str, PilotQuote]] | None = field(
+        default=None, compare=False, repr=False,
+    )
 
     def placement_closed(self, now: datetime) -> bool:
         assert self.market_close is not None
@@ -243,24 +246,23 @@ def _advance_clock(
     return clock, None
 
 
-def _recheck(
+def _recheck_quotes(
     clock: _ClockSample, window: MarketSessionWindow, limits: PilotExecutionLimits,
-    events: Mapping[str, BrokerQuote], monotonic: Callable[[], float], now: datetime,
-) -> str | None:
-    """Advance the broker interval without I/O after the last blocking check."""
+    monotonic: Callable[[], float], now: datetime, read_quote: Callable[[str], BrokerQuote],
+) -> Mapping[str, PilotQuote]:
+    """Validate one set of in-memory events against the same advanced broker interval."""
+    current, decision = _advance_clock(clock, limits, window, clock.offset, lambda: now, monotonic)
+    if decision is not None:
+        raise PilotLimitError(decision.reason or "PILOT_CLOCK_INVALID")
     try:
-        current = clock.advance(_utc(now), monotonic())
-        if current.exceeds_skew(limits):
-            return "PILOT_CLOCK_SKEW"
-        if not current.in_session(window):
-            return "FUSE_SESSION_BLOCKED"
-        for symbol, event in events.items():
-            _quote(symbol, event, limits, window, current)
-    except PilotLimitError as exc:
-        return exc.code
+        return MappingProxyType({
+            symbol: _quote(symbol, read_quote(symbol), limits, window, current)
+            for symbol in sorted(limits.allowed_symbols)
+        })
+    except PilotLimitError:
+        raise
     except Exception:
-        return "PILOT_CLOCK_INVALID"
-    return None
+        raise PilotLimitError("PILOT_QUOTE_INVALID") from None
 
 
 def read_pilot_market(
@@ -309,5 +311,16 @@ def read_pilot_market(
     except Exception:
         return PilotMarketDecision("PILOT_QUOTE_INVALID", clock_offset=offset)
 
-    recheck = partial(_recheck, clock, window, limits, events, monotonic)
-    return PilotMarketDecision(None, MappingProxyType(quotes), offset, recheck, window.market_open, window.market_close)
+    recheck_quotes = partial(_recheck_quotes, clock, window, limits, monotonic)
+
+    def recheck(now: datetime) -> str | None:
+        # Registration and day roll recheck a snapshot after its streams have closed.
+        try:
+            recheck_quotes(now, events.__getitem__)
+        except PilotLimitError as exc:
+            return exc.code
+        return None
+
+    return PilotMarketDecision(
+        None, MappingProxyType(quotes), offset, recheck, window.market_open, window.market_close, recheck_quotes,
+    )

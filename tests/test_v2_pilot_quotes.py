@@ -368,6 +368,62 @@ def _attach_streams(live):
     return session
 
 
+def _run_with_final_bid_ask(monkeypatch, paper, book, bid, ask):
+    from interactive_brokers_platform.application.v2_pilot_runtime import PilotRuntime
+    from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
+    from tests.test_v2_pilot_facts import DAY
+    from tests.test_v2_pilot_per_call import _three_symbols
+
+    open_quotes = PilotRuntime.open_quotes
+    pilot = _three_symbols(monkeypatch, paper=paper)
+    monkeypatch.setattr(PilotRuntime, "open_quotes", open_quotes)
+    session = _attach_streams(pilot)
+    # GLDM is subscribed first, followed by QLD and QNDX.
+    for offset in (2, 4):
+        session.events.extend((method, req + offset, *fields) for method, req, *fields in EVENTS)
+    ib = pilot.ib
+    reads = 0
+
+    def positions():
+        nonlocal reads
+        reads += 1
+        if reads == 3:
+            session.sdk.client.decoder.interpret(["99", str(book), "3", str(T - 1), bid, ask, "1", "1", "0"])
+        return ib.positions
+
+    ib.reqPositions = positions
+    receipt = run_pilot_rehearsal(runtime=pilot.runtime, signal_date=DAY) if paper else pilot.run()
+    assert reads >= 4, receipt.reasons
+    return pilot, receipt
+
+
+@pytest.mark.parametrize("paper", [True, False], ids=["paper", "live"])
+@pytest.mark.parametrize("book,bid,ask,reason", [
+    (BOOK, "49.80", "50.00", "PILOT_QUOTE_SPREAD"),
+    (BOOK, "49.49", "49.50", "PILOT_LIMIT_DEVIATION"),
+    (BOOK, "49.98", "50.00", None),
+    (BOOK + 4, "50.00", "50.01", "PILOT_QUOTE_CHANGED"),
+    (BOOK + 4, "49.94", "50.00", "PILOT_LIMIT_DEVIATION"),
+])
+def test_bid_ask_during_final_positions(monkeypatch, paper, book, bid, ask, reason):
+    from tests.pilot_live_support import LIMITS as approved
+
+    if book != BOOK:
+        monkeypatch.setitem(approved, "max_limit_deviation_bps", 5)
+    pilot, receipt = _run_with_final_bid_ask(monkeypatch, paper, book, bid, ask)
+    assert receipt.evidence and receipt.evidence.decision and receipt.evidence.decision.final
+    decision = receipt.evidence.decision
+    if reason:
+        assert (receipt.status, receipt.reasons) == ("blocked", (reason,))
+        assert (decision.final_check_reasons, decision.final_check_completed) == ((reason,), False)
+        assert (pilot.ib.writes, receipt.evidence.place_calls, receipt.evidence.rejected) == ([], 0, 1)
+        assert not pilot.risk.read_state().pending
+    else:
+        assert receipt.status == "completed" and decision.final_check_completed
+        [(contract, order)] = pilot.ib.writes
+        assert (contract.symbol, order.totalQuantity, order.lmtPrice) == ("GLDM", 1, 50)
+
+
 def _streaming_cycle(monkeypatch):
     import json
 
