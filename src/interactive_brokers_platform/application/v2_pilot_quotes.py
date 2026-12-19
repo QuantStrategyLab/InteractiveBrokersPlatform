@@ -22,6 +22,9 @@ from .v2_pilot_market import BrokerQuote
 
 
 _STREAM_LOSS_CODES = frozenset({1100, 1101, 1300, 2103, 2105, 2157, 10197, 354, 10167})
+# Standard retail IBKR accounts (100 market-data lines) allow 5 simultaneous
+# tick-by-tick streams. Batching at 4 keeps peak concurrency safely below 5.
+_MAX_CONCURRENT_TICK_BY_TICK = 4
 
 
 @dataclass(frozen=True)
@@ -170,9 +173,14 @@ class QuoteEvidence:
 
 
 def _intercept(
-    requests: dict[int, _Capture], method: str, original: Callable[..., object],
+    requests: dict[int, _Capture],
+    closed_req_ids: set[int],
+    method: str,
+    original: Callable[..., object],
 ) -> Callable[..., None]:
     def callback(req_id: int, *fields: Any) -> None:
+        if req_id in closed_req_ids:
+            return
         capture = requests.get(req_id)
         if capture is None:
             original(req_id, *fields)
@@ -219,11 +227,44 @@ def _subscribe(ib: Any, stack: ExitStack, requests: dict[int, _Capture], contrac
     return capture
 
 
+def _subscribe_batches(
+    ib: Any,
+    stack: ExitStack,
+    requests: dict[int, _Capture],
+    closed_req_ids: set[int],
+    contracts: Mapping[str, Stock],
+    evidence: QuoteEvidence,
+    deadline: float,
+) -> None:
+    items = list(contracts.items())
+    batches = [
+        items[i : i + _MAX_CONCURRENT_TICK_BY_TICK]
+        for i in range(0, len(items), _MAX_CONCURRENT_TICK_BY_TICK)
+    ]
+    for idx, batch in enumerate(batches):
+        is_last = idx == len(batches) - 1
+        batch_stack = stack if is_last else ExitStack()
+        batch_captures: dict[str, _Capture] = {}
+        try:
+            for symbol, contract in batch:
+                capture = _subscribe(ib, batch_stack, requests, contract)
+                evidence.streams[symbol] = batch_captures[symbol] = capture
+            _wait_for_ticks(ib, evidence, deadline, batch_captures)
+        finally:
+            if not is_last:
+                batch_stack.close()
+                for capture in batch_captures.values():
+                    requests.pop(capture.bid_ask_id, None)
+                    requests.pop(capture.last_id, None)
+                    closed_req_ids.update((capture.bid_ask_id, capture.last_id))
+
+
 def _open(
     ib: Any, limits: PilotExecutionLimits, timeout: float, stack: ExitStack, evidence: QuoteEvidence,
 ) -> Callable[[str], BrokerQuote]:
     pins = {s: contract_pin(limits, s) for s in sorted(limits.allowed_symbols)}
     requests: dict[int, _Capture] = {}
+    closed_req_ids: set[int] = set()
 
     def on_error(req_id: int, code: int, *_: Any) -> None:
         if type(code) is int:
@@ -242,13 +283,12 @@ def _open(
         if not callable(original):
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
         stack.callback(setattr, ib.wrapper, name, original)
-        setattr(ib.wrapper, name, _intercept(requests, name, original))
+        setattr(ib.wrapper, name, _intercept(requests, closed_req_ids, name, original))
 
     ib.reqMarketDataType(1)
     deadline = time.monotonic() + timeout
     streams = evidence.streams
-    for symbol, contract in contracts.items():
-        streams[symbol] = _subscribe(ib, stack, requests, contract)
+    _subscribe_batches(ib, stack, requests, closed_req_ids, contracts, evidence, deadline)
 
     def read_quote(symbol: str) -> BrokerQuote:
         if evidence.invalidated or not evidence.active or streams is not evidence.streams:
@@ -258,12 +298,16 @@ def _open(
         check_contract(contracts[symbol], symbol, pins[symbol])
         return streams[symbol].read(symbol)
 
-    _wait_for_ticks(ib, evidence, deadline)
     return read_quote
 
 
-def _wait_for_ticks(ib: Any, evidence: QuoteEvidence, deadline: float) -> None:
-    streams = evidence.streams
+def _wait_for_ticks(
+    ib: Any,
+    evidence: QuoteEvidence,
+    deadline: float,
+    targets: Mapping[str, _Capture] | None = None,
+) -> None:
+    streams = evidence.streams if targets is None else targets
     while not evidence.invalidated and not any(stream.invalid for stream in streams.values()):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
