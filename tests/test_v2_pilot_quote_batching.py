@@ -71,6 +71,11 @@ def test_eight_symbol_universe_batches_tick_by_tick_streams_at_most_four():
         for sym in symbols:
             quote = read(sym)
             assert quote.symbol == sym and quote.ask == Decimal(50)
+        # Batch 1 keeps reqMktData open so a live ask change invalidates fail-closed.
+        first_mkt_id = ib.client.reqMktData.call_args_list[0].args[0]
+        ib.wrapper.priceSizeTick(first_mkt_id, 2, 50.05, 1)
+        with pytest.raises(Exception, match="PILOT_QUOTE_UNAVAILABLE"):
+            read(symbols[0])
     assert peak_tbt == 4
     assert not active_tbt
     assert ib.client.reqTickByTickData.call_count == 8
