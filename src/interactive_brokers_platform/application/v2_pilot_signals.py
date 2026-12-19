@@ -50,7 +50,7 @@ def _weights(
         compute_whole_share_deviation_pp(nav, effective, prices)
     except ValueError:
         return V2Weights(full, {}, False, ("WHOLE_SHARE_SIMPLIFIED_FALLBACK_FAILED",))
-    return V2Weights(full, effective, True, ())
+    return V2Weights(full, effective, True, (), used_simplified_fallback=True)
 
 
 def checkpoint_weights(

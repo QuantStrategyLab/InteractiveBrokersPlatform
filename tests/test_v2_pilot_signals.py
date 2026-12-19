@@ -317,3 +317,73 @@ def test_fallback_uses_snapshot_nav_and_asks_and_keeps_pilot_limits(monkeypatch)
     plan = provider.plan(SIGNAL, snapshot, LIMITS, read())
     assert plan.targets == {TABLE[s]: Decimal(str(v)) for s, v in expected.effective_target_weights.items()}
     assert not plan.orders and not plan.is_valid and plan.reason_codes
+
+
+@pytest.mark.parametrize("spy_close, expected_symbols", [
+    (110.0, {"QLD", "SCHD", "SHY"}),
+    (80.0, {"SCHD", "SHY"}),
+])
+def test_simplified_fallback_plans_under_2000_real_etf_prices_within_signed_caps(
+    monkeypatch, spy_close, expected_symbols,
+):
+    _history(monkeypatch, close=spy_close)
+    old = initial_signal(SIGNAL)
+    state = advance(old, _candidate(OPEN.date(), 2000), ending_equity_usd=2000)
+    provider, _ = _bound(monkeypatch, state, OPEN)
+    real_asks = {
+        "GLDM": Decimal("72.12"), "SPYM": Decimal("85.55"), "QNDX": Decimal("22.97"),
+        "QLD": Decimal("77.10"), "SCHD": Decimal("34.19"), "XLK": Decimal("168.27"),
+        "IEF": Decimal("90.95"), "SHY": Decimal("81.11"),
+    }
+    limits = replace(
+        LIMITS,
+        cap_record=replace(
+            LIMITS.cap_record,
+            signed_at=datetime(2026, 11, 30, 0, tzinfo=timezone.utc),
+            valid_until=datetime(2027, 2, 28, 0, tzinfo=timezone.utc),
+        ),
+        initial_nav_usd=Decimal("2000.00"),
+        max_order_notional_usd=Decimal("600.00"),
+        max_daily_turnover_usd=Decimal("2000.00"),
+        max_position_usd_by_symbol={
+            "GLDM": Decimal("900"), "IEF": Decimal("600"), "QLD": Decimal("1000"),
+            "QNDX": Decimal("700"), "SCHD": Decimal("800"), "SHY": Decimal("2000"),
+            "SPYM": Decimal("600"), "XLK": Decimal("600"),
+        },
+        nominal_caps={
+            "GLDM": Decimal("0.45"), "IEF": Decimal("0.30"), "QLD": Decimal("0.50"),
+            "QNDX": Decimal("0.35"), "SCHD": Decimal("0.40"), "SHY": Decimal("1.00"),
+            "SPYM": Decimal("0.30"), "XLK": Decimal("0.30"),
+        },
+        product_leverage_factors={
+            "GLDM": 1, "IEF": 1, "QLD": 2, "QNDX": 1, "SCHD": 1, "SHY": 1, "SPYM": 1, "XLK": 1,
+        },
+        total_nominal_exposure_cap=Decimal("1.0"),
+        total_effective_exposure_cap=Decimal("1.5"),
+        max_positions=8,
+        cash_reserve_usd=Decimal("20.00"),
+        fee_buffer_usd=Decimal("5.00"),
+        no_trade_band_bps=Decimal("25"),
+    )
+    base_snapshot = _snapshot(settled="2000", available="1975")
+    quotes = {
+        s: replace(base_snapshot.risk.exposure.quotes[s], bid=ask - Decimal("0.01"), ask=ask)
+        for s, ask in real_asks.items()
+    }
+    exposure = replace(
+        base_snapshot.risk.exposure,
+        trade_date=OPEN.date(),
+        observed_at=OPEN,
+        nav_usd=Decimal("2000"),
+        quotes=quotes,
+    )
+    snapshot = replace(base_snapshot, risk=replace(base_snapshot.risk, exposure=exposure))
+    scaling = provider.build_scaling_reader()()
+    weights = provider.read_weights(SIGNAL, scaling, snapshot)
+    assert weights.used_simplified_fallback is True
+    plan = provider.plan(SIGNAL, snapshot, limits, scaling)
+    assert plan.is_valid and not plan.reason_codes
+    assert set(plan.targets) == expected_symbols
+    assert plan.orders
+    assert all(order.symbol in expected_symbols for order in plan.orders)
+    assert all(order.quantity * real_asks[order.symbol] <= Decimal("600.00") for order in plan.orders)

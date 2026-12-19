@@ -49,6 +49,7 @@ class V2Weights:
     is_valid: bool
     reason_codes: tuple[str, ...]
     rebalance: bool = True
+    used_simplified_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -234,6 +235,26 @@ def _budget_orders(
         budget -= limits.fee_buffer_usd
 
 
+def _simplified_within_caps(targets: Mapping[str, Decimal], limits: PilotExecutionLimits) -> bool:
+    if not targets:
+        return False
+    total_nominal = _ZERO
+    total_effective = _ZERO
+    for symbol, weight in targets.items():
+        if symbol not in limits.allowed_symbols:
+            return False
+        cap = limits.nominal_caps.get(symbol)
+        leverage = limits.product_leverage_factors.get(symbol)
+        if cap is None or leverage is None or weight < _ZERO or weight > cap:
+            return False
+        total_nominal += weight
+        total_effective += weight * leverage
+    return (
+        total_nominal <= limits.total_nominal_exposure_cap
+        and total_effective <= limits.total_effective_exposure_cap
+    )
+
+
 def build_pilot_planner(
     read_weights: Callable[[date, CapitalScalingDecision, PilotSnapshot], V2Weights],
 ):
@@ -263,8 +284,13 @@ def build_pilot_planner(
             return PilotPlan({}, {}, False, ("OD12_NO_NEW_RISK",), ())
         if not any(targets.values()):
             return PilotPlan(frozen, targets, False, ("PILOT_ALL_ZERO_TARGETS",), ())
+        reference_targets = frozen
+        if inputs.used_simplified_fallback:
+            if not _simplified_within_caps(targets, limits):
+                return PilotPlan(frozen, targets, False, ("PILOT_TARGET_LIMIT",), ())
+            reference_targets = targets
         decision = evaluate_pilot_targets(
-            targets=targets, frozen_targets=frozen, is_valid=inputs.is_valid,
+            targets=targets, frozen_targets=reference_targets, is_valid=inputs.is_valid,
             reason_codes=inputs.reason_codes, target_id=limits.target_id,
             risk_tier=limits.risk_tier, limits=limits, now=snapshot.risk.exposure.observed_at,
         )
