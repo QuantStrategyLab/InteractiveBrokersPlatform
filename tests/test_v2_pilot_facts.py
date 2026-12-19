@@ -475,8 +475,8 @@ def test_remaining_loss_evidence_latches_both_limits_across_rebound(tmp_path, mi
     assert state.daily_latched_at == state.max_loss_latched_at == breached_at
 
 
-@pytest.mark.parametrize("capabilities", ["MARGIN", "PORTFOLIO MARGIN", None])
-def test_guard_requires_cash_capability(tmp_path, capabilities):
+@pytest.mark.parametrize("capabilities", ["PORTFOLIO MARGIN", None])
+def test_guard_rejects_disallowed_capability(tmp_path, capabilities):
     clock = NOW
     guard = make_guard(tmp_path, lambda: clock)
     ib = FakeIB()

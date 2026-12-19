@@ -20,6 +20,7 @@ from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_coverage import TradeConfirmation, execution_coverage
 from .v2_pilot_facts import (
     PilotBaseline, _ET, _LOSS_TAGS, _build_risk, _flows, _holdings_capital, _read_account,
+    allowed_capabilities,
 )
 from .v2_pilot_flex import require_final_activity
 from .v2_pilot_market import PilotMarketDecision, read_pilot_market
@@ -74,7 +75,7 @@ def _sessions(first: date, through: date, day: date) -> dict[date, tuple[datetim
 def activity_window(report: FlexReport, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None):
     require_final_activity(report)
     ledger = build_flex_ledger(report, expected_account_ids=[config.account_id])
-    require(ledger["currency"] == "USD" and ledger["account_capabilities"] == "CASH")
+    require(ledger["currency"] == "USD" and ledger["account_capabilities"] in allowed_capabilities(config.account_id))
     through = date.fromisoformat(ledger["period"]["to"])
     require(through < day and date.fromisoformat(ledger["period"]["from"]) <= (old.trade_date if old else through))
     sessions = _sessions(old.trade_date if old else through, through, day)

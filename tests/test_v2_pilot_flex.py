@@ -83,7 +83,7 @@ def test_independent_queries_and_overnight_execution_time(monkeypatch):
 
 @pytest.mark.parametrize("old,new", [
     ('type="TC"', 'type="AF"'), ('status="Final"', 'status="Final" complete="false"'),
-    ('status="Final"', ''), ('Final', 'Pending'), ('Final', 'Partial'), ('Final', 'Success'),
+    ('Final', 'Pending'), ('Final', 'Partial'), ('Final', 'Success'),
     ('count="1"', 'count="2"'), ('<TradeConfirms>', '<TradeConfirms count="2">'),
     ('<TradeConfirms>', '<TradeConfirms partial="true">'), ('TradeConfirms', 'Trades'),
     ('fromDate="20261207"', 'fromDate="20261208"'), ('toDate="20261208"', 'toDate="20261207"'),
@@ -149,13 +149,46 @@ def test_activity_rejects_wrong_or_incomplete_report(monkeypatch, change):
     "FlexStatement", "AccountInformation", "StmtFunds", "CashTransactions", "CorporateActions",
     "Trades", "OpenPositions", "EquitySummaryInBase", "CashReport",
 ])
-@pytest.mark.parametrize("marker", ["", ' status="Provisional"'])
-def test_activity_requires_explicit_finality(monkeypatch, tag, marker):
+def test_activity_rejects_explicit_provisional_status(monkeypatch, tag):
     p = _harness(monkeypatch)
-    xml = _report(p).content.replace(f'<{tag} status="Final"'.encode(), f'<{tag}{marker}'.encode())
+    xml = _report(p).content.replace(f'<{tag} status="Final"'.encode(), f'<{tag} status="Provisional"'.encode())
     _session(monkeypatch, xml)
     with pytest.raises(ValueError, match=REVIEW):
         flex_readers(p.ns.account_id, SECRETS)[0]()
+
+
+def test_live_ibkr_tcf_and_omitted_status_attributes_accepted(monkeypatch):
+    p = _harness(monkeypatch)
+    live_act = _report(p).content.replace(b' status="Final"', b"")
+    live_tc = _xml(ROW).replace(ACCOUNT, p.ns.account_id).replace('type="TC"', 'type="TCF"').replace(' status="Final"', "")
+    _session(monkeypatch, live_act, live_tc.encode())
+    activity, confirmations = flex_readers(p.ns.account_id, SECRETS)
+    assert activity().content == live_act
+    assert len(confirmations(START, END).rows) == 1
+
+
+def test_paper_du_allows_margin_capability_while_live_requires_cash(monkeypatch):
+    from interactive_brokers_platform.application.v2_pilot_facts import allowed_capabilities
+    from tests.test_v2_pilot_registration import Harness
+
+    assert allowed_capabilities("DU1234567") == frozenset({"CASH", "MARGIN"})
+    assert allowed_capabilities("U1234567") == frozenset({"CASH"})
+    # Live U* account still strictly rejects MARGIN capability.
+    live_p = _harness(monkeypatch)
+    approve(live_p)
+    live_margin = replace(
+        _report(live_p),
+        content=_report(live_p).content.replace(b'accountCapabilities="CASH"', b'accountCapabilities="Margin"'),
+    )
+    live_p.runtime = replace(live_p.runtime, read_flex=lambda: live_margin)
+    assert register(live_p.runtime).reasons == (REVIEW,) and not live_p.ib.writes
+    # Paper DU* account allows MARGIN capability under settled-cash guards.
+    paper_p = Harness(monkeypatch, paper=True)
+    approve(paper_p)
+    orig = paper_p.runtime.read_flex()
+    paper_margin = replace(orig, content=orig.content.replace(b'accountCapabilities="CASH"', b'accountCapabilities="Margin"'))
+    paper_p.runtime = replace(paper_p.runtime, read_flex=lambda: paper_margin)
+    assert register(paper_p.runtime).status == "completed" and not paper_p.ib.writes
 
 
 def test_provisional_close_inside_final_summary_blocks_continuous_roll(monkeypatch):

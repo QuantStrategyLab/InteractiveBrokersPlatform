@@ -234,6 +234,11 @@ def _execution_rows(config, now, keys, start, rows, reports):
     return unique
 
 
+def allowed_capabilities(account_id: str) -> frozenset[str]:
+    """Return allowed Flex account capabilities (paper DU* allows MARGIN under settled-cash guards; live requires CASH)."""
+    return frozenset({"CASH", "MARGIN"}) if account_id.startswith("DU") else frozenset({"CASH"})
+
+
 def _flows(report: FlexReport, prior: PilotBaseline) -> tuple[Decimal, Decimal, bool]:
     ledger = build_flex_ledger(report, expected_account_ids=[prior.account_id])
     _require(ledger["currency"] == "USD")
@@ -241,7 +246,7 @@ def _flows(report: FlexReport, prior: PilotBaseline) -> tuple[Decimal, Decimal, 
     if flows.get("status") != "available" or flows.get("coverage") != "reported":
         return _ZERO, _ZERO, False
     period = flows["period"]
-    clean = (ledger.get("account_capabilities") == "CASH"
+    clean = (ledger.get("account_capabilities") in allowed_capabilities(prior.account_id)
              and period["from"] <= prior.flex_through.isoformat() <= period["to"])
     day = total = _ZERO
     for entry in flows["records"]:

@@ -90,7 +90,7 @@ def test_register_remeasures_and_refuses_without_creating_history(monkeypatch, f
     if fault == "unpinned":
         pilot.runtime = replace(pilot.runtime, registration_sha256=None)
     if fault == "margin":
-        pilot.runtime = replace(pilot.runtime, read_flex=lambda: report(capabilities="MARGIN"))
+        pilot.runtime = replace(pilot.runtime, read_flex=lambda: report(capabilities="PORTFOLIO MARGIN"))
     assert register(pilot.runtime).reasons == (REVIEW,)
     assert load(pilot.ns.baseline_state) == _cap(pilot) == (None, 0)
     assert not initialized(pilot.ns.capital_state) and not pilot.ib.writes
