@@ -24,6 +24,7 @@ jobs:
       github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
       (github.event_name == 'schedule' || inputs.read_once)
     runs-on: ubuntu-latest
+    environment: main-credentials
     timeout-minutes: 10
     permissions:
       contents: read

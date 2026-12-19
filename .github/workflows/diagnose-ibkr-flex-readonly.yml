@@ -61,6 +61,7 @@ jobs:
   diagnose:
     if: ${{ github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.read_once }}
     runs-on: ubuntu-latest
+    environment: main-credentials
     timeout-minutes: 10
     env:
       IBKR_FLEX_EXPECTED_PERIOD_FROM: ${{ inputs.expected_period_from }}

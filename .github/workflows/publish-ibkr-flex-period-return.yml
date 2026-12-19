@@ -64,6 +64,7 @@ jobs:
     # investigation, not a rerun or a fresh dispatch to replace the request.
     if: ${{ github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && ((github.event_name == 'workflow_dispatch' && inputs.publish_once && vars.IBKR_PERIOD_RETURN_PUBLISH_ENABLED == 'true') || (github.event_name == 'schedule' && vars.IBKR_PERIOD_RETURN_AUTO_SYNC_ENABLED == 'true')) }}
     runs-on: ubuntu-latest
+    environment: main-credentials
     timeout-minutes: 10
     steps:
       - name: Require infrastructure variables
