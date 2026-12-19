@@ -70,6 +70,12 @@ def test_load_bound_approval():
     assert approved.limits.max_half_spread_bps * 2 == 20
 
 
+def test_load_bound_approval_accepts_dur_paper_account():
+    dur_account = "DUR000001"
+    approved = config(accounts={BINDING.account_key: dur_account})
+    assert approved.account_id == dur_account
+
+
 @pytest.mark.parametrize("step", [1, 2])
 def test_reject_matching_approvals_with_an_extra_step(step):
     record = json.loads(CAP)

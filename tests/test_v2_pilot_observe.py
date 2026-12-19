@@ -100,7 +100,7 @@ def _runtime(monkeypatch, *, roll=False, confirmations=None, missing=None):
         stream.events = [*TYPES, (*BID[:2], stamp, *BID[3:]), (*TRADE[:3], f"50;1;{stamp*1000};1;50;true")]
     activity = p.runtime.read_flex().content
     if missing:
-        activity = activity.replace(missing + b' status="Final"', missing)
+        activity = activity.replace(missing + b' status="Final"', missing + b' status="Preliminary"')
     _session(monkeypatch, activity, xml.encode())
     runtime = build_observe_runtime(wiring, now=p.runtime.now, environ=SECRETS, monotonic=p.runtime.monotonic)
     return runtime, p, stream
@@ -213,7 +213,7 @@ def test_failed_book_sources_never_report_zero(monkeypatch, failure):
 @pytest.mark.parametrize("missing,xml,reason", [
     (b"FlexStatement", None, "ACTIVITY_NOT_FINAL_FlexStatement"),
     (b"StmtFunds", None, "ACTIVITY_NOT_FINAL_StmtFunds"),
-    (None, _xml().replace('status="Final"', ""), "TRADE_CONFIRMATION_NOT_FINAL"),
+    (None, _xml().replace('status="Final"', 'status="Preliminary"'), "TRADE_CONFIRMATION_NOT_FINAL"),
     (None, _xml().replace("20261208;094500", "20261207;235900"), "TRADE_CONFIRMATION_GAP"),
     (None, _xml(ROW), "EXECUTION_SINCE_CUTOFF"),
 ])

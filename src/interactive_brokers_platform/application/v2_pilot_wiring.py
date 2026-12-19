@@ -84,7 +84,7 @@ def require_client_id(client_id: int) -> None:
 
 # Cover every account format accepted by the pilot, including accounts
 # returned by the Gateway before the configured identity has been checked.
-_ACCOUNT_NUMBER = re.compile(r"(?:DU|[UFI])[0-9]+", re.IGNORECASE)
+_ACCOUNT_NUMBER = re.compile(r"(?:DU[A-Z]?|[UFI])[0-9]+", re.IGNORECASE)
 
 
 def _redact_accounts(record: logging.LogRecord) -> bool:
