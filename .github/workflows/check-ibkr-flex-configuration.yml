@@ -13,6 +13,7 @@ jobs:
   check:
     if: ${{ github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    environment: main-credentials
     timeout-minutes: 10
     steps:
       - name: Require infrastructure variables
