@@ -49,7 +49,7 @@ _GS_SCHEME = "gs://"
 _GCS = re.compile(re.escape(_GS_SCHEME) + r"[a-z0-9][a-z0-9._-]*(?:/(?![.]{1,2}(?:/|$))[A-Za-z0-9._-]+)+/?")
 # These are GCS objects in both modes. Only PAPER also requires a GCS stop object.
 _GCS_NAMESPACE_KEYS = frozenset({"execution_marker", "capital_state", "baseline_state", "signal_state"})
-_ACCOUNT = {"paper": re.compile(r"DU[0-9]+"), "live": re.compile(r"[UFI][0-9]+")}
+_ACCOUNT = {"paper": re.compile(r"DU[A-Z]?[0-9]+"), "live": re.compile(r"[UFI][0-9]+")}
 _NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution_marker", "capital_state", "stop_object", "baseline_state", "signal_state")
 # (field, environment suffix, pattern). Order is the order of reading only.
 _FIELDS = (

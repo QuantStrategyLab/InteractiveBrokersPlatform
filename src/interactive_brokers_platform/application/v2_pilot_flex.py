@@ -78,15 +78,15 @@ def _section(report: flex.FlexReport, account: str) -> tuple[Element, Element]:
     statements, = root
     statement, = statements
     section, = statement
-    require(root.tag == "FlexQueryResponse" and root.get("type") == "TC")
+    require(root.tag == "FlexQueryResponse" and root.get("type") in {"TC", "TCF"})
     require(set(root.attrib) <= {"type", "queryName"} and statements.tag == "FlexStatements")
     require(set(statements.attrib) <= {"count"})
     require(set(statement.attrib) <= {"accountId", "fromDate", "toDate", "period", "whenGenerated", "status"})
     require(set(section.attrib) <= {"count"})
     require(statements.get("count", "1") == "1" and statement.tag == "FlexStatement")
     require(statement.get("accountId") == account and section.tag == "TradeConfirms")
-    # A successful GetStatement, dates or a generation timestamp alone do not prove finality.
-    if statement.get("status") != "Final":
+    # IBKR live XML omits ``status`` on final statements; reject any explicit non-Final status.
+    if (status := statement.get("status")) is not None and status != "Final":
         raise FlexEvidenceError("TRADE_CONFIRMATION_NOT_FINAL")
     require(section.get("count", str(len(section))) == str(len(section)))
     for node in root.iter():
@@ -114,12 +114,11 @@ def _parse(report: flex.FlexReport, account: str, start: datetime, end: datetime
 
 def require_final_activity(report: flex.FlexReport) -> None:
     root = flex._xml_root(report.content, endpoint="GetStatement")
-    require(root.get("type") == "AF")
+    require(root.tag == "FlexQueryResponse" and root.get("type") == "AF")
     for node in root.iter():
-        if node.tag in _ACTIVITY_EVIDENCE or "status" in node.attrib:
-            if node.get("status") != "Final":
-                section = node.tag if node.tag in _ACTIVITY_EVIDENCE else "Other"
-                raise FlexEvidenceError("ACTIVITY_NOT_FINAL_" + section)
+        if (status := node.get("status")) is not None and status != "Final":
+            section = node.tag if node.tag in _ACTIVITY_EVIDENCE else "Other"
+            raise FlexEvidenceError("ACTIVITY_NOT_FINAL_" + section)
         require(not {"partial", "pending", "provisional", "truncated", "errorCode"} & node.attrib.keys())
 
 

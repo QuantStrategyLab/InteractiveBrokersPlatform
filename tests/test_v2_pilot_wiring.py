@@ -87,6 +87,13 @@ def test_valid_deployment_and_pinned_config():
     assert wiring.broker() is wiring.read_identity().broker
 
 
+def test_valid_deployment_accepts_dur_paper_account():
+    dur = "DUR000001"
+    wiring = wire(env(ACCOUNT_ID=dur, LEASE_STATE=_lease(B + "paper/marker", dur)), accounts=(dur,))
+    assert wiring.load_config(NOW).account_id == dur
+    assert wiring_module._ACCOUNT_NUMBER.sub("<account-id>", f"acct {dur}") == "acct <account-id>"
+
+
 def test_writer_and_lease_isolation():
     for key in ("WRITER_NAMESPACE", "WRITER_GENERATION"):
         assert reason(env(**{key: "a/b"})) == "malformed"

@@ -59,7 +59,7 @@ def load_pilot_config(
         # QPK validates the whole schedule but exposes only the active step.
         or cap.step != 1 or len(json.loads(document)["steps"]) != 1
         or ib_gateway_mode not in ("paper", "live")
-        or not re.fullmatch(r"DU[0-9]+" if ib_gateway_mode == "paper" else r"[UFI][0-9]+", account)
+        or not re.fullmatch(r"DU[A-Z]?[0-9]+" if ib_gateway_mode == "paper" else r"[UFI][0-9]+", account)
         or (limits.target_id, limits.risk_tier, limits.approval_id) != (target_id, risk_tier, approval_id)
         or limits.allowed_quote_sources != {QUOTE_SOURCE}
         or limits.max_half_spread_bps != 10
