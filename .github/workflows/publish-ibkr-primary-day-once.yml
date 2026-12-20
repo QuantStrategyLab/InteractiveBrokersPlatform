@@ -31,6 +31,7 @@ jobs:
   publish:
     if: ${{ github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
+    environment: main-credentials
     timeout-minutes: 15
     steps:
       - name: Require infrastructure variables

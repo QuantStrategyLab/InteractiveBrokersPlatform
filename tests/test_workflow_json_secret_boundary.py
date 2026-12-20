@@ -137,6 +137,14 @@ def test_json_crosses_secret_boundary_before_any_execution(name: str) -> None:
             _assert_notify_route_additional_secret_contract(key, declared, passed)
         elif name == "collect-reconciliation-evidence" and key in RECONCILIATION_BINDING_SECRETS:
             _assert_reconciliation_binding_secret_contract(key, declared, passed)
+        elif name in {"env-sync-drift-check", "execution-report-heartbeat", "runtime-guard"} and key in {
+            "EXECUTION_EVIDENCE_SYNC_TOKEN",
+            "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_TOKEN",
+        }:
+            job_name = {"env-sync-drift-check": "env-sync-drift", "execution-report-heartbeat": "heartbeat", "runtime-guard": "guard"}[name]
+            assert "environment: main-credentials" in _jobs(callee)[job_name]
+            assert f"secrets.{key}" in _jobs(callee)[job_name]
         else:
             assert f"      {key}:\n        required: false" in declared
             value = _expected_default_secret_value(name, key, caller)
