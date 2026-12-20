@@ -43,9 +43,6 @@ on:
         required: false
       TELEGRAM_TOKEN:
         required: false
-      TELEGRAM_BOT_TOKEN:
-        required: false
-
 permissions:
   contents: read
   id-token: write
@@ -57,6 +54,7 @@ jobs:
   env-sync-drift:
     name: Env sync drift (read-only)
     runs-on: ubuntu-latest
+    environment: main-credentials
     timeout-minutes: 15
     permissions:
       contents: read

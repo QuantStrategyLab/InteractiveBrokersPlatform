@@ -26,6 +26,7 @@ jobs:
   recover:
     if: ${{ github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
     runs-on: ubuntu-latest
+    environment: main-credentials
     timeout-minutes: 10
     env:
       QSL_CONSOLE_BASE_URL: ${{ vars.QSL_CONSOLE_BASE_URL }}

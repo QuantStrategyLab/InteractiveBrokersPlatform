@@ -89,6 +89,27 @@ def _unsafe_json_env(text: str) -> list[str]:
     return unsafe
 
 
+MAIN_CREDENTIALS_CALLEE_JOBS = {
+    "env-sync-drift-check": ("env-sync-drift", {"TELEGRAM_BOT_TOKEN"}),
+    "execution-report-heartbeat": ("heartbeat", {"EXECUTION_EVIDENCE_SYNC_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN"}),
+    "runtime-guard": ("guard", {"TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN"}),
+}
+
+
+def _assert_default_or_main_credentials_contract(
+    name: str, key: str, caller: str, callee: str, declared: str, passed: str
+) -> None:
+    entry = MAIN_CREDENTIALS_CALLEE_JOBS.get(name)
+    if entry and key in entry[1]:
+        job_body = _jobs(callee)[entry[0]]
+        assert "environment: main-credentials" in job_body
+        assert f"secrets.{key}" in job_body
+        return
+    assert f"      {key}:\n        required: false" in declared
+    value = _expected_default_secret_value(name, key, caller)
+    assert f"      {key}: ${{{{ {value} }}}}" in passed
+
+
 def _expected_default_secret_value(name: str, key: str, caller: str) -> str:
     if name in {"execution-report-heartbeat", "runtime-guard"} and key == "TELEGRAM_TOKEN":
         value = "secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN"
@@ -138,9 +159,7 @@ def test_json_crosses_secret_boundary_before_any_execution(name: str) -> None:
         elif name == "collect-reconciliation-evidence" and key in RECONCILIATION_BINDING_SECRETS:
             _assert_reconciliation_binding_secret_contract(key, declared, passed)
         else:
-            assert f"      {key}:\n        required: false" in declared
-            value = _expected_default_secret_value(name, key, caller)
-            assert f"      {key}: ${{{{ {value} }}}}" in passed
+            _assert_default_or_main_credentials_contract(name, key, caller, callee, declared, passed)
     for key in PROTECTED:
         assert f"vars.{key}" not in callee
         if key in referenced:
