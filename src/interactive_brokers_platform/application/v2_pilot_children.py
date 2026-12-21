@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 
+from quant_platform_kit.common._pilot_observation_marker import not_submitted
 from quant_platform_kit.common.execution_state import AccountSubmissionSession
 from quant_platform_kit.common.models import OrderIntent
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
@@ -38,6 +39,12 @@ def _matches(session, attempt_id, attempt, intent_id, digest, quantity) -> bool:
             and attempt["intent_id"] == intent_id and attempt["order_sha256"] == digest)
 
 
+def matching_attempt(session, attempts, intent_id, digest, quantity):
+    matches = [(aid, attempt) for aid, attempt in attempts.items()
+               if _matches(session, aid, attempt, intent_id, digest, quantity)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def complete_fill(session, attempt_id, attempt, intent_id, digest, quantity) -> bool:
     return (_matches(session, attempt_id, attempt, intent_id, digest, quantity)
             and attempt["certainty"] == "TERMINAL" and attempt["observation"]["status"] == "Filled"
@@ -70,16 +77,25 @@ def ordinary_child(session, key, item) -> bool:
     return False
 
 
-def _child_fills(session, settlement, attempts, intent_id, digest, quantity) -> int | None:
-    for aid, attempt in attempts.items():
-        if complete_fill(session, aid, attempt, intent_id, digest, quantity):
-            return quantity
-        if ("pilot_resolution" in attempt and attempt["certainty"] == "TERMINAL"
-                and attempt["observation"]["status"] in ("Cancelled", "ApiCancelled")
-                and _matches(session, aid, attempt, intent_id, digest, quantity)):
-            request = settlement._read(aid, CANCEL_REQUEST)
-            if request is not None and not request.get("end_of_day"):
-                return int(attempt["filled_quantity"])
+def _child_fills(session, settlement, attempts, intent_id, digest, metadata) -> int | None:
+    quantity = metadata["quantity"]
+    claimed_intent = metadata.get("intent_id", intent_id)
+    match = matching_attempt(session, attempts, claimed_intent, digest, quantity)
+    if match and not_submitted(match[1]):
+        return 0
+    # Only a definite non-submission can cross an allocation change.
+    if claimed_intent != intent_id:
+        match = matching_attempt(session, attempts, intent_id, digest, quantity)
+    if not match:
+        return None
+    aid, attempt = match
+    if complete_fill(session, aid, attempt, intent_id, digest, quantity):
+        return quantity
+    if ("pilot_resolution" in attempt and attempt["certainty"] == "TERMINAL"
+            and attempt["observation"]["status"] in ("Cancelled", "ApiCancelled")):
+        request = settlement._read(aid, CANCEL_REQUEST)
+        if request is not None and not request.get("end_of_day"):
+            return int(attempt["filled_quantity"])
     return None
 
 
@@ -107,7 +123,7 @@ def next_child(
             return None
         metadata = marker["metadata"]
         digest = _digest(session, symbol, side, seq, metadata)
-        filled = _child_fills(session, settlement, attempts, intent_id, digest, metadata["quantity"])
+        filled = _child_fills(session, settlement, attempts, intent_id, digest, metadata)
         if filled is None:
             return None
         remaining -= filled

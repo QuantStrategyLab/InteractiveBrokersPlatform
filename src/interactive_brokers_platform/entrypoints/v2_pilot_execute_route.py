@@ -21,6 +21,7 @@ from ..application.v2_pilot_route_auth import (
     _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
 )
 from ..application.v2_pilot_signal_inputs import signal_date_for
+from ..application.v2_pilot_storage import storage_scope
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
 from ..application.v2_pilot_wiring_config import PREFIX, load_deployment
 
@@ -125,6 +126,7 @@ def register_execute_route(main) -> None:
     mode = _enabled_mode(main)
     if mode is not None:
         @main.app.post("/v2-pilot-" + mode)
+        @storage_scope()
         def pilot_execute():
             received_at, call = _utc_now(), {"call_id": uuid4().hex}
             response = handle_bound_request(main, mode, "execute", _enabled_mode, partial(_execute, call=call))

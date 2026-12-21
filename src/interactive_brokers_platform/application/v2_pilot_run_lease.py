@@ -12,12 +12,16 @@ from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateS
 from quant_platform_kit.common._account_run_lease import AccountRunLease, Lease, LeaseHolder
 from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity
 from quant_platform_kit.common.execution_state import (
-    AccountSubmissionError, AccountSubmissionGrant, AccountSubmissionSession, ExecutionMarkerStore,
+    AccountSubmissionError, AccountSubmissionGrant, AccountSubmissionSession,
     submission_binding_digest, submission_release_digest,
 )
 from quant_platform_kit.common.models import ExecutionReport
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 
+from .order_settlement import SettlementStore
+from .v2_pilot_children import CANCEL_REQUEST
 from .v2_pilot_rehearsal import PilotCycleReceipt
+from .v2_pilot_storage import PilotMarkers, download_versioned, storage_client, storage_scope
 from .v2_pilot_trade_evidence import TradeEvidence
 
 if TYPE_CHECKING:
@@ -27,6 +31,7 @@ if TYPE_CHECKING:
 REVIEW = "PILOT_BASELINE_OWNER_REVIEW_REQUIRED"
 # None outside registration, roll and approval changes. Nested scheduler entries have their own token.
 _UNCERTAIN: ContextVar[bool | None] = ContextVar("pilot_uncertain_write", default=None)
+_JOURNAL_READS: ContextVar[dict[str, str] | None] = ContextVar("pilot_journal_reads", default=None)
 
 
 def track_writes(*, enabled: bool = True) -> None:
@@ -50,8 +55,11 @@ def _conditional(write, read, document: str) -> bool:
 
 class PilotStore(GcsPilotCapStateStore):
     def __init__(self, uri: str, session: PilotSession | None = None):
-        super().__init__(uri)
+        super().__init__(uri, client_factory=storage_client)
         self.session = session
+
+    def load(self) -> tuple[str | None, int]:
+        return download_versioned(self._blob())
 
     def compare_and_set(self, document, version) -> bool:
         if self.session is not None:  # Main cap already checks in _BoundGuard._save.
@@ -61,21 +69,51 @@ class PilotStore(GcsPilotCapStateStore):
 
 
 class _JournalObjects:
-    def __init__(self, objects):
+    def __init__(self, objects, prefix):
         self.objects = objects
+        self.immutable = (f"{prefix}/account_submissions/v1/", f"{prefix}/ibkr_order_settlement/v1/")
 
     def __getattr__(self, name):
         return getattr(self.objects, name)
+
+    def read_text(self, uri):
+        # Only create-only event and receipt payloads. QPK lists and validates every replay.
+        reads = _JOURNAL_READS.get()
+        if reads is None or not uri.startswith(self.immutable):
+            return self.objects.read_text(uri)
+        if uri in reads:
+            return reads[uri]
+        raw = self.objects.read_text(uri)
+        if raw:
+            reads[uri] = raw
+        return raw
 
     def create_text(self, uri, data, content_type):
         return _conditional(lambda: self.objects.create_text(uri, data, content_type),
                             lambda: self.objects.read_text(uri), data)
 
 
-class PilotJournalStore(ExecutionMarkerStore):
+class PilotJournalStore(PilotMarkers):
     def _object_store(self):
         objects = super()._object_store()
-        return objects if _UNCERTAIN.get() is None else _JournalObjects(objects)
+        if _UNCERTAIN.get() is None and _JOURNAL_READS.get() is None:
+            return objects
+        return _JournalObjects(objects, self.cloud_prefix_uri)
+
+
+class _PilotSettlementStore(SettlementStore):
+    """The IB receipts are outside QPK's journal write checks."""
+    session: PilotSession | None = None
+
+    def _apply_events(self, record, event):
+        super()._apply_events(record, event)
+        record[CANCEL_REQUEST] = event.get(CANCEL_REQUEST)
+
+    def _create(self, attempt, suffix, data):
+        if self.session is None:
+            raise SessionGuardRejected("PILOT_RUN_LEASE_REQUIRED")
+        self.session.require_writer_authority()
+        return super()._create(attempt, suffix, data)
 
 
 def _instance() -> str:
@@ -100,7 +138,7 @@ def _manager(runtime: PilotRuntime, purpose: str) -> AccountRunLease:
         raise AccountSubmissionError("invalid pilot writer binding")
     profile = runtime.binding.strategy_id
     journal = AccountSubmissionSession(
-        ExecutionMarkerStore(local_dir=None, cloud_prefix_uri=ns.execution_marker),
+        PilotMarkers(local_dir=None, cloud_prefix_uri=ns.execution_marker),
         broker="ibkr", account_id=ns.account_id, owner_id=profile, profile=profile,
         intent_id=submission_binding_digest({"entry": purpose}), release_id=submission_release_digest(runtime.release),
         clock=runtime.now, writer_identity=identity,
@@ -115,6 +153,7 @@ def _manager(runtime: PilotRuntime, purpose: str) -> AccountRunLease:
     return manager
 
 
+@storage_scope()
 def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
                    invoke: Callable[[Lease], PilotCycleReceipt], trade: TradeEvidence) -> PilotCycleReceipt:
     def blocked(reason: str) -> PilotCycleReceipt:
@@ -131,6 +170,7 @@ def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
         return blocked("PILOT_RUN_LEASE_UNAVAILABLE")
 
     token = _UNCERTAIN.set(None)
+    reads = _JOURNAL_READS.set({} if purpose in ("run_pilot_live", "run_pilot_rehearsal") else None)
     body_error: BaseException | None = None
     try:
         try:
@@ -144,6 +184,7 @@ def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
         body_error = exc
         raise
     finally:
+        _JOURNAL_READS.reset(reads)
         uncertain = _UNCERTAIN.get()
         _UNCERTAIN.reset(token)
         try:

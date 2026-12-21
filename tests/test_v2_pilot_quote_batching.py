@@ -71,11 +71,11 @@ def test_eight_symbol_universe_batches_tick_by_tick_streams_at_most_four():
         for sym in symbols:
             quote = read(sym)
             assert quote.symbol == sym and quote.ask == Decimal(50)
-        # Batch 1 keeps reqMktData open so a live ask change invalidates fail-closed.
+        # L1 does not update the broker-stamped book or extend its lifetime.
         first_mkt_id = ib.client.reqMktData.call_args_list[0].args[0]
         ib.wrapper.priceSizeTick(first_mkt_id, 2, 50.05, 1)
-        with pytest.raises(Exception, match="PILOT_QUOTE_UNAVAILABLE"):
-            read(symbols[0])
+        assert read(symbols[0]).ask == Decimal(50)
+        assert read(symbols[0]).event_time.timestamp() == T - 2
     assert peak_tbt == 4
     assert not active_tbt
     assert ib.client.reqTickByTickData.call_count == 8
@@ -83,3 +83,22 @@ def test_eight_symbol_universe_batches_tick_by_tick_streams_at_most_four():
     assert ib.client.reqMktData.call_count == 8
     assert ib.client.cancelMktData.call_count == 8
     assert ib.original == tuple(getattr(ib.wrapper, name) for name in HOOKS)
+
+
+def test_early_pacing_wake_is_bounded_and_refuses(monkeypatch):
+    from tests.pilot_live_support import Harness, PilotRuntime
+    from tests.test_v2_pilot_quotes import _attach_streams
+
+    open_quotes = PilotRuntime.open_quotes
+    p = Harness(monkeypatch)
+    p.initialize()
+    monkeypatch.setattr(PilotRuntime, "open_quotes", open_quotes)
+    session = _attach_streams(p)
+    monkeypatch.setattr(v2_pilot_quotes, "time", Mock(monotonic=p.runtime.monotonic))
+    sleep = Mock()
+    p.runtime = replace(p.runtime, sleep=sleep)
+    result = p.run()
+    assert result.reasons == ("PILOT_QUOTE_PACING",) and not p.ib.writes
+    sleep.assert_called_once_with(15)
+    session.client.reqTickByTickData.assert_called_once()
+    session.client.cancelTickByTickData.assert_called_once()

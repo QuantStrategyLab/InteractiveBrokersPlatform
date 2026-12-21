@@ -292,27 +292,47 @@ def test_interrupted_publication_resumes_with_both_locks(monkeypatch):
     assert not p.ib.writes
 
 
-@pytest.mark.parametrize("point", ["execution_coverage", "closing_baselines"])
-def test_roll_failure_after_the_account_sample_keeps_lease(monkeypatch, point):
-    # z120 R1 acceptance: a slow confirmation or quote recheck after the stable
-    # account read used to release the lease before the sample was protected.
+def test_roll_coverage_interruption_precedes_quotes_and_account_sample(monkeypatch):
     from interactive_brokers_platform.application import v2_pilot_measurement as measurement
 
     p = _registered(monkeypatch)
+    before = _saved(p), _cap(p)
     with monkeypatch.context() as fault:
-        target = measurement if point == "execution_coverage" else roll
+        opened, sampled = Mock(), Mock()
+        fault.setattr(support.PilotRuntime, "open_quotes", opened)
+        fault.setattr(measurement, "_read_account", sampled)
+        fault.setattr(measurement, "execution_coverage", Mock(side_effect=SystemExit))
+        with pytest.raises(SystemExit):
+            _run(p, 0, loss=True)
+    opened.assert_not_called()
+    sampled.assert_not_called()
+    assert before == (_saved(p), _cap(p)) and not p.ib.writes
+    assert json.loads(p.objects[p.runtime.lease_state])["state"] == "released"
+
+
+@pytest.mark.parametrize("point", ["stable_book", "closing_baselines"])
+def test_roll_failure_after_the_account_sample_keeps_lease(monkeypatch, point):
+    # Interrupt after the account refresh, before the observation can be recorded.
+    from interactive_brokers_platform.application import v2_pilot_measurement as measurement
+
+    p = _registered(monkeypatch)
+    before = p.ib.refreshes
+    with monkeypatch.context() as fault:
+        target = measurement if point == "stable_book" else roll
         fault.setattr(target, point, Mock(side_effect=SystemExit))
         with pytest.raises(SystemExit):
             _run(p, 0, loss=True)
+    assert p.ib.refreshes > before
     _assert_held(p, 300)
 
 
-def test_roll_interrupted_as_the_account_read_returns_keeps_lease(monkeypatch):
+@pytest.mark.parametrize("paper", [False, True])
+def test_roll_interrupted_as_the_account_read_returns_keeps_lease(monkeypatch, paper):
     # z120 R1 round 2: an interrupt right after the stable account read, before
     # any later step, must not release the lease.
     from interactive_brokers_platform.application import v2_pilot_measurement as measurement
 
-    p = _registered(monkeypatch)
+    p = _registered(monkeypatch, paper)
     read = measurement._read_account
 
     def interrupt(*args, **kwargs):

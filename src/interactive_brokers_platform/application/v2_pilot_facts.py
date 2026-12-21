@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from typing import Any
@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotAccountFacts
 from quant_platform_kit.common.pilot_reservations import PilotFill, PilotRiskFacts
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 from quant_platform_kit.risk.pilot_execution_limits import (
     PilotExposureFacts, PilotLossFacts, PilotQuote, PilotReservation,
 )
@@ -61,6 +62,14 @@ class PilotSnapshot:
     cash_event_reason: str | None
     # Executions still lacking a commission report; the caller may wait and read again before using the facts.
     unreported: tuple[str, ...] = ()
+    costs: Mapping[str, Decimal] = field(default_factory=dict)
+
+    def with_quotes(self, quotes: Mapping[str, PilotQuote]) -> PilotSnapshot:
+        exposure = replace(self.risk.exposure, quotes=quotes)
+        capital = _capital(exposure.holdings, self.costs, quotes)
+        buys = sum((p.notional_bound for p in exposure.working if p.side == "buy"), _ZERO)
+        account = replace(self.risk.account, deployed_capital=capital + buys)
+        return replace(self, risk=replace(self.risk, account=account, exposure=exposure))
 
 
 def _require(ok: bool) -> None:
@@ -80,11 +89,13 @@ def _shares(value: Any) -> Decimal:
 
 def _check_observation(row: Any, now: datetime) -> None:
     _require(not getattr(row, "stale", False))
-    for field in ("as_of", "observed_at"):
-        _require(getattr(row, field, now) == now)
+    for stamp in ("as_of", "observed_at"):
+        _require(getattr(row, stamp, now) == now)
 
 
-def _account_values(ib: Any, account: str, now: datetime) -> tuple[dict[str, Decimal], bool]:
+def _account_values(
+    ib: Any, account: str, now: datetime, before_sample: Callable[[], None] | None,
+) -> tuple[dict[str, Decimal], bool]:
     # Observe the very same bounded account download as the native cash check.
     # ib_insync AccountValue has no timestamp. Never synthesize simultaneity
     # from separate cache reads. Honor explicit timestamps on stamped feeds.
@@ -95,6 +106,8 @@ def _account_values(ib: Any, account: str, now: datetime) -> tuple[dict[str, Dec
 
     ib.accountValueEvent.connect(observe)
     try:
+        if before_sample is not None:
+            before_sample()
         settled = _settled_cash_for_currency(ib, currency="USD", account_ids=(account,))
     finally:
         ib.accountValueEvent.disconnect(observe)
@@ -291,7 +304,7 @@ def _confirm_book(read_book: Any, book: Any) -> tuple[Any, bool]:
 def _read_account(
     ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline | None, now: datetime,
     quotes: Mapping[str, PilotQuote], order_keys: OrderKeys, day_start: datetime,
-    include_overnight: bool = False,
+    include_overnight: bool = False, before_sample: Callable[[], None] | None = None,
 ) -> tuple[Any, dict[str, Decimal], bool]:
     def read_book():
         # Freeze each response before the next request can update live IB objects.
@@ -304,8 +317,13 @@ def _read_account(
     try:
         ib.RequestTimeout = min(timeout, 10) if timeout > 0 else 10
         ib.RaiseRequestErrors = True
-        book = read_book()
-        values, nav_consistent = _account_values(ib, config.account_id, now)
+        try:
+            book = read_book()
+        except Exception as exc:
+            if before_sample is None:
+                raise
+            raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
+        values, nav_consistent = _account_values(ib, config.account_id, now, before_sample)
         book, stable = _confirm_book(read_book, book)
     finally:
         ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
@@ -327,16 +345,20 @@ def _holdings_capital(
     shares: Mapping[str, int], positions: Mapping[str, tuple[Decimal, Decimal]],
     quotes: Mapping[str, PilotQuote],
 ) -> tuple[dict[str, Decimal], Decimal]:
-    holdings = {}
+    holdings = {s: Decimal(qty) for s, qty in shares.items()}
+    return holdings, _capital(holdings, {s: positions[s][1] for s in holdings}, quotes)
+
+
+def _capital(
+    holdings: Mapping[str, Decimal], costs: Mapping[str, Decimal], quotes: Mapping[str, PilotQuote],
+) -> Decimal:
     capital = _ZERO
-    for symbol, count in shares.items():
-        qty, cost = Decimal(count), positions[symbol][1]
+    for symbol, qty in holdings.items():
         quote = quotes[symbol]
         ask = _number(quote.ask)
         _require(quote.symbol == symbol and quote.currency == "USD" and ask > 0)
-        holdings[symbol] = qty
-        capital += qty * max(cost, ask)
-    return holdings, capital
+        capital += qty * max(costs[symbol], ask)
+    return capital
 
 
 def _sellable_buys(
@@ -391,6 +413,7 @@ def collect_pilot_facts(
     flex_report: FlexReport,
     quotes: Mapping[str, PilotQuote],
     order_keys: OrderKeys,
+    before_sample: Callable[[], None] | None = None,
 ) -> PilotSnapshot:
     """Read one account cycle. Advance cash and positions only after reconciliation.
 
@@ -399,7 +422,9 @@ def collect_pilot_facts(
     account, limits = config.account_id, config.limits
     day_start = _check_window(ib, config, baseline, now)
     day_flow, pilot_flow, clean = _flows(flex_report, baseline)
-    book, values, nav_consistent = _read_account(ib, config, baseline, now, quotes, order_keys, day_start)
+    book, values, nav_consistent = _read_account(
+        ib, config, baseline, now, quotes, order_keys, day_start, before_sample=before_sample,
+    )
 
     positions, orders, executions = book
     fills = tuple(fill for fill, _, _, when, _, _ in executions.values() if when >= day_start)
@@ -418,6 +443,7 @@ def collect_pilot_facts(
 
     working = tuple(item[0] for item in orders.values())
     holdings, capital = _holdings_capital(shares, positions, quotes)
+    costs = {s: positions[s][1] for s in holdings}
     sellable, buys = _sellable_buys(orders, fills, holdings)
     risk = _build_risk(
         config, baseline, now, quotes, values, (clean, nav_consistent, events.explained),
@@ -426,4 +452,4 @@ def collect_pilot_facts(
     pending_costs = limits.fee_buffer_usd * len(working)
     available = settled - buys - limits.cash_reserve_usd - pending_costs - limits.fee_buffer_usd
     unreported = tuple(eid for eid, row in executions.items() if row[4] is None)
-    return PilotSnapshot(risk, cash, settled, available, events.reason, unreported)
+    return PilotSnapshot(risk, cash, settled, available, events.reason, unreported, costs)

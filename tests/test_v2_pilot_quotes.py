@@ -15,6 +15,7 @@ from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
 from interactive_brokers_platform.application.v2_pilot_market import BrokerQuote, read_pilot_market
 from interactive_brokers_platform.application import v2_pilot_quotes
 from interactive_brokers_platform.application.v2_pilot_quotes import build_quote_reader
+from tests.pilot_live_support import repeat_quotes
 from tests.test_v2_pilot_config import NOW, config
 
 BOOK, LAST = 71, 72
@@ -155,13 +156,12 @@ def test_unknown_symbol_never_qualifies():
 
 
 @pytest.mark.parametrize("events", [
-    [], TYPES, [*TYPES, BID], [*TYPES, TRADE], [BID, TRADE],
+    [], TYPES, [*TYPES, TRADE], [BID, TRADE],
     [TYPES[0], BID, TRADE], [TYPES[1], BID, TRADE],
     [("marketDataType", 999, 1), BID, TRADE],
     [BID, *EVENTS], [*TYPES, TRADE, (BID[0], LAST, *BID[2:])],
     [*TYPES, BID, (TRADE[0], BOOK, *TRADE[2:])],
     [*TYPES, (BID[0], BOOK, T), *EVENTS],
-    [*TYPES, (TRADE[0], LAST, 77, T), *EVENTS],
 ])
 def test_no_mixing_missing_unconfirmed_or_wrong_streams(events):
     ib = Session()
@@ -184,10 +184,7 @@ def test_non_live_type_latches_even_after_complete_ticks(stream, kind):
 @pytest.mark.parametrize("event, position, value", [
     (BID, 2, None), (BID, 2, 0), (BID, 2, True), (BID, 2, T * 1000),
     (BID, 3, 0), (BID, 3, float("nan")), (BID, 3, 51), (BID, 4, None),
-    (BID, 4, float("inf")), (TRADE, 2, 77.0), (TRADE, 2, True),
-    (TRADE, 3, None), (TRADE, 3, -1), (TRADE, 3, float(T)),
-    (TRADE, 3, "0;1;1000;0;0;true"), (TRADE, 3, "NaN;1;1000;0;0;true"),
-    (TRADE, 3, "50;1;-1;0;0;true"), (TRADE, 3, "50;1;bad;0;0;true"),
+    (BID, 4, float("inf")),
 ])
 def test_bad_tick_cannot_be_repaired_by_later_event(event, position, value):
     ib = Session()
@@ -270,7 +267,7 @@ def test_failure_always_restores_hooks_and_cancels_both_requests(fault):
 
 
 @pytest.mark.parametrize("stale", ["book", "trade", "neither"])
-def test_market_gate_evaluates_both_raw_times(stale):
+def test_market_gate_uses_only_raw_book_time(stale):
     ib = Session()
     if stale == "trade":
         ib.events[-1] = (*TRADE[:3], f"50;1;{(T - 20) * 1000};100;50;true")
@@ -281,7 +278,7 @@ def test_market_gate_evaluates_both_raw_times(stale):
             ib, limits=replace(LIMITS, calendar_version=version("pandas_market_calendars")),
             read_quote=read, utc_now=lambda: NOW, monotonic=lambda: 0,
         )
-    if stale == "neither":
+    if stale != "book":
         assert result.quotes["QLD"].as_of == NOW - timedelta(seconds=2)
     else:
         assert not result.quotes and result.reason == "PILOT_QUOTE_TIME"
@@ -381,19 +378,20 @@ def _run_with_final_bid_ask(monkeypatch, paper, book, bid, ask):
     # GLDM is subscribed first, followed by QLD and QNDX.
     for offset in (2, 4):
         session.events.extend((method, req + offset, *fields) for method, req, *fields in EVENTS)
+    repeat_quotes(monkeypatch, pilot, session)
     ib = pilot.ib
     reads = 0
 
     def positions():
         nonlocal reads
         reads += 1
-        if reads == 3:
-            session.sdk.client.decoder.interpret(["99", str(book), "3", str(T - 1), bid, ask, "1", "1", "0"])
+        if reads == 5:
+            session.sdk.client.decoder.interpret(["99", str(book + 6), "3", str(T - 1), bid, ask, "1", "1", "0"])
         return ib.positions
 
     ib.reqPositions = positions
     receipt = run_pilot_rehearsal(runtime=pilot.runtime, signal_date=DAY) if paper else pilot.run()
-    assert reads >= 4, receipt.reasons
+    assert reads >= 6, receipt.reasons
     return pilot, receipt
 
 
@@ -402,7 +400,7 @@ def _run_with_final_bid_ask(monkeypatch, paper, book, bid, ask):
     (BOOK, "49.80", "50.00", "PILOT_QUOTE_SPREAD"),
     (BOOK, "49.49", "49.50", "PILOT_LIMIT_DEVIATION"),
     (BOOK, "49.98", "50.00", None),
-    (BOOK + 4, "50.00", "50.01", "PILOT_QUOTE_CHANGED"),
+    (BOOK + 4, "50.00", "50.01", None),
     (BOOK + 4, "49.94", "50.00", "PILOT_LIMIT_DEVIATION"),
 ])
 def test_bid_ask_during_final_positions(monkeypatch, paper, book, bid, ask, reason):
@@ -446,6 +444,7 @@ def _streaming_cycle(monkeypatch):
     session = _attach_streams(live)
     for method, req, *fields in EVENTS:
         session.events.append((method, req + 2, *fields))
+    repeat_quotes(monkeypatch, live, session)
     return live, session
 
 
@@ -462,7 +461,7 @@ def test_stream_loss_before_placement(monkeypatch, timing, codes):
     delivered = []
 
     def interrupt():
-        if ib.qualified == 3 and not delivered:
+        if ib.qualified == 5 and not delivered:
             for code in codes:
                 if code != 1100:
                     ib.now += timedelta(seconds=2)
@@ -484,7 +483,7 @@ def test_stream_loss_before_placement(monkeypatch, timing, codes):
     else:
         assert receipt.status == "blocked" and receipt.reasons == ("PILOT_QUOTE_UNAVAILABLE",)
         assert not ib.writes and not live.risk.read_state().pending
-    assert ib.client.reqTickByTickData.call_count == ib.client.reqMktData.call_count == 2
+    assert ib.client.reqTickByTickData.call_count == ib.client.reqMktData.call_count == 4
     assert len(session.errorEvent) == session.original_listeners
 
 
@@ -539,13 +538,14 @@ def test_daily_loss_persists_when_scaling_reader_construction_times_out(monkeypa
     assert live.risk.read_state().daily_latched_at == ib.now
     read_state.side_effect = None
     _mark_position(live, session, 48, recovery_seconds)
+    live.runtime = replace(live.runtime, sleep=lambda delay: _mark_position(live, session, 48, delay))
     receipt = live.run()
     assert receipt.status == "blocked" and "PILOT_DAILY_LOSS_LATCHED" in receipt.reasons
     assert read_state.call_count == 19 and not ib.writes
 
 
 @pytest.mark.parametrize("stale_final", [False, True])
-def test_streams_once_per_symbol_through_commission_retries_and_final(monkeypatch, stale_final):
+def test_streams_reopened_after_commission_wait_and_before_reservation(monkeypatch, stale_final):
     from interactive_brokers_platform.application import v2_pilot_live_factory as factory
 
     live, session = _streaming_cycle(monkeypatch)
@@ -556,44 +556,42 @@ def test_streams_once_per_symbol_through_commission_retries_and_final(monkeypatc
     def observe(**kwargs):
         snapshot = collect(**kwargs)
         snapshots.append(snapshot)
-        ib.client.cancelMktData.assert_not_called()
-        ib.client.cancelTickByTickData.assert_not_called()
+        cancelled = min(len(snapshots) - 1, 3) * 2
+        assert ib.client.cancelMktData.call_count == ib.client.cancelTickByTickData.call_count == cancelled
         if len(snapshots) < 3:
             return replace(snapshot, unreported=("synthetic",))
         return snapshot
 
     def qualify():
-        if stale_final and ib.qualified == 3:
-            ib.wrapper.tickString(LAST, 77, f"50;1;{(T - 20) * 1000};100;50;true")
+        if stale_final and ib.qualified == 9:
+            ib.wrapper.tickByTickBidAsk(BOOK + 12, T - 20, 49.99, 50, 1, 1, None)
 
     ib.on_qualify = qualify
-    live.runtime = replace(live.runtime, sleep=lambda _: None)
     monkeypatch.setattr(factory, "collect_pilot_facts", observe)
     result = live.run()
     if stale_final:
         assert result.reasons == ("PILOT_QUOTE_TIME",) and not ib.writes
-        assert len(snapshots) == 3
+        assert len(snapshots) == 4
     else:
         assert result.status == "completed", result.reasons
-        assert len(snapshots) == 4 and len(ib.writes) == 1
+        assert len(snapshots) == 5 and len(ib.writes) == 1
         assert ib.writes[0][0].conId == 123
-    ib.waitOnUpdate.assert_called_once()
-    assert ib.qualified == 3
+    assert ib.waitOnUpdate.call_count == 4 and ib.qualified == 9
     assert [(c.args[1].conId, c.args[2]) for c in ib.client.reqTickByTickData.call_args_list] == [
         (123, "BidAsk"), (987, "BidAsk"),
-    ]
+    ] * 4
     assert [(c.args[1].conId, c.args[2]) for c in ib.client.reqMktData.call_args_list] == [
         (123, "375"), (987, "375"),
-    ]
-    assert ib.client.cancelTickByTickData.call_args_list == [call(73), call(71)]
-    assert ib.client.cancelMktData.call_args_list == [call(74), call(72)]
+    ] * 4
+    assert ib.client.cancelTickByTickData.call_args_list == [call(k + n) for n in range(0, 16, 4) for k in (73, 71)]
+    assert ib.client.cancelMktData.call_args_list == [call(k + n) for n in range(0, 16, 4) for k in (74, 72)]
     assert session.original == tuple(getattr(ib.wrapper, name) for name in HOOKS)
 
 def test_quote_cleanup_disconnect_cannot_mask_unknown_submission(monkeypatch):
     from tests.pilot_outcome_support import _unknown_submission
 
     live, session = _streaming_cycle(monkeypatch)
-    session.client.cancelMktData.side_effect = ConnectionError()
+    session.client.cancelMktData.side_effect = [None, None, ConnectionError(), ConnectionError()]
     _unknown_submission(live, "disconnect")
-    assert session.client.cancelMktData.call_count == session.client.cancelTickByTickData.call_count == 2
+    assert session.client.cancelMktData.call_count == session.client.cancelTickByTickData.call_count == 4
     assert session.original == tuple(getattr(session.wrapper, name) for name in HOOKS)

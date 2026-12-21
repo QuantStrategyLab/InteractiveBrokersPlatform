@@ -99,19 +99,16 @@ class _Capture:
         self.types: dict[int, int] = {}
         self.book: tuple[datetime, Decimal, Decimal] | None = None
         self.trade: tuple[datetime, Decimal] | None = None
-        self.tbt_closed = False
         self.invalid = False
 
-    def _check_closed_quote(self, fields: tuple[Any, ...]) -> None:
-        tick, price, *_ = fields
-        if tick not in (1, 2):
-            return
-        if self.book is None:
-            raise ValueError
-        live_px = exact_decimal(price, "quote")
-        expected = self.book[1] if tick == 1 else self.book[2]
-        if live_px <= 0 or live_px != expected:
-            raise ValueError
+    def _record_trade(self, fields: tuple[Any, ...]) -> None:
+        try:
+            tick, value = fields
+            if type(tick) is int and tick == 77 and self.last_id in self.live:
+                self.trade = _trade(value)
+        except (ValueError, TypeError, ArithmeticError, OSError):
+            # A malformed diagnostic print says nothing about the BidAsk event.
+            self.trade = None
 
     def _record(self, method: str, req_id: int, fields: tuple[Any, ...]) -> None:
         if type(req_id) is not int:
@@ -124,13 +121,7 @@ class _Capture:
                 raise ValueError
             self.live.add(req_id)
         elif method == "tickString" and req_id == self.last_id:
-            tick, value = fields
-            if type(tick) is not int:
-                raise ValueError
-            if tick == 77:
-                if req_id not in self.live:
-                    raise ValueError
-                self.trade = _trade(value)
+            self._record_trade(fields)
         elif method == "tickByTickBidAsk" and req_id == self.bid_ask_id and req_id in self.live:
             seconds, bid, ask, *_ = fields
             bid = exact_decimal(bid, "bid")
@@ -141,11 +132,14 @@ class _Capture:
         else:
             raise ValueError
 
+    def ready(self) -> bool:
+        return not self.invalid and self.book is not None and self.last_id in self.live
+
     def read(self, symbol: str) -> BrokerQuote:
-        if self.invalid or self.book is None or self.trade is None:
+        if not self.ready() or self.book is None:
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
         event_time, bid, ask = self.book
-        trade_time, trade = self.trade
+        trade_time, trade = self.trade or (None, None)
         return BrokerQuote(symbol, "USD", "STK", QUOTE_SOURCE, 1, bid, ask, event_time, trade, trade_time)
 
 
@@ -162,13 +156,13 @@ class QuoteEvidence:
 
     def healthy(self) -> bool:
         return self.active and not self.invalidated and bool(self.streams) and all(
-            not s.invalid and s.book and s.trade for s in self.streams.values()
+            s.ready() for s in self.streams.values()
         )
 
     def heartbeat(self, now: datetime) -> dict[str, object]:
         if not self.healthy():
             return build_broker_heartbeat_observation("market_data", "failed", now)
-        oldest = min(tick[0] for s in self.streams.values() for tick in (s.book, s.trade) if tick)
+        oldest = min(s.book[0] for s in self.streams.values() if s.book)
         return build_broker_heartbeat_observation("market_data", "ok", oldest, self.latency_ms)
 
     def report(self, sampled: Mapping[str, PilotQuote]) -> dict[str, Any]:
@@ -186,29 +180,19 @@ class QuoteEvidence:
 
 def _intercept(
     requests: dict[int, _Capture],
-    closed_req_ids: set[int],
     method: str,
     original: Callable[..., object],
 ) -> Callable[..., None]:
     def callback(req_id: int, *fields: Any) -> None:
-        if req_id in closed_req_ids:
-            return
         capture = requests.get(req_id)
         if capture is None:
             original(req_id, *fields)
             return
-        # reqMktData also emits ordinary price and size ticks. Ignore tickSize
-        # and active-stream priceSizeTick; after a batch closes its tick-by-tick
-        # stream, priceSizeTick detects any live bid/ask change fail-closed.
-        if method == "tickSize" or (method == "priceSizeTick" and not capture.tbt_closed):
+        # Only a broker-stamped BidAsk callback can replace the captured book.
+        if method in ("priceSizeTick", "tickSize"):
             return
         try:
-            if method == "priceSizeTick":
-                if req_id != capture.last_id:
-                    raise ValueError
-                capture._check_closed_quote(fields)
-            else:
-                capture._record(method, req_id, fields)
+            capture._record(method, req_id, fields)
         except (ValueError, TypeError, ArithmeticError, OSError):
             # The SDK may swallow exceptions. A bad tick or downgrade is
             # terminal for this cycle even if a good tick follows it.
@@ -228,6 +212,21 @@ def _pace(con_id: int) -> None:
         if con_id in _last_request and now - _last_request[con_id] < 15:
             raise PilotLimitError("PILOT_QUOTE_PACING")
         _last_request[con_id] = now
+
+
+def wait_for_pacing(limits: PilotExecutionLimits, sleep: Callable[[float], None]) -> None:
+    """Wait once before timing a recapture. _pace still rejects an early wake or a race."""
+    with _pacing_lock:
+        now = time.monotonic()
+        due = max(_last_request.get(contract_pin(limits, s).con_id, now - 15) + 15
+                  for s in limits.allowed_symbols)
+    if due > now:
+        sleep(min(15, due - now))
+
+
+def live_batch(limits: PilotExecutionLimits, symbol: str, holdings: Mapping[str, Decimal]) -> tuple[str, ...]:
+    priority = dict.fromkeys((symbol, *sorted(holdings), *sorted(limits.allowed_symbols)))
+    return tuple(s for s in priority if s in limits.allowed_symbols)[:_MAX_CONCURRENT_TICK_BY_TICK]
 
 
 def _subscribe(
@@ -255,16 +254,20 @@ def _subscribe_batches(
     ib: Any,
     stack: ExitStack,
     requests: dict[int, _Capture],
-    closed_req_ids: set[int],
     contracts: Mapping[str, Stock],
+    live: tuple[str, ...],
     evidence: QuoteEvidence,
     deadline: float,
 ) -> None:
-    items = list(contracts.items())
+    if len(live) > _MAX_CONCURRENT_TICK_BY_TICK:
+        raise PilotLimitError("PILOT_QUOTE_INVALID")
+    items = [(s, c) for s, c in contracts.items() if s not in live]
     batches = [
         items[i : i + _MAX_CONCURRENT_TICK_BY_TICK]
         for i in range(0, len(items), _MAX_CONCURRENT_TICK_BY_TICK)
     ]
+    if live:
+        batches.append([(s, contracts[s]) for s in live])
     for idx, batch in enumerate(batches):
         is_last = idx == len(batches) - 1
         tbt_stack = stack if is_last else ExitStack()
@@ -278,17 +281,15 @@ def _subscribe_batches(
             if not is_last:
                 tbt_stack.close()
                 for capture in batch_captures.values():
-                    capture.tbt_closed = True
                     requests.pop(capture.bid_ask_id, None)
-                    closed_req_ids.add(capture.bid_ask_id)
 
 
 def _open(
     ib: Any, limits: PilotExecutionLimits, timeout: float, stack: ExitStack, evidence: QuoteEvidence,
+    live: tuple[str, ...],
 ) -> Callable[[str], BrokerQuote]:
     pins = {s: contract_pin(limits, s) for s in sorted(limits.allowed_symbols)}
     requests: dict[int, _Capture] = {}
-    closed_req_ids: set[int] = set()
 
     def on_error(req_id: int, code: int, *_: Any) -> None:
         if type(code) is int:
@@ -307,12 +308,12 @@ def _open(
         if not callable(original):
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
         stack.callback(setattr, ib.wrapper, name, original)
-        setattr(ib.wrapper, name, _intercept(requests, closed_req_ids, name, original))
+        setattr(ib.wrapper, name, _intercept(requests, name, original))
 
     ib.reqMarketDataType(1)
     deadline = time.monotonic() + timeout
     streams = evidence.streams
-    _subscribe_batches(ib, stack, requests, closed_req_ids, contracts, evidence, deadline)
+    _subscribe_batches(ib, stack, requests, contracts, live, evidence, deadline)
 
     def read_quote(symbol: str) -> BrokerQuote:
         if evidence.invalidated or not evidence.active or streams is not evidence.streams:
@@ -336,7 +337,7 @@ def _wait_for_ticks(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        if all(stream.book and stream.trade for stream in streams.values()):
+        if all(stream.ready() for stream in streams.values()):
             return
         if not ib.waitOnUpdate(timeout=remaining):
             break
@@ -346,6 +347,7 @@ def _wait_for_ticks(
 @contextmanager
 def build_quote_reader(
     ib: Any, *, limits: PilotExecutionLimits, source: str, evidence: QuoteEvidence | None = None,
+    live: tuple[str, ...] = (),
 ) -> Iterator[Callable[[str], BrokerQuote]]:
     """Open once, wait for initial live events, then serve only in-memory reads."""
     if evidence is None:
@@ -362,7 +364,7 @@ def build_quote_reader(
             timeout = float(exact_decimal(ib.RequestTimeout, "timeout"))
             if not math.isfinite(timeout) or timeout <= 0:
                 raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
-            reader = _open(ib, limits, timeout, stack, evidence)
+            reader = _open(ib, limits, timeout, stack, evidence, live)
         except PilotLimitError:
             raise
         except Exception:

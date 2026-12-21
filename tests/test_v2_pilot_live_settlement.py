@@ -6,11 +6,11 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common.execution_state import AccountSubmissionSession
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
 
+from interactive_brokers_platform.application.v2_pilot_run_lease import PilotStore
 from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
 from tests.pilot_live_support import Harness, TradingIB
 from tests.pilot_outcome_support import (
@@ -328,12 +328,12 @@ def test_unreadable_cap_preserves_failure_receipt(live, monkeypatch, rejected):
         calls += 1
         original(self, **kwargs)
         if calls == 2 and rejected:
-            monkeypatch.setattr(GcsPilotCapStateStore, "load", unavailable)
+            monkeypatch.setattr(PilotStore, "load", unavailable)
             raise PilotCapRejected("STATE_CONFLICT")
 
     def timeout(*args):
         place(*args)
-        monkeypatch.setattr(GcsPilotCapStateStore, "load", unavailable)
+        monkeypatch.setattr(PilotStore, "load", unavailable)
         raise TimeoutError()
 
     monkeypatch.setattr(PilotReservationGuard, "require_bound", require_bound)

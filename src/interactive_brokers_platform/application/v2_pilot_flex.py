@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 import re
+import time as clock
 from xml.etree.ElementTree import Element
 
 from . import ibkr_flex_source as flex
@@ -122,15 +123,32 @@ def require_final_activity(report: flex.FlexReport) -> None:
         require(not {"partial", "pending", "provisional", "truncated", "errorCode"} & node.attrib.keys())
 
 
-def flex_readers(account: str, env: Mapping[str, str]) -> tuple[
+def flex_readers(
+    account: str, env: Mapping[str, str], *,
+    sleep: Callable[[float], None] = clock.sleep, monotonic: Callable[[], float] = clock.monotonic,
+) -> tuple[
     Callable[[], flex.FlexReport], Callable[[datetime, datetime], TradeConfirmations],
 ]:
     token, activity, confirmations = (_secret(env, name) for name in (TOKEN, ACTIVITY, CONFIRMATIONS))
     if activity.lstrip("0") == confirmations.lstrip("0"):
         raise PilotWiringError("flex_query_overlap")
 
+    def download(query: str, *, from_date: str | None = None, to_date: str | None = None) -> flex.FlexReport:
+        deadline = monotonic() + 60
+        request = flex.request_activity_flex_report(token=token, query_id=query, from_date=from_date, to_date=to_date)
+        for attempt in range(12):
+            if monotonic() >= deadline:
+                break
+            try:
+                return flex.collect_activity_flex_xml(request)
+            except flex.FlexReportPending:
+                if attempt == 11 or deadline - monotonic() <= 5:
+                    raise
+                sleep(5)
+        raise flex.FlexReportPending(request)
+
     def read_flex() -> flex.FlexReport:
-        report = flex.fetch_activity_flex_xml(token=token, query_id=activity)
+        report = download(activity)
         flex.verify_report_accounts(report, expected_account_ids=(account,))
         require_final_activity(report)
         return report
@@ -139,11 +157,10 @@ def flex_readers(account: str, env: Mapping[str, str]) -> tuple[
         require(start.utcoffset() is not None and end.utcoffset() is not None and start < end)
         local_end = end.astimezone(_ET)
         last = local_end.date() + timedelta(days=int(local_end.time() > time(20)))
-        request = flex.request_activity_flex_report(
-            token=token, query_id=confirmations,
+        report = download(
+            confirmations,
             from_date=start.astimezone(_ET).date().isoformat(), to_date=last.isoformat(),
         )
-        report = flex.collect_activity_flex_xml(request)
         try:
             return _parse(report, account, start, end)
         except FlexEvidenceError:

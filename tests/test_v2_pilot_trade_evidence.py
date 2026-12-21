@@ -14,7 +14,7 @@ from interactive_brokers_platform.application import v2_pilot_live_orders as ord
 from interactive_brokers_platform.application.v2_pilot_bound_guard import _BoundGuard
 from interactive_brokers_platform.application.v2_pilot_rehearsal import PilotCheck
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
-from tests.pilot_live_support import Harness
+from tests.pilot_live_support import Harness, age_after_reservation
 from tests.test_v2_pilot_facts import DAY
 from tests.test_v2_pilot_per_call import _configure, _fill_buy
 from tests.test_v2_pilot_requote import _closed, _start, _tick
@@ -73,7 +73,7 @@ def test_guard_operands_and_two_distinct_fuse_reads(live, monkeypatch):
     # The worst broker clock endpoint is one second beyond the diagnostic midpoint.
     _assert_check(final.clock_offset_seconds, 1, limit.max_clock_skew_seconds)
     _assert_check(final.quote_age_seconds["QLD.quote"], 1, limit.max_quote_age_seconds)
-    _assert_check(final.quote_age_seconds["QLD.trade"], 1, limit.max_quote_age_seconds)
+    assert set(final.quote_age_seconds) == {"QLD.quote"}
 
 
 @pytest.mark.parametrize("fault", ["approval", "identity", "permit", "fuse"])
@@ -189,12 +189,12 @@ def test_final_bound_error_exposes_only_public_codes(live, monkeypatch, timeout)
     assert live.ns.account_id not in json.dumps(asdict(e), default=str)
 
 
-def test_quote_age_uses_the_last_guard_clock(live):
+def test_quote_age_uses_the_last_guard_clock(live, monkeypatch):
     def delay():
         if live.reads == 2:
             live.ib.now += timedelta(seconds=4)
 
-    live.quote = replace(live.quote, event_time=live.ib.now - timedelta(seconds=8))
+    age_after_reservation(monkeypatch, live, 8)
     live.on_control = delay
     receipt = live.run()
     assert receipt.reasons == ("PILOT_QUOTE_TIME",)

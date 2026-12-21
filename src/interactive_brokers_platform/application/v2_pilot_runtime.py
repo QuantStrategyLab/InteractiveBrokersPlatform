@@ -29,7 +29,7 @@ from .v2_pilot_children import ChildLookup
 from .v2_pilot_facts import OrderKeys, PilotSnapshot
 from .v2_pilot_live_outcomes import _REVIEW, _WorkingAttempts
 from .v2_pilot_market import BrokerQuote
-from .v2_pilot_quotes import QuoteEvidence, build_quote_reader
+from .v2_pilot_quotes import QuoteEvidence, build_quote_reader, wait_for_pacing
 from .v2_pilot_rehearsal import PaperApproval, PaperIdentity, PilotNamespace, PilotReconciliation
 from .v2_pre_submit_guard import V2PreSubmitGuardConfig, validate_v2_pre_submit_guard_config
 
@@ -92,8 +92,13 @@ class PilotRuntime:
     quote_evidence: QuoteEvidence = field(default_factory=QuoteEvidence, compare=False, repr=False)
     _working: _WorkingAttempts = field(default_factory=dict, compare=False, repr=False)
 
-    def open_quotes(self, limits: PilotExecutionLimits) -> AbstractContextManager[Callable[[str], BrokerQuote]]:
-        return build_quote_reader(self.ib, limits=limits, source=self.quote_source, evidence=self.quote_evidence)
+    def open_quotes(
+        self, limits: PilotExecutionLimits, live: tuple[str, ...] | None = None,
+    ) -> AbstractContextManager[Callable[[str], BrokerQuote]]:
+        if live is not None:
+            wait_for_pacing(limits, self.sleep)
+        return build_quote_reader(self.ib, limits=limits, source=self.quote_source,
+                                  evidence=self.quote_evidence, live=live or ())
 
     def approved(self) -> PilotRuntimeConfig:
         return load_pilot_config(

@@ -66,7 +66,11 @@ def test_the_executor_is_called_only_from_the_choke_point():
 
 
 def test_only_the_gated_dispatch_site_requests_a_grant():
-    assert _where(GRANT_CALLS) == [("v2_pilot_live_factory.py", "_dispatch", "submit_order")]
+    # The guard override forwards the sole reservation to QPK before claiming the opportunity.
+    forwarded = ("v2_pilot_bound_guard.py", "reserve_order", "reserve_order")
+    [delegate] = [node for m, f, name, node in _calls() if (m, f, name) == forwarded]
+    assert ast.unparse(delegate) == "super().reserve_order(order, facts=facts)"
+    assert _where(GRANT_CALLS) == [forwarded, ("v2_pilot_live_factory.py", "_dispatch", "submit_order")]
     factory = (APP / "v2_pilot_live_factory.py").read_text()
     dispatch = factory[factory.index("    def _dispatch("):factory.index("    def _refused(")]
     assert dispatch.index("_grant_gate(") < dispatch.index(".submit_order(")

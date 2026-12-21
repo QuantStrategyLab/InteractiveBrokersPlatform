@@ -9,15 +9,14 @@ import re
 from typing import Any
 
 from ib_insync import ExecutionFilter
-from quant_platform_kit.common.execution_state import (
-    AccountSubmissionSession, ExecutionMarkerStore, submission_binding_digest,
-)
+from quant_platform_kit.common.execution_state import AccountSubmissionSession, submission_binding_digest
 from quant_platform_kit.common.jsonio import strict_json_loads
 
 from .broker_reconciliation import _load_recent_executions
 from .order_settlement import SettlementStore
 from .v2_pilot_facts import OrderKeys, _ET
 from .v2_pilot_order_evidence import _identity
+from .v2_pilot_run_lease import PilotJournalStore
 from .v2_pilot_wiring_config import PilotDeployment
 
 
@@ -30,7 +29,7 @@ def _check(valid: bool) -> None:
         raise ValueError("PILOT_ORDER_IDENTITY_CONFLICT")
 
 
-class _ReceiptMarkers(ExecutionMarkerStore):
+class _ReceiptMarkers(PilotJournalStore):
     """Check the bounded scan before SettlementStore folds suffixes into a dictionary."""
 
     def _recent_ledger_entries(self, **options):

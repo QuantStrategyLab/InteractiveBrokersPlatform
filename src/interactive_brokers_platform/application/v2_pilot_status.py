@@ -22,6 +22,7 @@ from .v2_pilot_coverage import TradeConfirmations
 from .v2_pilot_facts import OrderKeys, _ET
 from .v2_pilot_flex import flex_readers
 from .v2_pilot_order_keys import order_key_reader
+from .v2_pilot_storage import storage_client
 from .v2_pilot_wiring_config import PilotDeployment, PilotWiringError
 
 if TYPE_CHECKING:
@@ -107,12 +108,13 @@ def paper_permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Call
     if d.mode != "paper":
         raise PilotWiringError("paper_permit_mode")
     uri = d.namespace.stop_object
-    store = GcsPilotCapStateStore(uri)
+    GcsPilotCapStateStore._parse_uri(uri)
 
     def paper_permit() -> PilotControlPermit:
         try:
             with _LOCK:
                 as_of = now()
+                store = GcsPilotCapStateStore(uri, client_factory=storage_client)
                 text, generation = store.load()  # download uses if_generation_match
                 if text is None or type(generation) is not int or generation < 1:
                     raise PilotControlRejected()

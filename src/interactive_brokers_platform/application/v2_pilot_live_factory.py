@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from functools import cache
 from typing import Any
 
 from quant_platform_kit.common._account_run_lease import Lease
@@ -16,7 +16,7 @@ from quant_platform_kit.common.execution_state import (
 )
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
-from quant_platform_kit.common.pilot_reservations import PilotOrderEvidence, reducing_sell
+from quant_platform_kit.common.pilot_reservations import PilotOrderEvidence
 from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
 )
@@ -25,28 +25,28 @@ from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseEvidence, PilotFuseRejected
 from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, evaluate_pilot_targets
-from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
-from .order_settlement import SettlementStore
 from . import v2_pilot_baseline as baselines
 from .v2_pilot_day_roll import prepare_day
+from .v2_pilot_decision import PilotPlanning
 from .v2_pilot_bound_guard import _BoundGuard
-from .v2_pilot_children import CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ChildLookup, PilotChild, next_child, ordinary_child
+from .v2_pilot_children import CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ordinary_child
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
-from .v2_pilot_live_orders import check_order, final_check, submit_reserved
+from .v2_pilot_live_orders import final_check, prepare_order, submit_reserved
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt, _identity
-from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_pending
+from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_key, smoke_pending
 from .v2_pilot_status import session_state
+from .v2_pilot_storage import claim_opportunity
 from .v2_pilot_trade_evidence import TradeEvidence, full_evidence, read_fuse, revisions
 from .v2_pilot_settlement import _grant_gate, _lock_reasons, _reconcile_pilot_orders, _release_refused
-from .v2_pilot_market import PLACEMENT_CLOSED, read_pilot_market
-from .v2_pilot_quotes import contract_pin, qualify_pinned
+from .v2_pilot_market import PLACEMENT_CLOSED, PilotMarketDecision, read_pilot_market
+from .v2_pilot_quotes import live_batch
 from .v2_pilot_rehearsal import (
     PaperApproval, PaperIdentity, PilotCycleEvidence, PilotCycleResult, PilotOrderResult, PilotReconciliation,
 )
-from .v2_pilot_run_lease import PilotJournalStore, PilotSession, PilotStore
+from .v2_pilot_run_lease import PilotJournalStore, PilotSession, PilotStore, _PilotSettlementStore
 from .v2_pilot_runtime import (
     PilotPlan as PilotPlan, PilotRuntime as PilotRuntime, _require, _require_pilot_mode, _require_pilot_service,
     _require_pilot_wiring, require_zero_order_day,
@@ -91,24 +91,11 @@ def verified_cycle(
     return cycle
 
 
-class _PilotSettlementStore(SettlementStore):
-    """The IB receipts are outside QPK's journal write checks."""
-    session: PilotSession | None = None
-
-    def _apply_events(self, record, event):
-        super()._apply_events(record, event)
-        record[CANCEL_REQUEST] = event.get(CANCEL_REQUEST)
-
-    def _create(self, attempt, suffix, data):
-        if self.session is None:
-            raise SessionGuardRejected("PILOT_RUN_LEASE_REQUIRED")
-        self.session.require_writer_authority()
-        return super()._create(attempt, suffix, data)
-
-
 class _PilotCycle:
     permit: PilotControlPermit
     fuse: PilotFuseEvidence
+    scaling: CapitalScalingDecision
+    read_scaling: Callable[[], CapitalScalingDecision]
 
     def __init__(self, runtime: PilotRuntime, config: PilotRuntimeConfig, run_lease: Lease | None, trade: TradeEvidence):
         self.run_lease, self.trade = run_lease, trade
@@ -175,15 +162,30 @@ class _PilotCycle:
 
     def snapshot(self) -> PilotSnapshot:
         """One standalone observation, including any commission retries."""
-        with self.r.open_quotes(self.limits) as self.read_quote:
+        self.report = self.r.read_flex()
+        with ExitStack() as self.quotes:
+            self.read_quote = self.quotes.enter_context(self.r.open_quotes(self.limits))
             return self._snapshot()
+
+    def _recapture(self, live: tuple[str, ...] = (), delay: float | None = None) -> None:
+        self.quotes.close()
+        if delay is not None:
+            self.r.sleep(delay)
+        self.read_quote = self.quotes.enter_context(self.r.open_quotes(self.limits, live))
 
     def _snapshot(self) -> PilotSnapshot:
         r = self.r
         return read_with_commission_wait(
-            self._snapshot_once, lambda seen: self.risk.hold_pilot_observation(facts=seen.risk), r.sleep,
+            self._snapshot_once, lambda seen: self.risk.hold_pilot_observation(facts=seen.risk),
+            lambda seconds: self._recapture(delay=seconds),
             r.commission_reads, r.commission_wait_seconds,
         )
+
+    def _before_sample(self, market: PilotMarketDecision) -> None:
+        assert market.sample_check is not None
+        if reason := market.sample_check(self.r.now()):
+            raise SessionGuardRejected(reason)
+        self.trade.observation_pending = True
 
     def _snapshot_once(self) -> PilotSnapshot:
         r = self.r
@@ -203,10 +205,10 @@ class _PilotCycle:
         _require(state is not None and state.staged is None and state.baseline.trade_date == self.day
                  and state.registration_sha256 == r.registration_sha256, baselines.REVIEW)
         assert state is not None
-        self.trade.observation_pending = True
         snapshot = collect_pilot_facts(
             ib=self.book, config=self.config, baseline=state.baseline, quotes=market.quotes,
-            flex_report=r.read_flex(), order_keys=self.book.keys, now=r.now(),
+            flex_report=self.report, order_keys=self.book.keys, now=r.now(),
+            before_sample=lambda: self._before_sample(market),
         )
         if keys is None:
             return replace(snapshot, risk=replace(snapshot.risk, exposure=replace(snapshot.risk.exposure, reconciled=False)))
@@ -235,9 +237,13 @@ class _PilotCycle:
     def _observe(self) -> str | None:
         try:
             self.current = self._snapshot()
-        except SessionGuardRejected:
+        except SessionGuardRejected as exc:
+            if exc.reason == "PILOT_FACTS_INCOMPLETE" and self.trade.unresolved:
+                raise PilotCapRejected(exc.reason, _REVIEW) from exc
             raise
         except Exception as exc:
+            if not self.trade.observation_pending:
+                raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
             self.risk.record_observation_gap()
             raise PilotCapRejected("PILOT_FACTS_INCOMPLETE", _REVIEW) from exc
         self.reconciliation = self.trade.reconciliation = PilotReconciliation(orders="unresolved", fills="unresolved")
@@ -279,42 +285,32 @@ class _PilotCycle:
             signal_date=signal_date, effective_date=self.day,
         )
 
-    def _claim(self, signal_date: date, key: str, order: OrderIntent) -> None:
+    def _claim_owner(self) -> None:
         session = self.risk.session
         session.require_writer_authority()
         owner = claim_account_owner(
             self.store, broker="ibkr", account_id=self.config.account_id, owner_id=self.r.binding.strategy_id,
         )
         _require(owner.allowed, "PILOT_EXECUTION_CLAIM_DENIED")
+
+    def _claim(self, signal_date: date, key: str, order: OrderIntent) -> None:
+        session = self.risk.session
         session.require_writer_authority()
         if self.smoke_order is not None:
-            claim_smoke(session, self.smoke_order, signal_date, self.day, self.r.now())
-            created = self.store.claim_marker(f"{key}/smoke")
+            claim = claim_smoke(session, self.smoke_order, signal_date, self.day, self.r.now())
+            seq = order.metadata["pilot_smoke_seq"]
+            created = claim_opportunity(self.store, smoke_key(f"{key}/smoke", seq), {**claim, "pilot_smoke_seq": seq})
         else:
             seq = self.child.seq
-            metadata: dict[str, object] = dict(quantity=order.quantity, limit_price=order.limit_price)
+            metadata: dict[str, object] = dict(
+                quantity=order.quantity, limit_price=order.limit_price, intent_id=session.intent_id,
+            )
             if seq == 1:
                 metadata.update(side=order.side, total=self.child.remaining)
-            created = self.store.claim_marker(f"{key}/{seq}", metadata=metadata)
+            created = claim_opportunity(self.store, f"{key}/{seq}", metadata)
             if created and seq == MAX_CHILDREN:
                 self.child_alerts.add(CHILD_LIMIT)
         _require(created, "PILOT_EXECUTION_CLAIM_DENIED")
-
-    def _prepare(self, order: OrderIntent) -> OrderIntent:
-        check_order(self, order, bound=False)
-        status = self.reconciliation.orders
-        _require(status == "matched", _OPEN if status == "open" else _REVIEW)
-        price = exact_decimal(order.limit_price, "price")
-        _require(price == Decimal(str(float(price))), "ORDER_INVALID")
-        prepared = replace(order, account_id=self.config.account_id, quantity=int(order.quantity), limit_price=float(price))
-        self.pin = contract_pin(self.limits, order.symbol)
-        try:
-            self.contract = qualify_pinned(self.r.ib, order.symbol, self.pin)
-        except PilotLimitError:
-            raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
-        if order is self.smoke_order:
-            self.smoke_order = prepared
-        return prepared
 
     def _final(self, order: OrderIntent) -> None:
         final_check(self, order)
@@ -338,11 +334,16 @@ class _PilotCycle:
         _require(type(signal_date) is date and signal_date <= self.day, "INVALID_SIGNAL_DATE")
         # Observation uses the account journal without creating an order intent or grant.
         self.risk = self._guard(submission_binding_digest({"observe": r.approval_id, "day": self.day.isoformat()}))
-        if result := prepare_day(r, self.config, self.risk, self.day):
+        try:
+            self.report = r.read_flex()
+        except Exception:
+            return self.trade.blocked(("PILOT_FLEX_UNAVAILABLE",))
+        if result := prepare_day(replace(r, read_flex=lambda: self.report), self.config, self.risk, self.day):
             return result
         result = None
         try:
-            with r.open_quotes(self.limits) as self.read_quote:
+            with ExitStack() as self.quotes:
+                self.read_quote = self.quotes.enter_context(r.open_quotes(self.limits))
                 result = self._execute(signal_date)
         except Exception:
             if self.cancel_attempted:
@@ -426,7 +427,6 @@ class _PilotCycle:
         return self._cancel_pending(request)
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
-        r = self.r
         filled_intent = self._observe()
         self.read_fuse()
         if self.reconciliation.orders == "open":
@@ -436,33 +436,35 @@ class _PilotCycle:
         settled = self.reconciliation.orders == "settled"
         if settled and filled_intent is None:
             return PilotCycleResult("completed", (), self._evidence(()))
-        pending = self.reconciliation.orders == "matched" and smoke_pending(self.risk.session)
-        self.read_scaling = r.build_scaling_reader()
-        self.scaling = self.read_scaling()
-        _require(isinstance(self.scaling, CapitalScalingDecision), "OD12_NO_NEW_RISK")
-        prefix = self._marker_prefix(signal_date)
-
-        @cache
-        def child(symbol: str, side: str, intent: str) -> PilotChild | None:
-            return next_child(self.risk.session, f"{prefix}/{symbol}", symbol, side, intent, self.child_alerts, self.settlement)
-
-        def lookup(symbol: str, side: str, targets: Mapping[str, Decimal]) -> PilotChild | None:
-            return child(symbol, side, self._intent(signal_date, targets))
-
-        plan = r.plan(signal_date, self.current, self.limits, self.scaling, lookup)
+        pending = smoke_pending(self.risk.session) if self.reconciliation.orders == "matched" else None
+        self.planning = PilotPlanning(self, signal_date)
+        plan = self.planning.plan()
         self.trade.planned = 0
-        if settled:
-            if not plan.targets:
+        if not plan.orders or plan.reason_codes or not plan.rebalance:
+            if settled:
                 return PilotCycleResult("completed", (), self._evidence(()))
+            return self._select(signal_date, plan, pending, ())
+
+        live = live_batch(self.limits, plan.orders[0].symbol, self.current.risk.exposure.holdings)
+        self.planning.prefetch(plan)
+        if settled:
+            pending = smoke_pending(self.risk.session)
+        self._recapture(live)
+        self.current = self._snapshot_once()
+        self.risk.hold_pilot_observation(facts=self.current.risk)
+        _require(not self.current.unreported, "PILOT_FACTS_INCOMPLETE")
+        plan = self.planning.plan()
+        if settled:
             intent = self._intent(signal_date, plan.targets)
-            if filled_intent not in (intent, self._smoke_intent(intent)):
+            if not plan.targets or filled_intent not in (intent, self._smoke_intent(intent)):
                 return PilotCycleResult("completed", (), self._evidence(()))
             self.reconciliation = self.trade.reconciliation = replace(self.reconciliation, orders="matched")
-            pending = smoke_pending(self.risk.session)
-        return self._select(signal_date, plan, pending, prefix, lookup)
+        return self._select(signal_date, plan, pending, live)
 
-    def _select(self, signal_date: date, plan: PilotPlan, pending: bool, prefix: str, lookup: ChildLookup) -> PilotCycleResult:
-        r = self.r
+    def _select(
+        self, signal_date: date, plan: PilotPlan, pending: int | None, live: tuple[str, ...],
+    ) -> PilotCycleResult:
+        r, prefix = self.r, self.planning.prefix
         if plan.reason_codes:
             return PilotCycleResult("blocked", plan.reason_codes, self._evidence(plan.reason_codes))
         if not plan.rebalance:
@@ -477,31 +479,28 @@ class _PilotCycle:
         )
         if not targets.allowed:
             raise PilotCapRejected(*targets.reasons)
-        self._wire(signal_date, plan, smoke=pending and bool(plan.orders))
+        self._wire(signal_date, plan, smoke=bool(pending and plan.orders))
         # A day-wide claim from a pre-v3 revision means this day already executed under the old rule.
         _require(not self.store.has_marker(prefix), "PILOT_EXECUTION_CLAIM_DENIED")
-        orders = list(plan.orders)
-        state = self.risk.read_state()
-        if state.daily_latched_at or state.max_loss_latched_at:
-            orders.sort(key=lambda item: not reducing_sell(item, self.current.risk, state.pending))
-        for order in orders:
-            child = lookup(order.symbol, order.side, plan.targets)
-            if child is not None:
-                self.child = child
-                break
-        else:
+        selected = self.planning.first(plan, self.risk.read_state(), bound=False)
+        if selected is None:
             _require(self.reconciliation.orders != "unresolved", _REVIEW)
             return PilotCycleResult("completed", (), self._evidence(()))
+        order, self.child = selected
+        _require(order.symbol in self.limits.allowed_symbols, "PILOT_SYMBOL_NOT_ALLOWED")
+        _require(order.symbol in live, "PILOT_QUOTE_CHANGED")
         if pending:
             _require(order.side == "buy", SMOKE_REVIEW)
-            order = replace(order, quantity=1, metadata={**order.metadata, "pilot_smoke": True})
+            order = replace(order, quantity=1, metadata={**order.metadata, "pilot_smoke": True, "pilot_smoke_seq": pending})
             self.smoke_order = order
         else:
             order = replace(order, metadata={**order.metadata, "pilot_child_seq": self.child.seq})
-        order = self._prepare(order)
+        order = prepare_order(self, order)
         if self.market.placement_closed(r.now()):
             return PilotCycleResult("completed", (), self._evidence((PLACEMENT_CLOSED,)))
-        self._claim(signal_date, f"{prefix}/{order.symbol}", order)
+        self.planning.freeze(plan, order)
+        self._claim_owner()
+        self.risk.claim_opportunity = lambda: self._claim(signal_date, f"{prefix}/{order.symbol}", order)
         return self._dispatch(order) or PilotCycleResult("completed", (), self._evidence(()))
 
     def _dispatch(self, order: OrderIntent) -> PilotCycleResult | None:

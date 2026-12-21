@@ -11,6 +11,7 @@ from typing import Any
 
 import pandas_market_calendars as mcal
 from quant_platform_kit.common.pilot_reservations import PilotRiskFacts
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 from quant_platform_kit.risk.pilot_execution_limits import evaluate_pilot_losses
 
 from .ibkr_flex_ledger import build_flex_ledger
@@ -94,6 +95,8 @@ def measure(
 ) -> Measurement:
     report = r.read_flex()
     ledger, through, sessions = activity_window(report, config, day, old)
+    cutoff = sessions[through][1]
+    gateway, confirmations = execution_coverage(r, cutoff, r.now())
     keys = dict(r.read_order_keys()) if old else {}
     with r.open_quotes(config.limits) as read_quote:
         market = read_pilot_market(r.ib, limits=config.limits, read_quote=read_quote, utc_now=r.now, monotonic=r.monotonic)
@@ -102,14 +105,20 @@ def measure(
         raise ValueError("PILOT_MARKET_UNAVAILABLE")
     require(opened == sessions[day][0])
     now = r.now()
-    cutoff = sessions[through][1]
-    if before_sample is not None:
-        # Let the caller protect the sample before it exists; no interruption can fall between the two.
+
+    def start_sample() -> None:
+        assert market.sample_check is not None
+        if reason := market.sample_check(r.now()):
+            raise SessionGuardRejected(reason)
+        assert before_sample is not None
         before_sample()
-    book, values, stable = _read_account(r.ib, config, old, now, market.quotes, keys, cutoff, include_overnight=True)
+
+    book, values, stable = _read_account(
+        r.ib, config, old, now, market.quotes, keys, cutoff, include_overnight=True,
+        before_sample=start_sample if before_sample is not None else None,
+    )
     positions, executions = stable_book(book, values, stable)
     requested = min(cutoff, old.observed_at) if old else cutoff
-    gateway, confirmations = execution_coverage(r, cutoff, now)
     start = max(requested.replace(microsecond=0), gateway)
     require(all(row[3] < cutoff for row in executions.values()))
     require(market.recheck is not None and market.recheck(r.now()) is None)

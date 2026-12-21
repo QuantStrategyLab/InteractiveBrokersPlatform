@@ -94,7 +94,9 @@ def test_bound_check_recomputes_child_from_fresh_target(monkeypatch):
     receipt = pilot.run()
     assert receipt.reasons == ("PILOT_TARGET_MISMATCH",)
     assert len(pilot.ib.writes) == 2 and not pilot.risk.read_state().pending
-    _call(pilot, 0)
+    pilot.ib.on_qualify = lambda: None
+    _call(pilot, 1)
+    assert _marker(pilot, 4) and pilot.ib.writes[-1][1].totalQuantity == 9
 
 
 @pytest.mark.parametrize("status", ["Cancelled", "Rejected", "partial"])

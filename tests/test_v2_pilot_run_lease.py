@@ -17,7 +17,7 @@ from quant_platform_kit.common.session_guarded_execution_port import SessionGuar
 from interactive_brokers_platform.application.v2_pilot_baseline import REVIEW
 from interactive_brokers_platform.application.v2_pilot_live_factory import _PilotCycle, build_pilot_cycle
 from interactive_brokers_platform.application.v2_pilot_registration import release_stale_pilot_lease
-from interactive_brokers_platform.application.v2_pilot_run_lease import _manager
+from interactive_brokers_platform.application.v2_pilot_run_lease import PilotStore, _manager
 from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_live
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.pilot_live_support import Harness, TradingIB
@@ -295,7 +295,8 @@ def test_stale_fence_failure_keeps_lease_without_retry(monkeypatch, target, faul
     live, manager, held = _held(monkeypatch)
     approval = _approval(manager)
     name = GcsPilotCapStateStore(getattr(live.ns, target))._object_name
-    cas, load = GcsPilotCapStateStore.compare_and_set, GcsPilotCapStateStore.load
+    reader = GcsPilotCapStateStore if target == "capital_state" else PilotStore
+    cas, load = GcsPilotCapStateStore.compare_and_set, reader.load
     writes = []
 
     def fence(store, text, generation):
@@ -315,7 +316,7 @@ def test_stale_fence_failure_keeps_lease_without_retry(monkeypatch, target, faul
         return load(store)
 
     monkeypatch.setattr(GcsPilotCapStateStore, "compare_and_set", fence)
-    monkeypatch.setattr(GcsPilotCapStateStore, "load", read)
+    monkeypatch.setattr(reader, "load", read)
     with pytest.raises(AccountSubmissionError, match=REVIEW):
         release_stale_pilot_lease(live.runtime, approval, writer_handover_digest(approval))
     assert manager._read() == held and not live.ib.writes
