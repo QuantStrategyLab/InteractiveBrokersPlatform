@@ -31,6 +31,11 @@ on:
         required: false
       RUNTIME_GUARD_SCHEDULER_JOB_PATTERN:
         required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_TOKEN:
+        required: false
+
 permissions:
   contents: read
   id-token: write

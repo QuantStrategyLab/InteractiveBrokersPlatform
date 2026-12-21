@@ -104,6 +104,10 @@ def _assert_default_or_main_credentials_contract(
         job_body = _jobs(callee)[entry[0]]
         assert "environment: main-credentials" in job_body
         assert f"secrets.{key}" in job_body
+        # An undeclared environment secret is empty inside a reusable workflow.
+        # The caller must map the same name so the callee environment can supply it.
+        assert f"      {key}:\n        required: false" in declared
+        assert f"      {key}: ${{{{ secrets.{key} }}}}" in passed
         return
     assert f"      {key}:\n        required: false" in declared
     value = _expected_default_secret_value(name, key, caller)
