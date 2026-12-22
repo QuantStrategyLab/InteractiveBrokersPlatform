@@ -17,7 +17,7 @@ from ..application.v2_pilot_baseline import initialized
 from ..application.v2_pilot_facts import _ET
 from ..application.v2_pilot_registration import capture, pending_renewal, register
 from ..application.v2_pilot_route_auth import (
-    _publish, account_bound, bound_mode, handle_bound_request, public_summary, publish_json,
+    _publish, account_bound, bound_mode, handle_bound_request, log_failure, public_summary, publish_json,
 )
 from ..application.v2_pilot_run_lease import PilotStore, _manager
 from ..application.v2_pilot_runtime import PilotRuntime
@@ -92,6 +92,7 @@ def _registration(main, mode: str, call: dict):
         return _run(main, deployment, now.astimezone(_ET).date(), call, renewing)
     except Exception as exc:
         call["exception"] = type(exc).__name__
+        log_failure("register", exc)
         return {"error": "registration_failed"}, 503
 
 

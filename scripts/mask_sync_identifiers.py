@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import TextIO
 
 _IDENTITY = re.compile(r'account|project|provider|service_name|hostname|chat_id|secret_name', re.I)
-_ACCOUNT = re.compile(r'(?i)\b(?:DU|U)\d{5,}\b')
+_ACCOUNT = re.compile(r'(?i)\b(?:DU[A-Z]?|U)\d{5,}\b')
 _EMAIL = re.compile(r'[\w.+-]+@[\w.-]+')
 _RESOURCE = re.compile(r'(?:projects/|[a-z][a-z0-9+.-]*://)[^\s"\'<> ,;]+', re.I)
 

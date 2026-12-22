@@ -2,7 +2,10 @@
 
 from datetime import date
 import json
+import logging
 import os
+from pathlib import PurePath
+import traceback
 from typing import Any
 from uuid import uuid4
 
@@ -10,6 +13,7 @@ from flask import request
 from google.auth.transport.requests import Request
 from google.cloud import storage
 from google.oauth2 import id_token
+from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
 
 from .v2_paper_execute_route import PAPER_PORTS
 from .v2_pilot_rehearsal import PilotCycleReceipt, public_reason
@@ -82,6 +86,18 @@ def handle_bound_request(main, mode: str, operation: str, enabled_mode, run):
         return run(main, mode)
     finally:
         main.STRATEGY_RUN_LOCK.release()
+
+
+def log_failure(operation: str, exc: Exception) -> None:
+    """Record why a route refused. Exception text can hold accounts or resource names, so leave it out."""
+    reason = exc.reason if isinstance(exc, PilotWiringError) else ""
+    if isinstance(exc, PilotLimitError):
+        reason = exc.code
+    frame = traceback.extract_tb(exc.__traceback__)[-1]
+    logging.getLogger(__name__).error(
+        "pilot_%s_failed error=%s reason=%s at=%s:%s",
+        operation, type(exc).__name__, reason or "none", PurePath(frame.filename).name, frame.lineno,
+    )
 
 
 def public_summary(receipt: PilotCycleReceipt) -> dict:

@@ -14,7 +14,7 @@ from ..application.v2_paper_execute_route import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_registration import pending_renewal, register
 from ..application.v2_pilot_observe import build_observe_runtime
-from ..application.v2_pilot_route_auth import _publish, authenticate_scheduler, paper_service_bound
+from ..application.v2_pilot_route_auth import _publish, authenticate_scheduler, log_failure, paper_service_bound
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
 from ..application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 
@@ -62,10 +62,12 @@ def handle_observe(main):
         report = _observe(main, deployment)
         key = _publish(deployment.observe_reports, report)
     except PilotWiringError as exc:
+        log_failure("observe", exc)
         if exc.reason in {"fuse_binding_mismatch", "lease_binding_mismatch", "namespace_overlap", "legacy_namespace_overlap"}:
             return blocked_report([exc.reason]), 503
         return {"error": "observe_read_or_publish_failed"}, 503
-    except Exception:
+    except Exception as exc:
+        log_failure("observe", exc)
         return {"error": "observe_read_or_publish_failed"}, 503
     finally:
         main.STRATEGY_RUN_LOCK.release()

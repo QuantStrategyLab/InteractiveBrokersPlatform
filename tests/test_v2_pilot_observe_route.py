@@ -168,7 +168,7 @@ def inputs(monkeypatch, authorized):
 
 
 @pytest.mark.parametrize("failure", [None, "upload", "pin", "account"])
-def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inputs, failure):
+def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inputs, caplog, failure):
     main, client, verifier, storage = authorized
     p, stream = inputs
     connect = Mock(return_value=p.ib)
@@ -191,14 +191,20 @@ def test_route_reads_only_and_creates_exact_report(monkeypatch, authorized, inpu
     assert verifier.call_args.args[0] == "synthetic"
     assert connect.call_args.kwargs["readonly"] is True
     p.ib.disconnect.assert_called_once()
+    logged = [m for m in caplog.messages if m.startswith("pilot_observe_failed")]
+    assert ACCOUNT not in caplog.text and "private" not in repr(logged)
     if failure:
         assert result.status_code == 503
+        expected = dict(upload="error=TimeoutError reason=none", pin="error=PilotLimitError reason=PILOT_APPROVAL_INVALID",
+                        account="error=PilotWiringError reason=identity_account_mismatch")[failure]
+        assert len(logged) == 1 and expected in logged[0]
         if failure == "upload":
             upload.assert_called_once()
             assert json.loads(upload.call_args.args[0])["status"] == "observed"
         else:
             storage.assert_not_called()
         return
+    assert not logged
     assert reader.call_count == 2
     assert result.status_code == 200 and result.json["status"] == "observed", result.json
     assert result.json["book"]["working_orders"] == result.json["book"]["pending_reservations"] == 0

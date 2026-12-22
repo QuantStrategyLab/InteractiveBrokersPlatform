@@ -87,6 +87,15 @@ def test_environment_masks_components_and_escapes_commands():
     assert {'123450000042', 'fake-pool', 'fake-provider'} <= set(_masks(output.getvalue()))
 
 
+@pytest.mark.parametrize('account', ['U0000001', 'DU0000001', 'DUR000001'])
+def test_account_inside_free_text_is_masked(account):
+    from scripts.mask_sync_identifiers import mask_identifiers
+    import io
+    output = io.StringIO()
+    mask_identifiers({'note': f'target {account} ready'}, output)
+    assert account in _masks(output.getvalue())
+
+
 def test_cloud_masks_run_before_authentication_and_plan_output():
     text = WORKFLOW.read_text()
     assert text.index('python scripts/mask_sync_identifiers.py') < text.index('- name: Authenticate to Google Cloud')

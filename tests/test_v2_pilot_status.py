@@ -18,7 +18,7 @@ from interactive_brokers_platform.application.v2_pilot_baseline import load
 from interactive_brokers_platform.application.v2_pilot_wiring_config import PREFIX, PilotWiringError, load_deployment
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests.pilot_live_support import Harness
-from tests.test_v2_pilot_config import BINDING, NOW
+from tests.test_v2_pilot_config import ACCOUNT, BINDING, NOW
 from tests.test_v2_pilot_facts import DAY
 from tests.test_v2_pilot_flex import SECRETS, _session, _xml
 from tests.test_v2_pilot_wiring import B, _lease, env, live_env, reason, wire
@@ -74,7 +74,7 @@ def test_status_inputs_bind_both_flex_queries_gap_and_approved_source(monkeypatc
     assert wiring.status_inputs(p.runtime.now, SECRETS)["fuse"] is source
     assert source.latest_generated_at == NOW - timedelta(seconds=5)
     report = p.runtime.read_flex()
-    confirmations = _xml().replace("DU" + "0" * 7, p.ns.account_id)
+    confirmations = _xml().replace(ACCOUNT, p.ns.account_id)
     _session(monkeypatch, report.content, confirmations.encode())
     assert inputs["read_flex"]().content == report.content
     assert not inputs["read_trade_confirmations"](NOW - timedelta(days=1), NOW - timedelta(hours=10)).rows

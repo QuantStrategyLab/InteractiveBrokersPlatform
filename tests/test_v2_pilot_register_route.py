@@ -392,7 +392,7 @@ def test_call_upload_failure_keeps_registration_artifact(monkeypatch, service, r
 
 
 @pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
-def test_first_cap_read_failure_stops_registration(monkeypatch, service):
+def test_first_cap_read_failure_stops_registration(monkeypatch, service, caplog):
     _capture_and_pin(monkeypatch, service)
     service.reader.reset_mock()
     read = service.reader.side_effect
@@ -404,6 +404,8 @@ def test_first_cap_read_failure_stops_registration(monkeypatch, service):
     service.reader.side_effect = fail_once
     result = service.post()
     assert result.status_code == 503 and result.json == {"error": "registration_failed"}
+    assert [m.rsplit(" at=", 1)[0] for m in caplog.messages if m.startswith("pilot_register")] == [
+        "pilot_register_failed error=PilotLimitError reason=PILOT_APPROVAL_INVALID"]
     service.reader.assert_called_once_with(service.deployment.approval_prefix + "pilot-live-cap.v1")
     service.upload.assert_not_called()
     assert not service.bucket.documents

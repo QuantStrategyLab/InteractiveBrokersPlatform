@@ -8,10 +8,13 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 
 from interactive_brokers_platform.application import v2_pilot_wiring as wiring_module
+from interactive_brokers_platform.application.v2_pilot_order_keys import order_readers
+from interactive_brokers_platform.application.v2_pilot_run_lease import PilotJournalStore
 from interactive_brokers_platform.application.v2_pilot_wiring import BrokerSession, PilotWiring, connect_broker
 from interactive_brokers_platform.application.v2_pilot_wiring_config import (
     ENV_NAMES, PREFIX, PilotDeployment, PilotWiringError, load_deployment,
@@ -87,11 +90,15 @@ def test_valid_deployment_and_pinned_config():
     assert wiring.broker() is wiring.read_identity().broker
 
 
-def test_valid_deployment_accepts_dur_paper_account():
-    dur = "DUR000001"
-    wiring = wire(env(ACCOUNT_ID=dur, LEASE_STATE=_lease(B + "paper/marker", dur)), accounts=(dur,))
-    assert wiring.load_config(NOW).account_id == dur
-    assert wiring_module._ACCOUNT_NUMBER.sub("<account-id>", f"acct {dur}") == "acct <account-id>"
+@pytest.mark.parametrize("account", ["DU0000001", "DUR000001"])
+def test_both_paper_account_formats_reach_the_empty_journal(monkeypatch, account):
+    monkeypatch.setattr(PilotJournalStore, "_object_store", lambda _self: SimpleNamespace(
+        list=lambda _prefix: [], read_text=Mock(side_effect=AssertionError)))
+    wiring = wire(env(ACCOUNT_ID=account, LEASE_STATE=_lease(B + "paper/marker", account)), accounts=(account,))
+    assert wiring.load_config(NOW).account_id == account
+    keys, journal = order_readers(wiring.deployment, None, lambda: NOW)
+    assert keys() == {} and journal()["attempts"] == {}
+    assert wiring_module._ACCOUNT_NUMBER.sub("<account-id>", f"acct {account}") == "acct <account-id>"
 
 
 def test_writer_and_lease_isolation():
