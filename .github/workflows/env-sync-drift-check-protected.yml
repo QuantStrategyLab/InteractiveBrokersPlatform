@@ -43,6 +43,9 @@ on:
         required: false
       TELEGRAM_TOKEN:
         required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+
 permissions:
   contents: read
   id-token: write

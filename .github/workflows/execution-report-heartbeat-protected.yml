@@ -54,6 +54,13 @@ on:
         required: false
       RUNTIME_TARGET_JSON:
         required: false
+      EXECUTION_EVIDENCE_SYNC_TOKEN:
+        required: false
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_TOKEN:
+        required: false
+
 permissions:
   contents: read
   id-token: write
