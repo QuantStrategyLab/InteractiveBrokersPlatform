@@ -14,7 +14,8 @@ from interactive_brokers_platform.application.v2_pilot_config import load_pilot_
 
 NOW = datetime(2026, 12, 8, 15, tzinfo=timezone.utc)
 SPEC = load_v2_policy()
-ACCOUNT = "DU" + "0" * 7
+# Newer IBKR paper accounts have one letter after DU.
+ACCOUNT = "DUR" + "0" * 6
 BINDING = PilotCapBinding("synthetic", SPEC.spec_digest, "ibkr", "account-key")
 COMMON = {
     **asdict(BINDING), "signed_at": "2026-12-07T00:00:00Z",

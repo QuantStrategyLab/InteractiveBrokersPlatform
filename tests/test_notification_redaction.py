@@ -26,6 +26,9 @@ routing = original.routing
     ("ipv6-zone", "ConnectionError: [fe80::9%synthetic0]:4002 refused", "fe80::9%synthetic0"),
     ("ipv6-mapped", "ConnectionError: [::ffff:192.0.2.9]:4002 refused", "::ffff:192.0.2.9"),
     ("project-number", "PermissionDenied: projects/123456789012/topics/synthetic-topic", "123456789012"),
+    ("account", "ValueError: account U0000001 refused", "U0000001"),
+    ("account-paper", "ValueError: account DU0000001 refused", "DU0000001"),
+    ("account-paper-letter", "ValueError: account DUR000001 refused", "DUR000001"),
     ("project-descendant", "PermissionDenied: projects/synthetic-project-z/topics/synthetic-topic", "synthetic-topic"),
 ])
 def test_diagnostics_have_no_private_locations(routing, monkeypatch, flag, locale, case, diagnostic, private):
