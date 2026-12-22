@@ -29,7 +29,7 @@ from interactive_brokers_platform.entrypoints.v2_pilot_live import run_pilot_liv
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import (
     run_pilot_rehearsal,
 )
-from tests.pilot_live_support import Harness, cached_session
+from tests.pilot_live_support import Harness, age_after_reservation, cached_session
 from tests.test_v2_pilot_config import NOW
 from tests.test_v2_pilot_facts import DAY
 from tests.test_v2_pre_submit_guard import (
@@ -167,19 +167,19 @@ def test_first_refusal_stops_remaining_orders(live, changes, reason):
     assert reason in receipt.reasons, receipt.reasons
 
 
-def test_clock_moves_during_control_read(live):
+def test_clock_moves_during_control_read(live, monkeypatch):
     def delay():
         if live.reads == 2:
             live.ib.now += timedelta(seconds=4)
 
-    live.quote = replace(live.quote, event_time=NOW - timedelta(seconds=8))
+    age_after_reservation(monkeypatch, live, 8)
     live.on_control = delay
     assert live.run().reasons == ("PILOT_QUOTE_TIME",)
     assert not live.ib.writes and live.ib.qualified == 1
 
 
 @pytest.mark.parametrize("update,reason", [
-    (dict(trade_price=4), "PILOT_QUOTE_SPREAD"),
+    (dict(bid=49.80), "PILOT_QUOTE_SPREAD"),
     (dict(event_time=NOW + timedelta(seconds=1)), "PILOT_QUOTE_TIME"),
     (dict(bid=50, ask=50.01), "PILOT_TARGET_MISMATCH"),
 ])
@@ -194,10 +194,10 @@ def test_final_permit_read_can_invalidate_the_reserved_order(live, update, reaso
     assert not live.ib.writes and not live.risk.read_state().pending
 
 
-def test_unchanged_quote_expires_locally_during_final_permit_read(live):
+def test_unchanged_quote_expires_locally_during_final_permit_read(live, monkeypatch):
     # The broker's latest possible time is still one second behind the local clock.
     live.ib.skew = -2
-    live.quote = replace(live.quote, event_time=NOW - timedelta(seconds=9), trade_time=NOW - timedelta(seconds=3))
+    age_after_reservation(monkeypatch, live, 9)
 
     def delay():
         if live.reads == 2:
@@ -273,14 +273,15 @@ def test_live_and_paper_cannot_switch_by_request(live):
     assert not live.ib.writes
 
 
-def test_older_reference_trade_expires_at_latest_possible_broker_time(live):
+def test_older_book_expires_at_latest_possible_broker_time(live, monkeypatch):
     def delay():
         if live.reads == 2:
-            live.ib.now += timedelta(seconds=2)
-    live.quote = replace(live.quote, trade_time=NOW - timedelta(seconds=8.5))
+            live.ib.now += timedelta(seconds=1.5)
+    # Leave exactly one second at the pre-NAV check, then cross the broker bound only.
+    age_after_reservation(monkeypatch, live, 8)
     live.on_control = delay
     assert live.run().reasons == ("PILOT_QUOTE_TIME",)
-    assert not live.ib.writes
+    assert live.reads == 2 and not live.ib.writes
 
 
 def test_cumulative_loss_is_persisted_before_order_checks(live):
@@ -292,13 +293,15 @@ def test_cumulative_loss_is_persisted_before_order_checks(live):
     assert not live.ib.writes and not live.ib.qualified
 
 
-def test_claimed_symbol_is_skipped_after_a_pre_submit_refusal(live):
+def test_halt_before_reservation_does_not_claim_symbol(live):
     live.halt = None
     assert live.run().status == "blocked"
+    assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
+    assert not any(key.endswith("/qld/1.json") for key in live.objects)
     live.halt = _clear_marker()
     receipt = live.run()
-    assert receipt.status == "completed" and receipt.evidence and receipt.evidence.submitted == 0
-    assert not live.ib.writes and not live.risk.session.read_state()["attempts"]
+    assert receipt.status == "completed" and receipt.evidence and receipt.evidence.submitted == 1
+    assert len(live.ib.writes) == 1 and any(key.endswith("/qld/1.json") for key in live.objects)
 
 
 def test_pre_dispatch_binding_refusal_never_reaches_adapter(live, monkeypatch):
@@ -347,7 +350,8 @@ def test_sell_rechecks_the_reserved_ask_bound(live, move):
     receipt = live.run()
     if move:
         # The bound reservation no longer covers two shares at the latest ask.
-        assert receipt.status == "blocked" and receipt.reasons == ("PILOT_RECONCILIATION_REQUIRED",)
+        assert receipt.status == "blocked" and receipt.reasons == ("PILOT_RESERVATION_EXCEEDED",)
+        assert not live.risk.read_state().review_required and not live.risk.read_state().pending
         assert live.ib.qualified == 1 and not live.ib.writes
     else:
         assert receipt.status == "completed", receipt.reasons

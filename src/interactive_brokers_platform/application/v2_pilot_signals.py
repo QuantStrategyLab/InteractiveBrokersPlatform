@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
+from functools import cached_property
 
 from quant_platform_kit.risk import V2PolicySpec, load_v2_policy
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
@@ -19,11 +20,30 @@ from .v2_pilot_signal_inputs import signal_date_for
 from .v2_pilot_signal_state import SignalError, SignalState, load_signal, portfolio
 
 
+@dataclass(frozen=True)
+class _Checkpoint:
+    state: SignalState
+
+    @cached_property
+    def signal_date(self):
+        return signal_date_for(self.state.trade_date)
+
+    @cached_property
+    def spec(self) -> V2PolicySpec:
+        policy = load_v2_policy()
+        policy.require_frozen()
+        return policy
+
+    @cached_property
+    def target(self):
+        return portfolio(self.state.trade_date, self.state.prior_regime_risk_on, self.spec)
+
+
 def _weights(
-    spec: V2PolicySpec, state: SignalState, scaling: CapitalScalingDecision,
+    checkpoint: _Checkpoint, scaling: CapitalScalingDecision,
     snapshot: PilotSnapshot, table: Mapping[str, str],
 ) -> V2Weights:
-    target = portfolio(state.trade_date, state.prior_regime_risk_on, spec)
+    state, spec, target = checkpoint.state, checkpoint.spec, checkpoint.target
     regime = target.bucket_a.regime_risk_on
     if regime != state.regime_risk_on or target.target_weights != state.weights:
         return V2Weights({}, {}, False, ("PILOT_SIGNAL_CHANGED",))
@@ -56,15 +76,15 @@ def _weights(
 def checkpoint_weights(
     state: SignalState, snapshot: PilotSnapshot, scaling: CapitalScalingDecision, table: Mapping[str, str],
 ) -> V2Weights:
-    day = state.trade_date
-    signal_date = signal_date_for(day)
-    if signal_date.month == day.month:
+    return _checkpoint_weights(_Checkpoint(state), snapshot, scaling, table)
+
+
+def _checkpoint_weights(checkpoint, snapshot, scaling, table) -> V2Weights:
+    if checkpoint.signal_date.month == checkpoint.state.trade_date.month:
         if snapshot.risk.exposure.working:
             return V2Weights({}, {}, False, ("working_orders_present",), rebalance=False)
         return V2Weights({}, {}, True, (), rebalance=False)
-    spec = load_v2_policy()
-    spec.require_frozen()
-    return _weights(spec, state, scaling, snapshot, table)
+    return _weights(checkpoint, scaling, snapshot, table)
 
 
 @dataclass(frozen=True, repr=False)
@@ -76,8 +96,15 @@ class PilotSignals:
     risk_tier: str
     table: Mapping[str, str]
     now: Callable[[], datetime]
+    _bound: _Checkpoint | None = None
+
+    def bind(self) -> PilotSignals:
+        """One lease, one checkpoint and one verified portfolio across all three plans."""
+        return replace(self, _bound=_Checkpoint(self._read()))
 
     def _read(self) -> SignalState:
+        if self._bound is not None:
+            return self._bound.state
         try:
             state, _ = load_signal(self.uri, self.registration_sha256, self.risk_tier)
             if state.trade_date != self.now().astimezone(_ET).date():
@@ -94,12 +121,13 @@ class PilotSignals:
     ) -> V2Weights:
         day = snapshot.risk.exposure.trade_date
         try:
-            if day != self.now().astimezone(_ET).date() or signal_date != signal_date_for(day):
+            checkpoint = self._bound or _Checkpoint(self._read())
+            if day != self.now().astimezone(_ET).date() or signal_date != checkpoint.signal_date:
                 return V2Weights({}, {}, False, ("INVALID_SIGNAL_DATE",))
-            state = self._read()
+            state = checkpoint.state
             if state.trade_date != day or scaling_decision(state.scaling) != scaling:
                 return V2Weights({}, {}, False, ("OD12_DECISION_CHANGED",))
-            return checkpoint_weights(state, snapshot, scaling, self.table)
+            return _checkpoint_weights(checkpoint, snapshot, scaling, self.table)
         except SignalError as exc:
             return V2Weights({}, {}, False, exc.reasons)
         except PilotLimitError as exc:

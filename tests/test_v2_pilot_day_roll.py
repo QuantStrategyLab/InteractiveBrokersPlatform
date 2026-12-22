@@ -12,6 +12,7 @@ from quant_platform_kit.risk.pilot_live_cap import parse_pilot_cap_record
 
 from interactive_brokers_platform.application import v2_pilot_day_roll as roll
 from interactive_brokers_platform.application.v2_pilot_baseline import REVIEW, load
+from interactive_brokers_platform.application.v2_pilot_run_lease import PilotStore
 from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
 from tests import pilot_live_support as support
 from tests.pilot_outcome_support import _broker_book
@@ -127,7 +128,7 @@ def test_first_entry_only_recovers_then_next_cycle_can_run(monkeypatch, paper):
 
 
 def _timeout(monkeypatch, p, point):
-    original = GcsPilotCapStateStore.load
+    original = PilotStore.load
     failed = []
 
     def read(store):
@@ -139,7 +140,7 @@ def _timeout(monkeypatch, p, point):
                 raise TimeoutError
         return data, version
 
-    monkeypatch.setattr(GcsPilotCapStateStore, "load", read)
+    monkeypatch.setattr(PilotStore, "load", read)
     return failed
 
 

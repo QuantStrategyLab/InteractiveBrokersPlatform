@@ -28,6 +28,7 @@ from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_rehearsal import PaperIdentity
 from .v2_pilot_signals import PilotSignals
 from .v2_pilot_status import PilotStatusInputs, status_inputs
+from .v2_pilot_storage import storage_client
 from .v2_pilot_wiring_config import APPROVED_DOCUMENTS, PilotDeployment, PilotWiringError
 
 CONTROL_TOKEN_ENV = "RUNTIME_CONTROL_CONFIG_READ_TOKEN"
@@ -124,10 +125,8 @@ def connect_broker(
 
 
 def read_gcs_object(uri: str) -> bytes:
-    from google.cloud import storage
-
     bucket, _, blob = uri.removeprefix("gs://").partition("/")
-    return storage.Client().bucket(bucket).blob(blob).download_as_bytes()
+    return storage_client().bucket(bucket).blob(blob).download_as_bytes()
 
 
 @dataclass(frozen=True, repr=False)

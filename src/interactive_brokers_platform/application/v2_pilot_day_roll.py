@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 
 from quant_platform_kit.common.pilot_reservations import PilotRecovery, PilotRiskFacts, PilotRiskState, blocking
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 from quant_platform_kit.risk.pilot_live_cap import _parse_state
 
 from .v2_pilot_baseline import REVIEW, BaselineState, Stage, initialized, load, matches, require, save
@@ -145,7 +146,7 @@ def roll_journal(guard: _BoundGuard) -> dict:
 def measure_roll(
     r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard, day: date, old: PilotBaseline,
 ) -> Measurement:
-    # Hold from the account read until _step persists the final day's observation.
+    # Hold from the NAV request until _step persists the final day's observation.
     return measure(r, config, day, old, before_sample=lambda: setattr(guard.trade, "hold_lease", True))
 
 
@@ -207,5 +208,7 @@ def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard,
         return PilotCycleResult("completed", (), guard.trade.evidence())
     except SignalError as exc:
         return PilotCycleResult("blocked", exc.reasons, guard.trade.evidence(exc.reasons, interrupted=True))
+    except SessionGuardRejected as exc:
+        return guard.trade.blocked((exc.reason,))
     except Exception:
         return PilotCycleResult("blocked", (REVIEW,), guard.trade.evidence((REVIEW,), interrupted=True))

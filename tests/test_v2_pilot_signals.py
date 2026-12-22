@@ -27,6 +27,7 @@ SIGNAL = date(2026, 11, 30)
 
 
 def _history(monkeypatch, close=110.0):
+    history.signal_inputs.cache_clear()
     monkeypatch.setenv("TIINGO_API_KEY", "synthetic")
     days = history.sessions(OPEN.date())
 
@@ -154,6 +155,7 @@ def test_rebalance_equivalence(monkeypatch, prior, close, regime, nav, price, fa
     provider, store = _bound(monkeypatch, state, OPEN)
     before = store.load()
     get.reset_mock()
+    history.signal_inputs.cache_clear()  # Simulate a fresh execution process after roll.
     read = provider.build_scaling_reader()
     assert read() == expected.scaling_decision
     actual = provider.read_weights(SIGNAL, read(), _book(nav, price))
@@ -246,6 +248,7 @@ def test_bad_history_never_reuses_the_rolls_weights(monkeypatch, fault):
         return response
 
     get.side_effect = fail
+    history.signal_inputs.cache_clear()
     if fault == "key":
         monkeypatch.delenv("TIINGO_API_KEY")
     if fault == "blank":

@@ -25,7 +25,7 @@ PLACEMENT_CLOSED = "PILOT_PLACEMENT_WINDOW_CLOSED"
 
 @dataclass(frozen=True)
 class BrokerQuote:
-    """One qualified IB subscription's live bid/ask and reference trade.
+    """One qualified IB subscription's live bid/ask and optional trade diagnostics.
 
     The reader must bind both events to the same contract and confirmed
     market data type. Preserve the broker timestamps from the callbacks.
@@ -40,8 +40,8 @@ class BrokerQuote:
     bid: Decimal | float
     ask: Decimal | float | None
     event_time: datetime
-    trade_price: Decimal | float
-    trade_time: datetime
+    trade_price: Decimal | float | None = None
+    trade_time: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,7 @@ class PilotMarketDecision:
     recheck_quotes: Callable[[datetime, Callable[[str], BrokerQuote]], Mapping[str, PilotQuote]] | None = field(
         default=None, compare=False, repr=False,
     )
+    sample_check: Callable[[datetime], str | None] | None = field(default=None, compare=False, repr=False)
 
     def placement_closed(self, now: datetime) -> bool:
         assert self.market_close is not None
@@ -140,13 +141,12 @@ def _quote_time(
     symbol: str, event: BrokerQuote, limits: PilotExecutionLimits, window: MarketSessionWindow, clock: _ClockSample,
 ) -> datetime:
     as_of = _utc(event.event_time)
-    for kind, instant in (("quote", as_of), ("trade", _utc(event.trade_time))):
-        age = _seconds(clock.latest - instant)
-        invalid = not window.is_open_at(instant) or instant > clock.earliest or age > limits.max_quote_age_seconds
-        if clock.checks is not None:
-            clock.checks.quote_age_seconds[f"{symbol}.{kind}"] = check(age, limits.max_quote_age_seconds, not invalid)
-        if invalid:
-            raise PilotLimitError("PILOT_QUOTE_TIME")
+    age = _seconds(clock.latest - as_of)
+    invalid = not window.is_open_at(as_of) or as_of > clock.earliest or age > limits.max_quote_age_seconds
+    if clock.checks is not None:
+        clock.checks.quote_age_seconds[f"{symbol}.quote"] = check(age, limits.max_quote_age_seconds, not invalid)
+    if invalid:
+        raise PilotLimitError("PILOT_QUOTE_TIME")
     return as_of
 
 
@@ -167,14 +167,12 @@ def _quote(
     as_of = _quote_time(symbol, event, limits, window, clock)
     bid = exact_decimal(event.bid, "bid")
     ask = exact_decimal(event.ask, "ask")
-    trade = exact_decimal(event.trade_price, "trade_price")
-    if not 0 < bid <= ask or trade <= 0:
+    if not 0 < bid <= ask:
         raise PilotLimitError("PILOT_QUOTE_PRICE")
-    # QPK expresses the approved cap in half-spread bps. The pilot compares
-    # the full width with the current trade, never with a midpoint or close.
+    # Cross-multiply the half-spread against the midpoint without rounding.
     with localcontext(Context(prec=60)) as ctx:
         ctx.traps[Inexact] = True
-        if (ask - bid) * 10_000 > trade * 2 * limits.max_half_spread_bps:
+        if (ask - bid) * 10_000 > (ask + bid) * limits.max_half_spread_bps:
             raise PilotLimitError("PILOT_QUOTE_SPREAD")
     return PilotQuote(symbol, bid, ask, event.currency, event.source, as_of)
 
@@ -313,6 +311,16 @@ def read_pilot_market(
 
     recheck_quotes = partial(_recheck_quotes, clock, window, limits, monotonic)
 
+    def sample_check(now: datetime) -> str | None:
+        # Leave one second for the account refresh and confirming book before risking a loss sample.
+        current, error = _advance_clock(clock, limits, window, offset, lambda: now, monotonic)
+        if error is not None:
+            return error.reason
+        oldest = min(quote.as_of for quote in quotes.values())
+        if _seconds(current.latest - oldest) + 1 > limits.max_quote_age_seconds:
+            return "PILOT_QUOTE_TIME"
+        return None
+
     def recheck(now: datetime) -> str | None:
         # Registration and day roll recheck a snapshot after its streams have closed.
         try:
@@ -323,4 +331,5 @@ def read_pilot_market(
 
     return PilotMarketDecision(
         None, MappingProxyType(quotes), offset, recheck, window.market_open, window.market_close, recheck_quotes,
+        sample_check,
     )

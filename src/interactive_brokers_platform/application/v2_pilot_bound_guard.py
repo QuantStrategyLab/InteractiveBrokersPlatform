@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
@@ -9,11 +10,13 @@ from decimal import Decimal
 from quant_platform_kit.common.execution_state import AccountSubmissionGrant
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, PilotRiskFacts
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import SettlementStore
 from .v2_pilot_facts import PilotBaseline
 from .v2_pilot_live_outcomes import _REVIEW
+from .v2_pilot_market import _seconds
 from .v2_pilot_order_evidence import _fill_average
 from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_trade_evidence import TradeEvidence
@@ -44,6 +47,22 @@ class _BoundGuard(PilotReservationGuard):
     trade: TradeEvidence
     settlement: SettlementStore
     admitting = False
+    claim_opportunity: Callable[[], None]
+
+    def reserve_order(self, order, *, facts):
+        oldest = min(quote.as_of for quote in facts.exposure.quotes.values())
+        if _seconds(self._now() - oldest) > self._limits.max_quote_age_seconds / 2:
+            raise PilotCapRejected("PILOT_QUOTE_TIME")
+        reservation = super().reserve_order(order, facts=facts)
+        self.reserved_bound = reservation.order.notional_bound
+        # A marker failure leaves an unbound reservation for normal orphan recovery.
+        try:
+            self.claim_opportunity()
+        except SessionGuardRejected as exc:
+            raise PilotCapRejected(exc.reason) from exc
+        except Exception as exc:
+            raise PilotCapRejected("PILOT_EXECUTION_CLAIM_DENIED") from exc
+        return reservation
 
     def read_state(self):
         self.trade.pending_checked = True

@@ -222,8 +222,8 @@ def load_halt_marker(uri: str | None = None) -> object | None:
     if location is None:
         return None
     try:
-        from google.cloud import storage
-        return storage.Client().bucket(location[0]).blob(location[1]).download_as_text()
+        from .v2_pilot_storage import storage_client
+        return storage_client().bucket(location[0]).blob(location[1]).download_as_text()
     except Exception as exc:  # noqa: BLE001 - a missing marker fails closed downstream
         LOGGER.warning("v2_paper_halt_marker_unavailable error_type=%s", type(exc).__name__)
         return None

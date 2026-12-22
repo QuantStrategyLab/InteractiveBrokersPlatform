@@ -56,6 +56,7 @@ from tests.test_v2_pre_submit_guard import (
     PILOT_ACCOUNT,
     PILOT_STATE_URI,
     _clear_marker,
+    _FakeGcsBlob,
     _FakeGcsClient,
     _healthy_observations,
     _normal_decision,
@@ -100,6 +101,19 @@ class Objects(dict):
             return True
 
 
+def age_after_reservation(monkeypatch, pilot, seconds):
+    """Enter reservation at half age, then let the same book age before the final snapshot."""
+    pilot.quote = replace(pilot.quote, event_time=pilot.ib.now - timedelta(seconds=5))
+    reserve = PilotReservationGuard.reserve_order
+
+    def slow(guard, order, *, facts):
+        item = reserve(guard, order, facts=facts)
+        pilot.ib.now += timedelta(seconds=seconds - 5)
+        return item
+
+    monkeypatch.setattr(PilotReservationGuard, "reserve_order", slow)
+
+
 class TradingIB(FakeIB):
     RequestTimeout = 3
     client = SimpleNamespace(clientId=1)
@@ -112,7 +126,6 @@ class TradingIB(FakeIB):
         self.accounts = [account]
         for row in self.values.values():
             row.account = account
-        self.archive = None
         self.writes = []
         self.cancels = []
         self.on_qualify = lambda: None
@@ -120,16 +133,14 @@ class TradingIB(FakeIB):
     def reqExecutions(self, request):
         assert request.acctCode == self.accounts[0]
         since = datetime.strptime(request.time, "%Y%m%d %H:%M:%S UTC").replace(tzinfo=timezone.utc)
-        self.midnight = datetime.combine(self.now.astimezone(_ET).date(), time.min, _ET)
-        # Snapshot the synthetic archive before applying the Gateway history limit.
-        self.archive = tuple(self.executions)
-        return [row for row in self.archive if row.execution.time >= max(since, self.midnight)]
+        midnight = datetime.combine(self.now.astimezone(_ET).date(), time.min, _ET)
+        return [row for row in self.executions if row.execution.time >= max(since, midnight)]
 
     def confirmations(self, start, end):
-        if self.archive is None:
-            raise ValueError("No confirmation archive")
-        rows = tuple(row for row in self.archive if start <= row.execution.time < end)
-        return TradeConfirmations(self.accounts[0], start, self.midnight, rows)
+        # Flex has independent access to the history before the first Gateway query.
+        midnight = datetime.combine(self.now.astimezone(_ET).date(), time.min, _ET)
+        rows = tuple(row for row in self.executions if start <= row.execution.time < end)
+        return TradeConfirmations(self.accounts[0], start, midnight, rows)
 
     def reqCurrentTime(self):
         return self.now + timedelta(seconds=self.skew)
@@ -182,14 +193,12 @@ class Harness:
         if not streaming:
             monkeypatch.setattr(
                 PilotRuntime, "open_quotes",
-                lambda runtime, limits: nullcontext(lambda symbol: replace(self.quote, symbol=symbol)),
+                lambda runtime, limits, live=None: nullcontext(lambda symbol: replace(self.quote, symbol=symbol)),
             )
         monkeypatch.setattr(sessions, "resolve_market_session", cached_session)
         monkeypatch.setattr("interactive_brokers_platform.application.v2_pilot_market.resolve_market_session",
                             cached_session)
-        client = _FakeGcsClient()
-        monkeypatch.setattr(ExecutionMarkerStore, "_object_store", lambda _: self.objects)
-        monkeypatch.setattr(GcsPilotCapStateStore, "_get_client", lambda _: client)
+        self._mock_storage(monkeypatch)
         monkeypatch.setattr("urllib.request.build_opener", lambda *_: self)
         mode, account = ("paper", ACCOUNT) if paper else ("live", PILOT_ACCOUNT)
         self.ib = ib = TradingIB(account)
@@ -200,6 +209,19 @@ class Harness:
         self.tier = LIMITS["risk_tier"]
         self.identity = PaperIdentity(ns, BINDING.account_key, self.target, mode, mode, not paper, not paper, ib)
         self._configure(paper, mode, account, ns, ib)
+
+    def _mock_storage(self, monkeypatch):
+        download = _FakeGcsBlob.download_as_text
+
+        def media(blob, **kwargs):
+            text = download(blob, **kwargs)
+            blob.generation = blob._bucket.generations[blob._name]
+            return text
+
+        monkeypatch.setattr(_FakeGcsBlob, "download_as_text", media)
+        client = _FakeGcsClient()
+        monkeypatch.setattr(ExecutionMarkerStore, "_object_store", lambda _: self.objects)
+        monkeypatch.setattr(GcsPilotCapStateStore, "_get_client", lambda _: client)
 
     def _configure(self, paper, mode, account, ns, ib):
         calendar = version("pandas_market_calendars")
@@ -310,3 +332,19 @@ class Harness:
 
     def run(self):
         return run_pilot_live(signal_date=DAY, runtime=self.runtime)
+
+
+def repeat_quotes(monkeypatch, pilot, session):
+    """Replay each synthetic book on the next capture's own subscription IDs."""
+    from interactive_brokers_platform.application import v2_pilot_quotes
+
+    clock = SimpleNamespace(seconds=0.0)
+    monkeypatch.setattr(v2_pilot_quotes, "time", SimpleNamespace(monotonic=lambda: clock.seconds))
+    original = tuple(session.events)
+
+    def sleep(seconds):
+        clock.seconds += seconds
+        offset = pilot.ib.client.getReqId.call_count
+        session.events = [(method, req + offset, *args) for method, req, *args in original]
+
+    pilot.runtime = replace(pilot.runtime, sleep=sleep)

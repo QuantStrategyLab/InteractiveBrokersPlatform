@@ -240,7 +240,7 @@ def test_cancelled_smoke_requires_review_after_settlement(monkeypatch):
 
 
 @pytest.mark.parametrize("fault", ["halt", "final", "marker"])
-def test_smoke_claim_precedes_symbol_claim_and_pre_submit_refusal(monkeypatch, fault):
+def test_smoke_claim_after_reservation_and_before_grant(monkeypatch, fault):
     from tests.test_v2_pre_submit_guard import _clear_marker
 
     pilot = Harness(monkeypatch)
@@ -250,6 +250,8 @@ def test_smoke_claim_precedes_symbol_claim_and_pre_submit_refusal(monkeypatch, f
 
     def record(key, value, content_type):
         if "/smoke/" in key or "/execution_markers/v1/ibkr/" in key:
+            [reservation] = pilot.risk.read_state().pending
+            assert reservation.attempt_id is None and not pilot.risk.session.read_state()["attempts"]
             writes.append(key)
             if fault == "marker" and key.endswith("/qld/smoke.json"):
                 return False
@@ -262,16 +264,30 @@ def test_smoke_claim_precedes_symbol_claim_and_pre_submit_refusal(monkeypatch, f
         pilot.ib.on_qualify = lambda: pilot.control.update(stop_revision=2)
     receipt = pilot.run()
     assert receipt.status == "blocked"
-    if fault == "marker":
-        assert receipt.reasons == ("PILOT_EXECUTION_CLAIM_DENIED",)
-    if fault == "final":
-        assert receipt.evidence and receipt.evidence.rejected == 1 and not receipt.evidence.smoke
+    assert not pilot.ib.writes
+    pilot.halt = _clear_marker()
+    if fault == "halt":
+        assert not writes and not pilot.risk.read_state().pending
+        _call(pilot, 1, smoke=True)
+        return
     account, symbol = writes
     assert account.endswith(f"/smoke/{pilot.risk.session.account_root}.json")
     assert symbol.endswith(f"/{DAY}/{DAY}/no-contract/qld/smoke.json")
-    pilot.halt = _clear_marker()
-    assert pilot.run().reasons == ("PILOT_SMOKE_REVIEW",)
-    assert len(writes) == 2 and not pilot.ib.writes and not pilot.risk.read_state().pending
+    if fault == "marker":
+        from tests.test_v2_pilot_requote import _tick
+
+        assert receipt.reasons == ("PILOT_EXECUTION_CLAIM_DENIED",)
+        assert pilot.risk.read_state().pending[0].attempt_id is None
+        _tick(pilot, 1)
+        _call(pilot, 0, settled=True)
+        assert pilot.run().reasons == ("PILOT_SMOKE_REVIEW",)
+        assert len(writes) == 2 and not pilot.ib.writes and not pilot.risk.read_state().pending
+    else:
+        assert receipt.evidence and receipt.evidence.rejected == 1 and not receipt.evidence.smoke
+        assert not pilot.risk.read_state().pending
+        monkeypatch.setattr(pilot.objects, "create_text", create)
+        _call(pilot, 1, smoke=True)
+        assert any(key.endswith("/qld/smoke/2.json") for key in _claims(pilot))
 
 
 def test_claim_and_proof_survive_day_roll(monkeypatch):
@@ -389,7 +405,7 @@ def test_order_history_without_smoke_claim_requires_review(monkeypatch):
     assert not pilot.risk.read_state().pending and len(pilot.ib.writes) == 1
 
 
-def test_marker_scan_stops_at_first_unclaimed_symbol(monkeypatch):
+def test_marker_scan_prefetches_each_planned_symbol_once(monkeypatch):
     from interactive_brokers_platform.application import v2_pilot_live_factory as factory
 
     pilot = _three_symbols(monkeypatch)
@@ -397,8 +413,7 @@ def test_marker_scan_stops_at_first_unclaimed_symbol(monkeypatch):
     read = factory.PilotJournalStore.read_marker
     monkeypatch.setattr(factory.PilotJournalStore, "read_marker", lambda self, key: keys.append(key) or read(self, key))
     _call(pilot, 1, smoke=True)
-    assert [key for key in keys if key.endswith("/1")] == [key for key in keys if key.endswith("/GLDM/1")]
-    assert len([key for key in keys if key.endswith("/1")]) == 1
+    assert [key.split("/")[-2] for key in keys if key.endswith("/1")] == ["GLDM", "QLD", "QNDX"]
 
 @pytest.mark.parametrize("nav", [970, 940])
 def test_fill_latches_loss_before_next_buy(monkeypatch, nav):

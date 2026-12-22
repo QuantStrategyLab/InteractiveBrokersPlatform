@@ -36,7 +36,7 @@ def _fresh_facts(cycle: _PilotCycle, baseline: PilotBaseline):
         require(market.reason is None)
         snapshot = collect_pilot_facts(
             ib=r.ib, config=cycle.config, baseline=baseline, now=r.now(), flex_report=report,
-            quotes=market.quotes, order_keys=keys,
+            quotes=market.quotes, order_keys=keys, before_sample=lambda: cycle._before_sample(market),
         )
         require(not snapshot.unreported and market.recheck is not None and market.recheck(r.now()) is None)
         return snapshot.risk
@@ -110,8 +110,6 @@ def _recover(cycle: _PilotCycle) -> tuple[str, ...]:
         measurement, facts = _overnight_facts(cycle, guard, saved.baseline, state)
         require(guard.read_state() == state)
     else:
-        # Hold the lease if the quote recheck fails after sampling a new daily breach.
-        cycle.trade.observation_pending = True
         facts = _fresh_facts(cycle, saved.baseline)
     track_writes()
     if measurement is not None:

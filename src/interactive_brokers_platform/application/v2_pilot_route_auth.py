@@ -13,6 +13,7 @@ from google.oauth2 import id_token
 
 from .v2_paper_execute_route import PAPER_PORTS
 from .v2_pilot_rehearsal import PilotCycleReceipt, public_reason
+from .v2_pilot_storage import storage_client
 from .v2_pilot_wiring_config import PREFIX, PilotDeployment, PilotWiringError, caller_subjects
 
 
@@ -98,7 +99,7 @@ def _publish(prefix: str, report: dict) -> str:
 def publish_json(prefix: str, payload: str | bytes, *, call_id: str | None = None) -> str:
     bucket, _, path = prefix.removeprefix("gs://").partition("/")
     key = path + (call_id or uuid4().hex) + ".json"
-    blob = storage.Client().bucket(bucket).blob(key)
+    blob = storage_client(factory=storage.Client).bucket(bucket).blob(key)
     options: dict[str, Any] = {"retry": None} if call_id is not None else {}
     blob.upload_from_string(payload, content_type="application/json", if_generation_match=0, **options)
     return key

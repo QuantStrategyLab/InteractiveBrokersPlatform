@@ -103,7 +103,8 @@ def test_incomplete_or_inconsistent_report(monkeypatch, old, new):
 
 def test_activity_scope_and_pending_handle(monkeypatch):
     client = _session(monkeypatch, report().content.replace(ACCOUNT.encode(), b"foreign"), PENDING)
-    activity, confirmations = flex_readers(ACCOUNT, SECRETS)
+    clock = iter((0, 0, 0, 0, 59))
+    activity, confirmations = flex_readers(ACCOUNT, SECRETS, monotonic=lambda: next(clock))
     with pytest.raises(flex.FlexSourceError):
         activity()
     with pytest.raises(flex.FlexReportPending):
@@ -127,7 +128,9 @@ def test_gap_reader_required_before_registration_and_roll_cas(monkeypatch, roll,
     if fault == "partial":
         xml = xml.replace("Final", "Partial")
     _session(monkeypatch, PENDING if fault == "pending" else xml.encode())
-    p.runtime = replace(p.runtime, read_trade_confirmations=flex_readers(p.ns.account_id, SECRETS)[1])
+    clock = iter((0, 0, 59))
+    confirmations = flex_readers(p.ns.account_id, SECRETS, monotonic=lambda: next(clock))[1]
+    p.runtime = replace(p.runtime, read_trade_confirmations=confirmations)
     before = load(p.ns.baseline_state)
     result = p.run() if roll else register(p.runtime)
     if fault == "none":

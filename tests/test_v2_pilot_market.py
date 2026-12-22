@@ -81,17 +81,12 @@ def test_complete_batch_at_inclusive_limits_and_one_clock_read(limits):
     ({"event_time": NOW + SECOND}, "TIME"),
     ({"event_time": NOW.replace(tzinfo=None)}, "INVALID"),
     ({"event_time": None}, "INVALID"),
-    ({"trade_time": NOW - 11 * SECOND}, "TIME"),
-    ({"trade_price": None}, "INVALID"),
-    ({"trade_price": 0}, "PRICE"),
     ({"bid": 0}, "PRICE"),
     ({"bid": 101}, "PRICE"),
     ({"ask": None}, "INVALID"),
     ({"ask": float("nan")}, "INVALID"),
     ({"bid": float("inf")}, "INVALID"),
     ({"ask": Decimal("100.10001")}, "SPREAD"),
-    # The same width passes against the midpoint but fails against the trade.
-    ({"trade_price": Decimal("99.99")}, "SPREAD"),
 ])
 def test_one_bad_event_withholds_all_quotes(limits, change, reason):
     def reader(symbol):
@@ -101,6 +96,16 @@ def test_one_bad_event_withholds_all_quotes(limits, change, reason):
     result = cycle(limits, reader=reader)
     assert not result.allowed and not result.quotes
     assert result.reason == f"PILOT_QUOTE_{reason}"
+
+
+@pytest.mark.parametrize("price", [None, 0, Decimal("99.99"), Decimal("1000000")])
+def test_exact_midpoint_boundary_ignores_trade(limits, price):
+    def reader(symbol):
+        return replace(event(symbol), trade_price=price, trade_time=None)
+
+    assert cycle(limits, reader=reader).allowed
+    wider = Decimal("100.100000000000000000000000000001")
+    assert cycle(limits, reader=lambda s: replace(reader(s), ask=wider)).reason == "PILOT_QUOTE_SPREAD"
 
 
 def test_approved_limits_can_be_tighter(limits):
@@ -170,7 +175,10 @@ def test_integer_server_time_hides_stale_event(limits, field):
         reader=lambda symbol: replace(event(symbol), **{field: stamp}),
     )
     assert result.clock_offset == timedelta(seconds=-0.91)
-    assert result.reason == "PILOT_QUOTE_TIME" and not result.quotes
+    if field == "event_time":
+        assert result.reason == "PILOT_QUOTE_TIME" and not result.quotes
+    else:
+        assert result.allowed
 
 
 @pytest.mark.parametrize("elapsed", [-0.1, 1.001, float("nan")])
