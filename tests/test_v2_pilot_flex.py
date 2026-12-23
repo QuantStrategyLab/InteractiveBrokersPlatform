@@ -7,6 +7,7 @@ from decimal import Decimal
 import pytest
 
 from interactive_brokers_platform.application import ibkr_flex_source as flex
+from interactive_brokers_platform.application import v2_pilot_flex
 from interactive_brokers_platform.application.v2_pilot_baseline import REVIEW, load
 from interactive_brokers_platform.application.v2_pilot_coverage import TradeConfirmation
 from interactive_brokers_platform.application.v2_pilot_facts import _ET
@@ -103,13 +104,58 @@ def test_incomplete_or_inconsistent_report(monkeypatch, old, new):
 
 def test_activity_scope_and_pending_handle(monkeypatch):
     client = _session(monkeypatch, report().content.replace(ACCOUNT.encode(), b"foreign"), PENDING)
-    clock = iter((0, 0, 0, 0, 59))
+    clock = iter((0, 0, 59))
     activity, confirmations = flex_readers(ACCOUNT, SECRETS, monotonic=lambda: next(clock))
     with pytest.raises(flex.FlexSourceError):
         activity()
     with pytest.raises(flex.FlexReportPending):
         confirmations(START, END)
     assert len(client.calls) == 4
+
+
+def test_requests_stay_within_the_token_limits(monkeypatch):
+    now, sent = [0.0], []
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    client = _session(monkeypatch, report().content, _xml().encode())
+    bodies = [SEND, PENDING, PENDING, PENDING, report().content, SEND, PENDING, _xml().encode()]
+    client.bodies = iter(bodies)
+    get = client.get
+    monkeypatch.setattr(client, "get", lambda *a, **kw: (sent.append(now[0]), get(*a, **kw))[1])
+    monkeypatch.setattr(v2_pilot_flex, "_sleep", sleep)
+    activity, confirmations = flex_readers(ACCOUNT, SECRETS, monotonic=lambda: now[0])
+    assert activity().content == report().content
+    confirmations(START, END)
+    assert len(sent) == len(bodies)
+    assert all(b - a >= 1 for a, b in zip(sent, sent[1:]))
+    assert all(sum(start <= t < start + 60 for t in sent) <= 10 for start in sent)
+    assert [endpoint for endpoint, _ in client.calls].count("SendRequest") == 2
+
+
+def test_a_report_that_stays_pending_stops_within_the_limits(monkeypatch):
+    now, sent = [0.0], []
+    client = _session(monkeypatch)
+    client.bodies = iter([SEND] + [PENDING] * 20)
+    get = client.get
+    monkeypatch.setattr(client, "get", lambda *a, **kw: (sent.append(now[0]), get(*a, **kw))[1])
+    monkeypatch.setattr(v2_pilot_flex, "_sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    with pytest.raises(flex.FlexReportPending):
+        flex_readers(ACCOUNT, SECRETS, monotonic=lambda: now[0])[0]()
+    assert now[0] <= 60 and len(sent) <= 10
+
+
+@pytest.mark.parametrize("code", ["1012", "1013", "1018", "1020"])
+def test_a_refusal_is_final_and_logs_only_the_code(monkeypatch, caplog, code):
+    client = _session(monkeypatch)
+    client.bodies = iter([SEND, PENDING.replace(b"1019", code.encode())])
+    with pytest.raises(flex.FlexSourceError):
+        flex_readers(ACCOUNT, SECRETS)[0]()
+    line, = [m for m in caplog.messages if m.startswith("pilot_flex_failed")]
+    assert "report=activity error=FlexSourceError" in line and f'"provider_error_code": "{code}"' in line
+    for private in (ACCOUNT, *SECRETS.values(), "synthetic-private-message"):
+        assert private not in line
 
 
 @pytest.mark.parametrize("roll", [True, False])
@@ -128,7 +174,7 @@ def test_gap_reader_required_before_registration_and_roll_cas(monkeypatch, roll,
     if fault == "partial":
         xml = xml.replace("Final", "Partial")
     _session(monkeypatch, PENDING if fault == "pending" else xml.encode())
-    clock = iter((0, 0, 59))
+    clock = iter((0, 59))
     confirmations = flex_readers(p.ns.account_id, SECRETS, monotonic=lambda: next(clock))[1]
     p.runtime = replace(p.runtime, read_trade_confirmations=confirmations)
     before = load(p.ns.baseline_state)

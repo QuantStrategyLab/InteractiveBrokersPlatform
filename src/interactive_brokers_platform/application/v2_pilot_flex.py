@@ -5,8 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+import json
+import logging
 import re
 import time as clock
+from typing import Any
 from xml.etree.ElementTree import Element
 
 from . import ibkr_flex_source as flex
@@ -19,6 +22,10 @@ from .v2_pilot_wiring_config import PilotWiringError
 TOKEN = "IBKR_FLEX_TOKEN"
 ACTIVITY = "IBKR_FLEX_QUERY_ID"
 CONFIRMATIONS = "IBKR_FLEX_TRADE_CONFIRMATION_QUERY_ID"
+# IBKR allows one request per second and ten per minute for each token.
+_REQUEST_GAP_SECONDS = 7
+_COLLECT_SECONDS = 60
+_sleep = clock.sleep
 _ACTIVITY_EVIDENCE = {
     "FlexStatement", "AccountInformation", "StmtFunds", "CashTransactions", "CorporateActions",
     "Trades", "OpenPositions", "EquitySummaryInBase", "CashReport",
@@ -123,9 +130,19 @@ def require_final_activity(report: flex.FlexReport) -> None:
         require(not {"partial", "pending", "provisional", "truncated", "errorCode"} & node.attrib.keys())
 
 
+def _log_failure(name: str, exc: Exception) -> None:
+    """The diagnostic is a closed set of codes and counts. Exception text can hold private values, so leave it out."""
+    detail = dict(getattr(exc, "safe_diagnostic", {}))
+    if isinstance(exc, FlexEvidenceError):
+        detail["reason"] = exc.reason
+    logging.getLogger(__name__).error(
+        "pilot_flex_failed report=%s error=%s detail=%s", name, type(exc).__name__, json.dumps(detail, sort_keys=True),
+    )
+
+
 def flex_readers(
     account: str, env: Mapping[str, str], *,
-    sleep: Callable[[float], None] = clock.sleep, monotonic: Callable[[], float] = clock.monotonic,
+    sleep: Callable[[float], None] | None = None, monotonic: Callable[[], float] = clock.monotonic,
 ) -> tuple[
     Callable[[], flex.FlexReport], Callable[[datetime, datetime], TradeConfirmations],
 ]:
@@ -133,19 +150,31 @@ def flex_readers(
     if activity.lstrip("0") == confirmations.lstrip("0"):
         raise PilotWiringError("flex_query_overlap")
 
+    pause, requested = sleep or _sleep, False
+
     def download(query: str, *, from_date: str | None = None, to_date: str | None = None) -> flex.FlexReport:
-        deadline = monotonic() + 60
+        nonlocal requested
+        if requested:  # Both reports share one token.
+            pause(_REQUEST_GAP_SECONDS)
+        requested = True
         request = flex.request_activity_flex_report(token=token, query_id=query, from_date=from_date, to_date=to_date)
-        for attempt in range(12):
-            if monotonic() >= deadline:
-                break
+        deadline = monotonic() + _COLLECT_SECONDS
+        while True:
+            pause(_REQUEST_GAP_SECONDS)
             try:
                 return flex.collect_activity_flex_xml(request)
             except flex.FlexReportPending:
-                if attempt == 11 or deadline - monotonic() <= 5:
+                if monotonic() + _REQUEST_GAP_SECONDS >= deadline:
                     raise
-                sleep(5)
-        raise flex.FlexReportPending(request)
+
+    def logged(name: str, read: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args: datetime) -> Any:
+            try:
+                return read(*args)
+            except Exception as exc:
+                _log_failure(name, exc)
+                raise
+        return call
 
     def read_flex() -> flex.FlexReport:
         report = download(activity)
@@ -168,4 +197,4 @@ def flex_readers(
         except (KeyError, ValueError, OverflowError):
             raise ValueError(REVIEW) from None
 
-    return read_flex, read_trade_confirmations
+    return logged("activity", read_flex), logged("trade_confirmations", read_trade_confirmations)
