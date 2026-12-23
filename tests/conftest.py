@@ -17,6 +17,16 @@ for _candidate in (ROOT, SRC):
 
 
 @pytest.fixture(autouse=True)
+def _no_pilot_flex_wait(monkeypatch):
+    """The pilot spaces Flex requests by seconds. Only the pacing tests observe the waits."""
+    try:
+        from interactive_brokers_platform.application import v2_pilot_flex
+    except ImportError:  # Jobs without the pilot dependencies.
+        return
+    monkeypatch.setattr(v2_pilot_flex, "_sleep", lambda _seconds: None)
+
+
+@pytest.fixture(autouse=True)
 def _fixed_session_guard_clock(monkeypatch):
     """Pin the submit-time guard to an open NYSE session for unrelated tests.
 

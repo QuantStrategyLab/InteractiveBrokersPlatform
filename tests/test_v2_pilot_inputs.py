@@ -78,7 +78,7 @@ def test_activity_pending_then_one_report_for_all_snapshots(monkeypatch, paper):
     monkeypatch.setattr(factory.PilotRuntime, "open_quotes", open_after_report)
     monkeypatch.setattr(factory, "collect_pilot_facts", observe)
     _call(p, 1, smoke=True)
-    sleep.assert_called_once_with(5)
+    assert [c.args for c in sleep.call_args_list] == [(7,)] * 2
     _assert_download(client, 2)
     assert len(reports) == 5 and all(report is reports[0] for report in reports)
 
@@ -101,14 +101,22 @@ def test_persistent_1019_leaves_guard_and_lease_free_for_next_call(monkeypatch, 
         opened.assert_not_called()
     assert result.status == "blocked" and result.reasons == result.evidence.alerts == ("PILOT_FLEX_UNAVAILABLE",)
     assert public_summary(result)["reasons"] == ["PILOT_FLEX_UNAVAILABLE"]
-    _assert_download(client, 12)
-    assert [c.args for c in sleep.call_args_list] == [(5,)] * 11
+    polls = sleep.call_count
+    _assert_download(client, polls)
+    assert 1 < polls <= 8 and {c.args for c in sleep.call_args_list} == {(7,)}
     assert before == (_cap(p), _saved(p), p.risk.session.read_state(), p.ib.refreshes)
     state = p.risk.read_state()
     assert not state.review_required and not state.last_gap_at and not p.ib.writes
     assert json.loads(p.objects[p.runtime.lease_state])["state"] == "released"
     _responses(monkeypatch, SEND, original.content)
-    _tick(p, 245)
+    _tick(p, 300 - 7 * polls)  # The next scheduled call.
+
+    def advance(seconds):
+        # The control must not change while this call waits.
+        p.ib.now += timedelta(seconds=seconds)
+        p.quote = replace(p.quote, event_time=p.ib.now)
+
+    sleep.side_effect = advance
     _call(p, 1, smoke=True)
 
 
@@ -121,7 +129,7 @@ def test_other_provider_errors_stop_immediately(monkeypatch, confirmation):
         confirmations(START, END) if confirmation else activity()
     assert exc.value.safe_diagnostic["provider_error_code"] == "1018"
     _assert_download(client, 1)
-    sleep.assert_not_called()
+    sleep.assert_called_once_with(7)
 
 
 @pytest.mark.parametrize("paper", [True, False])
@@ -137,7 +145,7 @@ def test_registration_and_ten_second_roll_without_prints(monkeypatch, paper):
     start = p.ib.now
 
     def sleep(seconds):
-        assert seconds == 5
+        assert seconds == 7
         p.ib.now += timedelta(seconds=seconds)
         p.quote = replace(p.quote, event_time=p.ib.now)
 
