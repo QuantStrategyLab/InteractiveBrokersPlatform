@@ -116,7 +116,7 @@ def _step(
             replace(facts.exposure, trade_date=candidate.trade_date, nav_usd=nav),
             replace(facts.loss, nav_usd=nav, day_start_nav_usd=nav, new_costs_usd=Decimal(0),
                     unrealized_pnl_since_start=unrealized),
-            (), old.observed_at, opening=old, covered_until=min(m.now, m.sessions[candidate.trade_date][1]),
+            (), old.observed_at, covered_until=min(m.now, m.sessions[candidate.trade_date][1]),
         )
         _recover_day(r, guard, m, stage, close)
     _confirmed(guard, stage, resuming=resuming)
