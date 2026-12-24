@@ -51,7 +51,7 @@ class _BoundGuard(PilotReservationGuard):
 
     def reserve_order(self, order, *, facts):
         oldest = min(quote.as_of for quote in facts.exposure.quotes.values())
-        if _seconds(self._now() - oldest) > self._limits.max_quote_age_seconds / 2:
+        if _seconds(self._now() - oldest) > self._limits.max_quote_age_seconds - 5:
             raise PilotCapRejected("PILOT_QUOTE_TIME")
         reservation = super().reserve_order(order, facts=facts)
         self.reserved_bound = reservation.order.notional_bound

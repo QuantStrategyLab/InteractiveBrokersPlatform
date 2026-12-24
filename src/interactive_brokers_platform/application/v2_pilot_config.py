@@ -17,8 +17,26 @@ from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding, parse_pilot_
 from quant_platform_kit.risk.v2_policy import V2PolicySpec
 
 
-# The IB adapter combines tick-by-tick BidAsk with RTTradeVolume (375).
+# The feed reader combines tick-by-tick BidAsk with RTTradeVolume (375).
 QUOTE_SOURCE = "feed"
+DELAYED = "delayed"
+DELAY_SECONDS = 900
+
+
+def delayed_limits(limits: PilotExecutionLimits) -> bool:
+    return (
+        limits.allowed_quote_sources == {DELAYED}
+        and limits.max_half_spread_bps == 10 and limits.max_clock_skew_seconds == 2
+        and limits.max_quote_age_seconds == 1200 and limits.max_limit_deviation_bps == 125
+    )
+
+
+def _quote_limits(limits: PilotExecutionLimits) -> bool:
+    return delayed_limits(limits) or (
+        limits.allowed_quote_sources == {QUOTE_SOURCE}
+        and limits.max_half_spread_bps == 10 and limits.max_clock_skew_seconds == 2
+        and limits.max_quote_age_seconds == 10
+    )
 
 
 @dataclass(frozen=True)
@@ -61,10 +79,7 @@ def load_pilot_config(
         or ib_gateway_mode not in ("paper", "live")
         or not re.fullmatch(r"DU[A-Z]?[0-9]+" if ib_gateway_mode == "paper" else r"[UFI][0-9]+", account)
         or (limits.target_id, limits.risk_tier, limits.approval_id) != (target_id, risk_tier, approval_id)
-        or limits.allowed_quote_sources != {QUOTE_SOURCE}
-        or limits.max_half_spread_bps != 10
-        or limits.max_quote_age_seconds != 10
-        or limits.max_clock_skew_seconds != 2
+        or not _quote_limits(limits)
     ):
         raise PilotLimitError("PILOT_APPROVAL_INVALID")
     return PilotRuntimeConfig(account, limits)

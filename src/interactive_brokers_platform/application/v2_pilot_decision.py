@@ -13,6 +13,7 @@ from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .v2_pilot_children import PilotChild, next_child
+from .v2_pilot_pricing import limit_price
 from .v2_pilot_runtime import PilotPlan, _require
 from .v2_pilot_signals import PilotSignals
 
@@ -93,8 +94,9 @@ class PilotPlanning:
     def confirm(self, order: OrderIntent, state: PilotRiskState) -> None:
         c = self.cycle
         if c.smoke_order is not None and order.side == "buy":
-            ask = c.current.risk.exposure.quotes[order.symbol].ask
-            _require(ask is not None and ask <= exact_decimal(order.limit_price, "price"), "PILOT_QUOTE_CHANGED")
+            quote = c.current.risk.exposure.quotes[order.symbol]
+            _require(quote.ask is not None and limit_price(quote) <= exact_decimal(order.limit_price, "price"),
+                     "PILOT_QUOTE_CHANGED")
         try:
             plan = self.planner(self.signal_date, c.current, c.limits, c.scaling, self._local_child)
         except PilotLimitError as exc:

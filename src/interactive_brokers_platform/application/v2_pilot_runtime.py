@@ -23,7 +23,7 @@ from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 from quant_platform_kit.risk.v2_policy import load_v2_policy
 
 from .ibkr_flex_source import FlexReport
-from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
+from .v2_pilot_config import DELAYED, PilotRuntimeConfig, load_pilot_config
 from .v2_pilot_coverage import TradeConfirmations
 from .v2_pilot_children import ChildLookup
 from .v2_pilot_facts import OrderKeys, PilotSnapshot
@@ -95,7 +95,7 @@ class PilotRuntime:
     def open_quotes(
         self, limits: PilotExecutionLimits, live: tuple[str, ...] | None = None,
     ) -> AbstractContextManager[Callable[[str], BrokerQuote]]:
-        if live is not None:
+        if live is not None and self.quote_source != DELAYED:
             wait_for_pacing(limits, self.sleep)
         return build_quote_reader(self.ib, limits=limits, source=self.quote_source,
                                   evidence=self.quote_evidence, live=live or ())

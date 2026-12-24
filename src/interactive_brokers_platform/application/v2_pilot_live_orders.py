@@ -21,7 +21,7 @@ from quant_platform_kit.ibkr.execution import submit_order_intent
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, require_pilot_fuse
 from quant_platform_kit.risk.pilot_execution_limits import (
-    PilotExposureFacts, PilotLimitError, evaluate_symbol_exposure, order_notional_bound,
+    PilotExposureFacts, PilotLimitError, PilotQuote, evaluate_symbol_exposure, order_notional_bound,
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
@@ -29,6 +29,7 @@ from .order_settlement import track_submission
 from .v2_pilot_facts import _number, _shares
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity
 from .v2_pilot_market import PLACEMENT_CLOSED
+from .v2_pilot_pricing import limit_price
 from .v2_pilot_quotes import check_contract, contract_pin, qualify_pinned
 from .v2_pilot_runtime import _require
 from .v2_pilot_rehearsal import PilotChecks, public_reason
@@ -86,9 +87,8 @@ def _check_exposure(
     allowed = deviation <= limit
     checks.limit_deviation = check(deviation, limit, allowed)
     _require(allowed, "PILOT_LIMIT_DEVIATION")
-    # Use V2's whole-share floor and the same trusted ask as the exposure guard.
     symbol = order.symbol
-    target = exposure.nav_usd * cycle.weights.get(symbol, Decimal(0)) // quote.ask
+    target = exposure.nav_usd * cycle.weights.get(symbol, Decimal(0)) // limit_price(quote)
     held = exposure.holdings.get(symbol, Decimal(0))
     remaining = target - held if order.side == "buy" else held - target
     # Unfilled orders consume room on their own side. Never assume an opposite fill.
@@ -96,7 +96,7 @@ def _check_exposure(
         if pending.symbol == symbol:
             _require(pending.side == order.side, "PILOT_TARGET_MISMATCH")
             remaining -= pending.quantity
-    _check_quantity(cycle, order, remaining, quote.ask, bound=bound)
+    _check_quantity(cycle, order, remaining, quote, bound=bound)
     _check_funding(cycle, order, uncovered, decision.notional_bound)
     if bound:
         item = next(p for p in state.pending if p.reservation_id == cycle.risk.reservation_id)
@@ -121,13 +121,13 @@ def _check_funding(cycle: _PilotCycle, order: OrderIntent, uncovered, notional: 
 
 
 def _check_quantity(
-    cycle: _PilotCycle, order: OrderIntent, remaining: Decimal, ask: Decimal, *, bound: bool,
+    cycle: _PilotCycle, order: OrderIntent, remaining: Decimal, quote: PilotQuote, *, bound: bool,
 ) -> None:
     smoke = cycle.smoke_order
     if smoke is None:
         if not bound and cycle.child.seq == 1:
             cycle.child = replace(cycle.child, remaining=int(remaining))
-        size = cycle.child.size(order, remaining, ask, cycle.limits.max_order_notional_usd)
+        size = cycle.child.size(order, remaining, quote, cycle.limits.max_order_notional_usd)
         _require(order.quantity == size, "PILOT_TARGET_MISMATCH")
         return
     # QPK deep-copies the selected intent before dispatch. A metadata flag alone grants no exception.
