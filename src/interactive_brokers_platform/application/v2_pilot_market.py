@@ -22,6 +22,7 @@ from .v2_pilot_trade_evidence import check
 
 WINDOW_POLICY = "xnys-close-minus-30m-v1"
 PLACEMENT_CLOSED = "PILOT_PLACEMENT_WINDOW_CLOSED"
+_MAX_TRADE_AGE_SECONDS = 2700
 
 
 @dataclass(frozen=True)
@@ -148,9 +149,9 @@ def _quote_time(
             raise PilotLimitError("PILOT_QUOTE_TIME")
         trade = _utc(event.trade_time)
         age = _seconds(clock.latest - trade)
-        valid = window.is_open_at(trade) and trade <= clock.earliest and age <= 2700
+        valid = window.is_open_at(trade) and trade <= clock.earliest and age <= _MAX_TRADE_AGE_SECONDS
         if clock.checks is not None:
-            clock.checks.quote_age_seconds[f"{symbol}.trade"] = check(age, 2700, valid)
+            clock.checks.quote_age_seconds[f"{symbol}.trade"] = check(age, _MAX_TRADE_AGE_SECONDS, valid)
         if not valid:
             raise PilotLimitError("PILOT_QUOTE_TIME")
     return as_of
@@ -327,6 +328,10 @@ def read_pilot_market(
         oldest = min(quote.as_of for quote in quotes.values())
         if _seconds(current.latest - oldest) + 1 > limits.max_quote_age_seconds:
             return "PILOT_QUOTE_TIME"
+        for event in events.values():
+            if event.source == DELAYED and (event.trade_time is None or
+                    _seconds(current.latest - _utc(event.trade_time)) + 1 > _MAX_TRADE_AGE_SECONDS):
+                return "PILOT_QUOTE_TIME"
         return None
 
     def recheck(now: datetime) -> str | None:

@@ -24,6 +24,7 @@ from .ibkr_flex_source import FlexReport
 from .v2_pilot_cash_events import PilotFill as CashEventFill
 from .v2_pilot_cash_events import reconcile_cash_events
 from .v2_pilot_config import PilotRuntimeConfig
+from .v2_pilot_pricing import limit_price
 
 _ET = ZoneInfo("America/New_York")
 _ZERO = Decimal(0)
@@ -355,9 +356,9 @@ def _capital(
     capital = _ZERO
     for symbol, qty in holdings.items():
         quote = quotes[symbol]
-        ask = _number(quote.ask)
-        _require(quote.symbol == symbol and quote.currency == "USD" and ask > 0)
-        capital += qty * max(costs[symbol], ask)
+        price = _number(limit_price(quote))
+        _require(quote.symbol == symbol and quote.currency == "USD" and price > 0)
+        capital += qty * max(costs[symbol], price)
     return capital
 
 

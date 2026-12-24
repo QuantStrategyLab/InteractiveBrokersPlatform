@@ -16,7 +16,7 @@ from quant_platform_kit.common.execution_state import (
 )
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
-from quant_platform_kit.common.pilot_reservations import PilotOrderEvidence
+from quant_platform_kit.common.pilot_reservations import PilotOrderEvidence, blocking
 from quant_platform_kit.common.runtime_control_client import (
     DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
 )
@@ -36,7 +36,7 @@ from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
 from .v2_pilot_live_orders import final_check, prepare_order, submit_reserved
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt, _identity
-from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_key, smoke_pending
+from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_key, smoke_pending, working_smoke
 from .v2_pilot_status import session_state
 from .v2_pilot_storage import claim_opportunity
 from .v2_pilot_trade_evidence import TradeEvidence, full_evidence, read_fuse, revisions
@@ -355,7 +355,7 @@ class _PilotCycle:
 
     def _cancel_open(self, signal_date: date) -> PilotCycleResult | None:
         state = self.risk.read_state()
-        if len(state.pending) != 1 or _lock_reasons(state):
+        if len(state.pending) != 1 or blocking(_lock_reasons(state), True):
             return None
         [item] = state.pending
         aid, order = item.attempt_id, item.order
@@ -371,7 +371,7 @@ class _PilotCycle:
             if self.r.now() - datetime.fromisoformat(ack["acknowledged_at"]) <= timedelta(seconds=300):
                 return None
         key = f"{self._marker_prefix(signal_date)}/{order.symbol}"
-        if not ordinary_child(self.risk.session, key, item):
+        if not (ordinary_child(self.risk.session, key, item) or working_smoke(self.risk.session, key, item)):
             return None
         return self._cancel_working(item, key)
 
