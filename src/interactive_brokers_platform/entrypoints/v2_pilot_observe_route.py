@@ -39,7 +39,7 @@ def _observe(main, deployment):
             )
             receipt = register(renewal, renewal_only=True)
             if receipt.status != "completed":
-                return blocked_report(list(receipt.reasons))
+                return blocked_report(list(receipt.reasons), runtime)
         return run_pilot_observe(runtime)
     finally:
         ib.disconnect()

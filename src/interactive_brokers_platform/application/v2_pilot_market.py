@@ -16,21 +16,18 @@ from quant_platform_kit.markets.sessions import MarketSessionWindow, resolve_mar
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError, PilotQuote
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from .v2_pilot_config import DELAYED, delayed_limits
 from .v2_pilot_rehearsal import PilotChecks
 from .v2_pilot_trade_evidence import check
 
 WINDOW_POLICY = "xnys-close-minus-30m-v1"
 PLACEMENT_CLOSED = "PILOT_PLACEMENT_WINDOW_CLOSED"
+_MAX_TRADE_AGE_SECONDS = 2700
 
 
 @dataclass(frozen=True)
 class BrokerQuote:
-    """One qualified IB subscription's live bid/ask and optional trade diagnostics.
-
-    The reader must bind both events to the same contract and confirmed
-    market data type. Preserve the broker timestamps from the callbacks.
-    ib_insync's ticker.time and tickByTicks[].time are local receipt times.
-    """
+    """One confirmed subscription. Delayed books use adjusted local receipt time."""
 
     symbol: str
     currency: str
@@ -147,6 +144,16 @@ def _quote_time(
         clock.checks.quote_age_seconds[f"{symbol}.quote"] = check(age, limits.max_quote_age_seconds, not invalid)
     if invalid:
         raise PilotLimitError("PILOT_QUOTE_TIME")
+    if event.source == DELAYED:
+        if event.trade_time is None:
+            raise PilotLimitError("PILOT_QUOTE_TIME")
+        trade = _utc(event.trade_time)
+        age = _seconds(clock.latest - trade)
+        valid = window.is_open_at(trade) and trade <= clock.earliest and age <= _MAX_TRADE_AGE_SECONDS
+        if clock.checks is not None:
+            clock.checks.quote_age_seconds[f"{symbol}.trade"] = check(age, _MAX_TRADE_AGE_SECONDS, valid)
+        if not valid:
+            raise PilotLimitError("PILOT_QUOTE_TIME")
     return as_of
 
 
@@ -159,7 +166,8 @@ def _quote(
 ) -> PilotQuote:
     if event.symbol != symbol or event.currency != "USD" or event.security_type != "STK":
         raise PilotLimitError("PILOT_QUOTE_CONTRACT")
-    if type(event.market_data_type) is not int or event.market_data_type != 1:
+    expected = 3 if limits.allowed_quote_sources == {DELAYED} else 1
+    if type(event.market_data_type) is not int or event.market_data_type != expected:
         raise PilotLimitError("PILOT_QUOTE_NOT_LIVE")
     if not event.source or event.source not in limits.allowed_quote_sources:
         raise PilotLimitError("PILOT_QUOTE_SOURCE")
@@ -182,7 +190,8 @@ def _limits_valid(limits: PilotExecutionLimits) -> bool:
         return bool(
             limits.allowed_symbols
             and limits.allowed_quote_sources
-            and 0 < limits.max_quote_age_seconds <= 10
+            and (delayed_limits(limits) if DELAYED in limits.allowed_quote_sources
+                 else 0 < limits.max_quote_age_seconds <= 10)
             and 0 <= limits.max_half_spread_bps <= 10
             and 0 <= limits.max_clock_skew_seconds <= 2
             and limits.max_clock_rtt_ms > 0
@@ -319,6 +328,10 @@ def read_pilot_market(
         oldest = min(quote.as_of for quote in quotes.values())
         if _seconds(current.latest - oldest) + 1 > limits.max_quote_age_seconds:
             return "PILOT_QUOTE_TIME"
+        for event in events.values():
+            if event.source == DELAYED and (event.trade_time is None or
+                    _seconds(current.latest - _utc(event.trade_time)) + 1 > _MAX_TRADE_AGE_SECONDS):
+                return "PILOT_QUOTE_TIME"
         return None
 
     def recheck(now: datetime) -> str | None:

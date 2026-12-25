@@ -9,6 +9,7 @@ from typing import Any
 from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
 
 from ..application.v2_pilot_baseline import BaselineState, require
+from ..application.v2_pilot_config import DELAYED
 from ..application.v2_pilot_coverage import TradeConfirmation, check_coverage
 from ..application.v2_pilot_facts import OrderKeys, _ET
 from ..application.v2_pilot_flex import FlexEvidenceError
@@ -19,8 +20,8 @@ from ..application.v2_pilot_signal_state import SignalError
 from ..application.ibkr_flex_source import FlexReport
 
 
-def blocked_report(reasons: list[str]) -> dict[str, Any]:
-    return dict(
+def blocked_report(reasons: list[str], runtime: ObserveRuntime | None = None) -> dict[str, Any]:
+    report: dict[str, Any] = dict(
         status="blocked", reasons=reasons, roll=None, plan=None,
         book=dict(
             working_orders=None, working_orders_reason="NOT_READ",
@@ -28,6 +29,9 @@ def blocked_report(reasons: list[str]) -> dict[str, Any]:
             pending_reservations=None, pending_reservations_reason="NOT_READ",
         ),
     )
+    if runtime and runtime.config.limits.allowed_quote_sources == {DELAYED}:
+        report["quotes"] = QuoteEvidence(delayed=True).report({})
+    return report
 
 
 def _working_counts(counts: dict[str, Any], orders: dict, keys: OrderKeys | None) -> None:
@@ -103,7 +107,7 @@ def _measure(
     r: ObserveRuntime, saved: BaselineState | None, coverage: _Coverage | None,
     day: date, result: dict[str, Any],
 ) -> Measurement | None:
-    evidence = QuoteEvidence()
+    evidence = QuoteEvidence(delayed=r.config.limits.allowed_quote_sources == {DELAYED})
     sampled = {}
     gateway = result["coverage"]["gateway"]
     counts = result["book"]

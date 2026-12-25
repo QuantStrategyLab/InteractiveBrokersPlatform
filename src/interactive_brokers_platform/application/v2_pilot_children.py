@@ -7,9 +7,12 @@ from decimal import Decimal
 from quant_platform_kit.common._pilot_observation_marker import not_submitted
 from quant_platform_kit.common.execution_state import AccountSubmissionSession
 from quant_platform_kit.common.models import OrderIntent
+from quant_platform_kit.risk.pilot_execution_limits import PilotQuote
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import SettlementStore
+from .v2_pilot_config import DELAYED
+from .v2_pilot_pricing import limit_price
 
 MAX_CHILDREN = 20
 CANCEL_REQUEST = "pilot_cancel_requested"
@@ -22,10 +25,12 @@ class PilotChild:
     # The first prepare freezes the full delta. Later children inherit only the unused shares.
     remaining: int | None = None
 
-    def size(self, order: OrderIntent, delta: Decimal, ask: Decimal, cap: Decimal) -> int:
+    def size(self, order: OrderIntent, delta: Decimal, quote: PilotQuote, cap: Decimal) -> int:
         price = exact_decimal(order.limit_price, "price")
-        if order.side == "sell":
-            price = max(price, ask)
+        if quote.source == DELAYED:
+            price = limit_price(quote)
+        elif order.side == "sell":
+            price = max(price, limit_price(quote))
         room = delta if self.remaining is None else self.remaining
         return int(min(delta, room, cap // price))
 

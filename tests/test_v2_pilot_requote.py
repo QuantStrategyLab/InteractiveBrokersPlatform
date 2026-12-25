@@ -282,7 +282,7 @@ def test_three_requests_then_owner_review_leaves_fourth_working(monkeypatch):
 
 
 @pytest.mark.parametrize("reason", ["legacy", "smoke", "client", "ref", "loss", "pending_cancel"])
-def test_no_request_for_ineligible_order(monkeypatch, reason):
+def test_requote_eligibility(monkeypatch, reason):
     pilot = _start(monkeypatch, smoke=reason == "smoke")
     if reason == "legacy":
         key = next(k for k in pilot.objects if k.endswith("/pilot_ack.json"))
@@ -299,7 +299,8 @@ def test_no_request_for_ineligible_order(monkeypatch, reason):
         _working(pilot, status="PendingCancel")
     _tick(pilot, 301)
     pilot.run()
-    assert not pilot.ib.cancels and not _requests(pilot)
+    expected = int(reason in ("smoke", "loss"))
+    assert len(pilot.ib.cancels) == len(_requests(pilot)) == expected
     assert len(pilot.ib.writes) == 1 and pilot.risk.read_state().pending
     if reason == "loss":
         assert pilot.risk.read_state().daily_latched_at
@@ -459,7 +460,7 @@ def test_request_write_crossing_close_does_not_send(monkeypatch):
 
 
 @pytest.mark.parametrize("fault", ["smoke", "stop", "client", "loss"])
-def test_cutoff_preserves_ineligible_working_order(monkeypatch, fault):
+def test_cutoff_cancel_eligibility(monkeypatch, fault):
     smoke = fault == "smoke"
     pilot = _near_cutoff(monkeypatch, 300, smoke=smoke)
     _call(pilot, 1, smoke=smoke)
@@ -475,7 +476,8 @@ def test_cutoff_preserves_ineligible_working_order(monkeypatch, fault):
     result = pilot.run()
     if fault == "stop":
         _assert_cancel_blocked(pilot, result, "CENTRAL_HALT:OWNER_HALT", trade, item)
-    assert not pilot.ib.cancels and not _requests(pilot)
+    expected = int(fault in ("smoke", "loss"))
+    assert len(pilot.ib.cancels) == len(_requests(pilot)) == expected
     assert len(pilot.ib.writes) == 1 and pilot.ib.active == [trade]
     assert pilot.risk.read_state().pending[0].attempt_id == item.attempt_id
 

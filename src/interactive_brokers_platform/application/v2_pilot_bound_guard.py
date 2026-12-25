@@ -14,7 +14,6 @@ from quant_platform_kit.common.session_guarded_execution_port import SessionGuar
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import SettlementStore
-from .v2_pilot_facts import PilotBaseline
 from .v2_pilot_live_outcomes import _REVIEW
 from .v2_pilot_market import _seconds
 from .v2_pilot_order_evidence import _fill_average
@@ -26,7 +25,6 @@ from .v2_pilot_trade_evidence import TradeEvidence
 class FlexCloseFacts(PilotRiskFacts):
     """Freshly read historical statement with a distinct end of coverage."""
 
-    opening: PilotBaseline
     covered_until: datetime
 
 
@@ -51,7 +49,7 @@ class _BoundGuard(PilotReservationGuard):
 
     def reserve_order(self, order, *, facts):
         oldest = min(quote.as_of for quote in facts.exposure.quotes.values())
-        if _seconds(self._now() - oldest) > self._limits.max_quote_age_seconds / 2:
+        if _seconds(self._now() - oldest) > self._limits.max_quote_age_seconds - 5:
             raise PilotCapRejected("PILOT_QUOTE_TIME")
         reservation = super().reserve_order(order, facts=facts)
         self.reserved_bound = reservation.order.notional_bound
@@ -103,16 +101,6 @@ class _BoundGuard(PilotReservationGuard):
         super()._missed(*args, **kwargs)
         self.trade.hold_lease = prior
         self.trade.observation_pending = False
-
-    def _evaluate_loss(self, facts, now, state=None, *, initializing=False):
-        if isinstance(facts, FlexCloseFacts):
-            # recover prepares the next opening before evaluating loss. Price
-            # the close against the opening of the session that just ended.
-            b = facts.opening
-            facts = replace(facts, exposure=replace(facts.exposure, trade_date=b.trade_date),
-                            loss=replace(facts.loss, first_day=b.trade_date == b.pilot_start,
-                                         day_start_nav_usd=b.day_start_nav_usd))
-        return super()._evaluate_loss(facts, now, state, initializing=initializing)
 
     def _journal_amounts(self, state, journal):
         # QPK also uses these amounts for disputed turnover before it reaches _merge.

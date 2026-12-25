@@ -23,8 +23,8 @@ from tests.test_v2_pilot_registration import _cap, _incomplete, approve
 from tests.test_v2_pre_submit_guard import _clear_marker, _healthy_observations
 
 
-def _registered(monkeypatch):
-    p = _harness(monkeypatch)
+def _registered(monkeypatch, max_loss="10"):
+    p = _harness(monkeypatch, max_loss=max_loss)
     p.ib.positions = [Position(p.ns.account_id, Stock("QLD", "SMART", "USD"), 5, 50)]
     for tag in ("TotalCashValue", "SettledCash"):
         p.ib.values[tag].value = "750"
@@ -79,13 +79,31 @@ def test_recover_checks_each_flex_close_before_advancing(monkeypatch, closes):
         later = [990, 1000] if len(closes) == 1 else closes
         _assert_lease_refuses(p, lambda: _run(p, later, seconds=30))
         state = _parse(_cap(p)[0])
-        assert state.daily_latched_at and state.max_loss_latched_at and not p.ib.writes
+        # The cumulative lock stays. The daily lock belonged to the session that ended.
+        assert state.max_loss_latched_at and not state.daily_latched_at and not p.ib.writes
         closes = closes[:closes.index(990) + 1]
     else:
         retry = _run(p, closes, seconds=30)
         assert first.status == retry.status == "completed", retry.reasons
         assert _saved(p)[1] == 7 and len(p.ib.writes) == 1
     assert steps == [(DAY + timedelta(days=i), nav) for i, nav in enumerate(closes, 1)]
+
+
+@pytest.mark.parametrize("closes,ask", [([994], 48.8), ([994, 988], 47.6), ([997, 991], 48.4)])
+def test_close_below_the_daily_limit_rolls_without_the_owner(monkeypatch, closes, ask):
+    """Daily limit 5, cumulative limit lifted. A falling session must not lock the next one."""
+    p = _registered(monkeypatch, max_loss="100")
+    first = _run(p, closes, ask)
+    assert first.status == "completed", first.reasons
+    state = _parse(_cap(p)[0])
+    assert state.trade_date == DAY + timedelta(days=len(closes)) and state.day_start_nav_usd == closes[-1]
+    assert not state.daily_latched_at and not state.max_loss_latched_at and not state.review_required
+    assert json.loads(p.objects[p.runtime.lease_state])["state"] == "released"
+    # A further fall on the new day still locks that day, and a rebound does not clear it.
+    _run(p, closes, ask - 1.2, seconds=30)
+    assert _parse(_cap(p)[0]).daily_latched_at
+    assert _run(p, closes, ask, seconds=60).status == "blocked"
+    assert _parse(_cap(p)[0]).daily_latched_at and not p.ib.writes
 
 
 @pytest.mark.parametrize("point", ["stage", "cap"])

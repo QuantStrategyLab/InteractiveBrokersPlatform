@@ -12,6 +12,7 @@ from quant_platform_kit.common.runtime_control_client import PilotControlPermit
 from quant_platform_kit.risk.fuse_readback_store import load_pilot_fuse_readback
 from quant_platform_kit.risk.pilot_execution_limits import LimitDecision, PilotExecutionLimits
 
+from .v2_pilot_config import DELAYED, DELAY_SECONDS
 from .v2_pilot_rehearsal import (
     PilotCheck, PilotChecks, PilotCycleEvidence, PilotCycleResult, PilotDecision, PilotOrderResult, PilotReconciliation,
     PilotSettlement, public_reason,
@@ -73,6 +74,15 @@ def _state(value: int | None, missing: str = "unknown") -> str:
 
 
 @dataclass
+class _DelayedDecision(PilotDecision):
+    """Include the approved quote policy even when capture fails before a sample."""
+
+    quote_source: str = DELAYED
+    market_data_type: int = 3
+    delay_seconds: int = DELAY_SECONDS
+
+
+@dataclass
 class TradeEvidence:
     decision: PilotDecision
     day: date | None = None
@@ -93,7 +103,8 @@ class TradeEvidence:
 
     @classmethod
     def start(cls, runtime: PilotRuntime, call_id: str | None = None) -> TradeEvidence:
-        return cls(PilotDecision(call_id or uuid4().hex, runtime.approval_id, runtime.approval_pins))
+        decision = _DelayedDecision if runtime.quote_source == DELAYED else PilotDecision
+        return cls(decision(call_id or uuid4().hex, runtime.approval_id, runtime.approval_pins))
 
     @property
     def checks(self) -> PilotChecks:

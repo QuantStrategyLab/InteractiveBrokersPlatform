@@ -1,4 +1,4 @@
-"""Broker-timestamped quotes on a dedicated, synchronous pilot IB session."""
+"""Pilot quotes on a dedicated, synchronous pilot IB session."""
 
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ from quant_platform_kit.common.observability_contracts import build_broker_heart
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError, PilotQuote
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
-from .v2_pilot_config import QUOTE_SOURCE
+from .v2_pilot_config import DELAYED, DELAY_SECONDS, QUOTE_SOURCE, delayed_limits
+from .v2_pilot_delayed import DelayedCapture, subscribe_delayed
 from .v2_pilot_market import BrokerQuote
 
 
@@ -143,16 +144,20 @@ class _Capture:
         return BrokerQuote(symbol, "USD", "STK", QUOTE_SOURCE, 1, bid, ask, event_time, trade, trade_time)
 
 
+_Stream = _Capture | DelayedCapture
+
+
 @dataclass
 class QuoteEvidence:
     """Diagnostics survive a failed open. Only an active, intact capture can attest health."""
 
-    streams: dict[str, _Capture] = field(default_factory=dict)
+    streams: dict[str, _Stream] = field(default_factory=dict)
     qualified: list[str] = field(default_factory=list)
     error_codes: list[int] = field(default_factory=list)
     active: bool = False
     invalidated: bool = False
     latency_ms: float = 0
+    delayed: bool = False
 
     def healthy(self) -> bool:
         return self.active and not self.invalidated and bool(self.streams) and all(
@@ -162,10 +167,22 @@ class QuoteEvidence:
     def heartbeat(self, now: datetime) -> dict[str, object]:
         if not self.healthy():
             return build_broker_heartbeat_observation("market_data", "failed", now)
-        oldest = min(s.book[0] for s in self.streams.values() if s.book)
+        if self.delayed:
+            # Opening waits for the first delayed values of every symbol. That wait has its own
+            # deadline and says nothing about connection latency.
+            return build_broker_heartbeat_observation("market_data", "ok", now)
+        oldest = min(s.book[0] for s in self.streams.values() if isinstance(s, _Capture) and s.book)
         return build_broker_heartbeat_observation("market_data", "ok", oldest, self.latency_ms)
 
     def report(self, sampled: Mapping[str, PilotQuote]) -> dict[str, Any]:
+        if self.delayed:
+            return dict(
+                source=DELAYED, market_data_type=3, delay_seconds=DELAY_SECONDS, open_ms=round(self.latency_ms) or None,
+                qualified=list(self.qualified), error_codes=list(self.error_codes),
+                streams={symbol: dict(**s.report(), sampled_at=sampled[symbol].as_of.isoformat()
+                                      if symbol in sampled else None)
+                         for symbol, s in self.streams.items() if isinstance(s, DelayedCapture)},
+            )
         return dict(
             qualified=list(self.qualified), error_codes=list(self.error_codes),
             streams={symbol: dict(
@@ -174,12 +191,12 @@ class QuoteEvidence:
                 last_callback_at=s.book[0].isoformat() if s.book else None,
                 trade_time=s.trade[0].isoformat() if s.trade else None,
                 invalid=s.invalid,
-            ) for symbol, s in self.streams.items()},
+            ) for symbol, s in self.streams.items() if isinstance(s, _Capture)},
         )
 
 
 def _intercept(
-    requests: dict[int, _Capture],
+    requests: dict[int, _Stream],
     method: str,
     original: Callable[..., object],
 ) -> Callable[..., None]:
@@ -188,8 +205,7 @@ def _intercept(
         if capture is None:
             original(req_id, *fields)
             return
-        # Only a broker-stamped BidAsk callback can replace the captured book.
-        if method in ("priceSizeTick", "tickSize"):
+        if isinstance(capture, _Capture) and method in ("priceSizeTick", "tickSize"):
             return
         try:
             capture._record(method, req_id, fields)
@@ -225,6 +241,8 @@ def wait_for_pacing(limits: PilotExecutionLimits, sleep: Callable[[float], None]
 
 
 def live_batch(limits: PilotExecutionLimits, symbol: str, holdings: Mapping[str, Decimal]) -> tuple[str, ...]:
+    if limits.allowed_quote_sources == {DELAYED}:
+        return tuple(sorted(limits.allowed_symbols))
     priority = dict.fromkeys((symbol, *sorted(holdings), *sorted(limits.allowed_symbols)))
     return tuple(s for s in priority if s in limits.allowed_symbols)[:_MAX_CONCURRENT_TICK_BY_TICK]
 
@@ -233,7 +251,7 @@ def _subscribe(
     ib: Any,
     tbt_stack: ExitStack,
     mkt_stack: ExitStack,
-    requests: dict[int, _Capture],
+    requests: dict[int, _Stream],
     contract: Stock,
 ) -> _Capture:
     # Bind both IDs before the first callback. The shared SDK Ticker
@@ -253,7 +271,7 @@ def _subscribe(
 def _subscribe_batches(
     ib: Any,
     stack: ExitStack,
-    requests: dict[int, _Capture],
+    requests: dict[int, _Stream],
     contracts: Mapping[str, Stock],
     live: tuple[str, ...],
     evidence: QuoteEvidence,
@@ -289,11 +307,13 @@ def _open(
     live: tuple[str, ...],
 ) -> Callable[[str], BrokerQuote]:
     pins = {s: contract_pin(limits, s) for s in sorted(limits.allowed_symbols)}
-    requests: dict[int, _Capture] = {}
+    requests: dict[int, _Stream] = {}
 
     def on_error(req_id: int, code: int, *_: Any) -> None:
         if type(code) is int:
             evidence.error_codes.append(code)
+        if evidence.delayed and code == 10167:
+            return
         if code != 1102 and (code in _STREAM_LOSS_CODES or req_id in requests):
             evidence.invalidated = True
 
@@ -303,20 +323,29 @@ def _open(
     for symbol, pin in pins.items():
         contracts[symbol] = qualify_pinned(ib, symbol, pin)
         evidence.qualified.append(symbol)
-    for name in ("marketDataType", "tickByTickBidAsk", "tickString", "priceSizeTick", "tickSize"):
+    hooks = ("marketDataType", "tickByTickBidAsk", "tickString", "priceSizeTick", "tickSize")
+    for name in hooks:
+        if evidence.delayed and name == "tickByTickBidAsk":
+            continue
         original = getattr(ib.wrapper, name)
         if not callable(original):
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
         stack.callback(setattr, ib.wrapper, name, original)
         setattr(ib.wrapper, name, _intercept(requests, name, original))
 
-    ib.reqMarketDataType(1)
+    ib.reqMarketDataType(3 if evidence.delayed else 1)
     deadline = time.monotonic() + timeout
     streams = evidence.streams
-    _subscribe_batches(ib, stack, requests, contracts, live, evidence, deadline)
+    if evidence.delayed:
+        subscribe_delayed(ib, stack, requests, contracts, evidence)
+        _wait_for_ticks(ib, evidence, deadline)
+    else:
+        _subscribe_batches(ib, stack, requests, contracts, live, evidence, deadline)
 
     def read_quote(symbol: str) -> BrokerQuote:
         if evidence.invalidated or not evidence.active or streams is not evidence.streams:
+            raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
+        if evidence.delayed and any(s.invalid for s in streams.values()):
             raise PilotLimitError("PILOT_QUOTE_UNAVAILABLE")
         if symbol not in streams:
             raise PilotLimitError("PILOT_QUOTE_CONTRACT")
@@ -330,7 +359,7 @@ def _wait_for_ticks(
     ib: Any,
     evidence: QuoteEvidence,
     deadline: float,
-    targets: Mapping[str, _Capture] | None = None,
+    targets: Mapping[str, _Stream] | None = None,
 ) -> None:
     streams = evidence.streams if targets is None else targets
     while not evidence.invalidated and not any(stream.invalid for stream in streams.values()):
@@ -349,17 +378,21 @@ def build_quote_reader(
     ib: Any, *, limits: PilotExecutionLimits, source: str, evidence: QuoteEvidence | None = None,
     live: tuple[str, ...] = (),
 ) -> Iterator[Callable[[str], BrokerQuote]]:
-    """Open once, wait for initial live events, then serve only in-memory reads."""
+    """Open once, wait for initial events, then serve only in-memory reads."""
     if evidence is None:
         evidence = QuoteEvidence()
+    evidence.delayed = source == DELAYED
     evidence.streams = {}
     evidence.qualified.clear()
     evidence.error_codes.clear()
     evidence.active = evidence.invalidated = False
+    evidence.latency_ms = 0
     started = time.monotonic()
     with ExitStack() as stack:
         try:
-            if not limits.allowed_symbols or source != QUOTE_SOURCE or limits.allowed_quote_sources != {QUOTE_SOURCE}:
+            if not limits.allowed_symbols or limits.allowed_quote_sources != {source}:
+                raise PilotLimitError("PILOT_APPROVAL_INVALID")
+            if source != QUOTE_SOURCE and not delayed_limits(limits):
                 raise PilotLimitError("PILOT_APPROVAL_INVALID")
             timeout = float(exact_decimal(ib.RequestTimeout, "timeout"))
             if not math.isfinite(timeout) or timeout <= 0:

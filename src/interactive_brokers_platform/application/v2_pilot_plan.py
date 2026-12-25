@@ -27,6 +27,7 @@ from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .v2_pilot_children import ChildLookup, PilotChild
 from .v2_pilot_facts import PilotSnapshot
+from .v2_pilot_pricing import limit_price
 from .v2_pilot_runtime import PilotPlan
 
 _ZERO = Decimal(0)
@@ -95,7 +96,7 @@ def build_scaling_reader(
 def signal_prices(
     snapshot: PilotSnapshot, table: Mapping[str, str], required: set[str],
 ) -> tuple[dict[str, float], tuple[str, ...]]:
-    """Project the exact execution asks back onto their approved signal symbols."""
+    """Project the sizing prices back onto their approved signal symbols."""
     exposure = snapshot.risk.exposure
     held = {s for s, symbol in table.items() if symbol in exposure.holdings}
     prices = {}
@@ -107,7 +108,7 @@ def signal_prices(
                 or not quote.ask.is_finite() or quote.ask <= 0):
             reasons.append(f"INVALID_PRICE_{signal}")
         else:
-            prices[signal] = float(quote.ask)
+            prices[signal] = float(limit_price(quote))
     return prices, tuple(reasons)
 
 
@@ -149,15 +150,15 @@ def _order(
         or not 0 < quote.bid <= quote.ask or not quote.ask.is_finite()
     ):
         raise PilotLimitError("PILOT_QUOTE_INVALID")
-    nav, ask = exposure.nav_usd, quote.ask
-    target = nav * weight // ask
+    nav, sizing = exposure.nav_usd, limit_price(quote)
+    target = nav * weight // sizing
     delta = _remaining(symbol, target, exposure)
-    if abs(delta) * ask * 10_000 <= nav * limits.no_trade_band_bps:
+    if abs(delta) * sizing * 10_000 <= nav * limits.no_trade_band_bps:
         return None
 
     side = "buy" if delta > 0 else "sell"
-    price = ask if delta > 0 else quote.bid
-    mid = (quote.bid + ask) / 2
+    price = sizing if delta > 0 else limit_price(quote, side)
+    mid = (quote.bid + quote.ask) / 2
     if abs(price - mid) * 10_000 > mid * limits.max_limit_deviation_bps:
         raise PilotLimitError("PILOT_LIMIT_DEVIATION")
     if exact_decimal(float(price), "price") != price:
@@ -212,9 +213,8 @@ def _children(
         child = lookup(order.symbol, order.side, targets) if lookup else PilotChild()
         if child is None:
             continue
-        ask = exposure.quotes[order.symbol].ask
-        assert ask is not None
-        size = child.size(order, Decimal(order.quantity), ask, limits.max_order_notional_usd)
+        quote = exposure.quotes[order.symbol]
+        size = child.size(order, Decimal(order.quantity), quote, limits.max_order_notional_usd)
         if size > 0:
             yield replace(order, quantity=size)
 

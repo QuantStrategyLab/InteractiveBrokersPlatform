@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED
@@ -12,6 +13,7 @@ from quant_platform_kit.common.pilot_reservations import (
 )
 
 from .v2_pilot_children import complete_fill
+from .v2_pilot_day_roll import _PROJECTED
 from .v2_pilot_facts import OrderKeys
 from .v2_pilot_live_outcomes import (
     _OPEN, _REVIEW, _apply_advance, _OrderBook, _scan_pending, _Scan, _WorkingAttempts,
@@ -76,6 +78,8 @@ def _locks(guard: PilotReservationGuard, plan: _Plan) -> tuple[str, ...]:
     proving = ((plan.step is not None and plan.step.kind == "resolve")
                or state.loss_evidence_stopped_at is not None) and state.last_gap_at is None
     ignored = {_OBSERVE_ONLY, state.loss_evidence_reason, _REVIEW if proving else None}
+    if plan.bound:
+        ignored.update(_PROJECTED)
     found = (*reasons, *_lock_reasons(state))
     return tuple(dict.fromkeys(r for r in found if r not in ignored))
 
@@ -118,7 +122,12 @@ def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAtt
     if step is None:
         return None
     start = guard.read_state().pending
-    reasons = _run(guard, plan.facts, step)
+    facts = plan.facts
+    if plan.bound:
+        # Strict QPK settlement rechecks losses. Only actual losses apply to an existing order.
+        loss = replace(facts.loss, pending_costs_usd=Decimal(0), new_costs_usd=Decimal(0))
+        facts = replace(facts, loss=loss)
+    reasons = _run(guard, facts, step)
     pending = guard.read_state().pending
     for attempt_id in plan.bound - {p.attempt_id for p in pending}:
         owners.pop(attempt_id, None)
@@ -187,12 +196,13 @@ def _reconcile_pilot_orders(
     if not scan.bound:
         return _unbound_cycle(guard, scan.facts, book.keys), None
     [item] = scan.bound.values()
+    plan = _bound_plan(scan)
     if scan.advances and item.attempt_id not in owners:
         # A new connection cannot journal a partial fill. Observe losses and retain the entire reservation.
-        if locks := _locks(guard, _Plan(scan.facts, None)):
+        if locks := blocking(_locks(guard, plan), True):
             raise PilotCapRejected(*locks, _REVIEW)
         return PilotReconciliation(orders="open", fills="unresolved"), None
-    released_id = _settle_cycle(guard, _bound_plan(scan), owners)
+    released_id = _settle_cycle(guard, plan, owners)
     result = PilotReconciliation(orders="matched", fills="matched")
     if released_id is not None:
         aid = item.attempt_id

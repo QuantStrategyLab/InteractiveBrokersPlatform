@@ -7,7 +7,8 @@ from quant_platform_kit.common._pilot_observation_marker import not_submitted
 from quant_platform_kit.common.models import OrderIntent
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 
-from .v2_pilot_children import complete_fill, matching_attempt
+from .order_settlement import SettlementStore
+from .v2_pilot_children import CANCEL_REQUEST, complete_fill, matching_attempt
 from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_storage import claim_opportunity
 
@@ -20,25 +21,65 @@ def smoke_key(root: str, seq: int) -> str:
     return root if seq == 1 else f"{root}/{seq}"
 
 
-def _proof(session, attempts, claim, seq):
-    if claim["schema_version"] != _SCHEMA or claim["side"] != "buy" or claim["quantity"] != 1:
+def _digest(session, claim, seq):
+    if (claim["schema_version"] != _SCHEMA or claim["side"] != "buy"
+            or type(claim["quantity"]) is not int or claim["quantity"] != 1):
         raise SessionGuardRejected(SMOKE_REVIEW)
     order = OrderIntent(claim["symbol"], "buy", 1, "limit", claim["limit_price"], "DAY",
                         session.account_id, {"pilot_smoke": True, "pilot_smoke_seq": seq})
-    digest = session._order(order)[0]
+    return session._order(order)[0]
+
+
+def working_smoke(session: PilotSession, key: str, item) -> bool:
+    """Before the first fill there is exactly one journal attempt per numbered smoke claim."""
+    order = item.order
+    if order.side != "buy" or order.quantity != 1:
+        return False
+    attempts = session.read_state()["attempts"]
+    seq = len(attempts)
+    if not 1 <= seq <= MAX_SMOKE_ATTEMPTS:
+        return False
+    daily = session.store.read_marker(smoke_key(f"{key}/smoke", seq))
+    if daily is None:
+        return False
+    store = replace(session.store, namespace="smoke")
+    account = store.read_marker(smoke_key(session.account_root, seq))
+    if account is None:
+        return False
+    claim = account["metadata"]
+    match = matching_attempt(session, attempts, item.intent_id, item.order_sha256, 1)
+    return bool(match and match[0] == item.attempt_id and match[1]["certainty"] == "KNOWN_PENDING"
+                and claim["trade_date"] == order.trade_date.isoformat() and claim["symbol"] == order.symbol
+                and claim["intent_id"] == item.intent_id and _digest(session, claim, seq) == item.order_sha256
+                and daily["metadata"] == {**claim, "pilot_smoke_seq": seq})
+
+
+def _requested_cancel(session, aid, attempt, claim):
+    if (attempt["certainty"] != "TERMINAL" or not attempt.get("pilot_resolution")
+            or attempt["observation"]["status"] not in ("Cancelled", "ApiCancelled")
+            or attempt["filled_quantity"] != 0):
+        return False
+    settlement = SettlementStore(session.store, account_id=session.account_id, profile=session.profile)
+    request = settlement._read(aid, CANCEL_REQUEST)
+    expected = {"symbol": claim["symbol"], "trade_date": claim["trade_date"]}
+    return request in (expected, {**expected, "end_of_day": True})
+
+
+def _proof(session, attempts, claim, seq):
+    digest = _digest(session, claim, seq)
     match = matching_attempt(session, attempts, claim["intent_id"], digest, 1)
     if not match:
         raise SessionGuardRejected(SMOKE_REVIEW)
     aid, attempt = match
     if complete_fill(session, aid, attempt, claim["intent_id"], digest, 1):
         return True
-    if not not_submitted(attempt):
+    if not (not_submitted(attempt) or _requested_cancel(session, aid, attempt, claim)):
         raise SessionGuardRejected(SMOKE_REVIEW)
     return False
 
 
 def smoke_pending(session: PilotSession) -> int | None:
-    """Return the first unused number only if every earlier attempt was never sent."""
+    """Retry only after proven non-submission or a requested zero-fill cancellation."""
     store = replace(session.store, namespace="smoke")
     try:
         attempts = session.read_state()["attempts"]

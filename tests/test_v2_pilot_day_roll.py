@@ -22,10 +22,10 @@ from tests.test_v2_pilot_facts import DAY, fill, report
 NEXT = DAY + timedelta(days=1)
 
 
-def _harness(monkeypatch, paper=False, *, smoke_complete=False):
+def _harness(monkeypatch, paper=False, *, smoke_complete=False, max_loss="10"):
     expiry = "2026-12-12T00:00:00Z"
     record = json.loads(CAP)
-    record["steps"][0]["max_loss"] = "10"
+    record["steps"][0]["max_loss"] = max_loss
     cap = json.dumps(record | dict(valid_until=expiry))
     monkeypatch.setattr(support, "CAP", cap)
     monkeypatch.setattr(support, "LIMITS", LIMITS | dict(
