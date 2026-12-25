@@ -17,6 +17,7 @@ from .ibkr_flex_executions import _correction, _day, _local_time, _number, _text
 from .v2_pilot_baseline import REVIEW, require
 from .v2_pilot_coverage import TradeConfirmation, TradeConfirmations
 from .v2_pilot_facts import _ET
+from .v2_pilot_flex_route import flex_session
 from .v2_pilot_wiring_config import PilotWiringError
 
 TOKEN = "IBKR_FLEX_TOKEN"
@@ -150,19 +151,21 @@ def flex_readers(
     if activity.lstrip("0") == confirmations.lstrip("0"):
         raise PilotWiringError("flex_query_overlap")
 
-    pause, requested = sleep or _sleep, False
+    pause, requested, session = sleep or _sleep, False, flex_session(env)
 
     def download(query: str, *, from_date: str | None = None, to_date: str | None = None) -> flex.FlexReport:
         nonlocal requested
         if requested:  # Both reports share one token.
             pause(_REQUEST_GAP_SECONDS)
         requested = True
-        request = flex.request_activity_flex_report(token=token, query_id=query, from_date=from_date, to_date=to_date)
+        request = flex.request_activity_flex_report(
+            token=token, query_id=query, session=session, from_date=from_date, to_date=to_date,
+        )
         deadline = monotonic() + _COLLECT_SECONDS
         while True:
             pause(_REQUEST_GAP_SECONDS)
             try:
-                return flex.collect_activity_flex_xml(request)
+                return flex.collect_activity_flex_xml(request, session=session)
             except flex.FlexReportPending:
                 if monotonic() + _REQUEST_GAP_SECONDS >= deadline:
                     raise
