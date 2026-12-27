@@ -55,16 +55,21 @@ def _month(monkeypatch, paper, prices):
     prior = replace(support.PRIOR, pilot_start=OPEN.date(), trade_date=OPEN.date(), day_start_nav_usd=D(2000),
                     cash_usd=D(2000), observed_at=OPEN - timedelta(seconds=5), flex_through=SIGNAL)
     state = advance(support.initial_signal(SIGNAL, 2000.), prior, ending_equity_usd=2000.)
+    return _session(monkeypatch, paper, prices, OPEN, prior, state)
+
+
+def _session(monkeypatch, paper, prices, now, prior, state):
     monkeypatch.setattr(support, "initial_signal", lambda: state)
     monkeypatch.setattr(support, "PRIOR", prior)
-    monkeypatch.setattr(support, "DAY", OPEN.date())
-    monkeypatch.setattr(support, "NOW", OPEN)
-    monkeypatch.setattr(support.TradingIB, "now", OPEN)
+    monkeypatch.setattr(support, "DAY", now.date())
+    monkeypatch.setattr(support, "NOW", now)
+    monkeypatch.setattr(support.TradingIB, "now", now)
     p = support.Harness(monkeypatch, paper=paper)
     for tag in ("NetLiquidation", "TotalCashValue", "SettledCash"):
         p.ib.values[tag].value = "2000"
     report = p.runtime.read_flex()
-    report = replace(report, content=report.content.replace(b"20261206", b"20261129").replace(b"20261207", b"20261130"))
+    if now == OPEN:
+        report = replace(report, content=report.content.replace(b"20261206", b"20261129").replace(b"20261207", b"20261130"))
     p.runtime = replace(p.runtime, read_flex=lambda: report, max_observation_gap=timedelta(seconds=420))
     _tick(p, 0)
 

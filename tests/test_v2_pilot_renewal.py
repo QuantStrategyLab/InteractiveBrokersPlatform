@@ -190,7 +190,9 @@ def test_observe_applies_only_pending_renewal(monkeypatch, service, missing):
     if missing:
         assert response.json["reasons"] == [REVIEW] and version == 1
     else:
-        assert response.json["status"] == "observed", response.json["reasons"]
+        # The renewed single-symbol book cannot price the pending initial portfolio.
+        assert response.json["status"] == "blocked" and "INVALID_PRICE_SHY" in response.json["reasons"]
+        assert response.json["plan"]["rebalance"] and not response.json["plan"]["orders"]
         assert _parse_state(_parse(text).guard).digest == parse_pilot_cap_record(service.docs[CAP_NAME].decode()).digest
         assert version == 2
     assert not pilot.ib.writes and not pilot.ib.cancels

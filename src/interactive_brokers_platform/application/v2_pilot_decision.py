@@ -32,7 +32,8 @@ class PilotPlanning:
         provider = getattr(r.plan, "__self__", None)
         if isinstance(provider, PilotSignals):
             _require(r.build_scaling_reader == provider.build_scaling_reader)
-            provider = provider.bind()
+            _require(provider.uri == r.namespace.signal_state and provider.registration_sha256 == r.registration_sha256)
+            provider = provider.bind(signal_date, cycle.risk)
             cycle.read_scaling = provider.build_scaling_reader()
             self.planner = provider.plan
         else:

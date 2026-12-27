@@ -21,7 +21,6 @@ from ..application.v2_pilot_route_auth import (
 )
 from ..application.v2_pilot_run_lease import PilotStore, _manager
 from ..application.v2_pilot_runtime import PilotRuntime
-from ..application.v2_pilot_signal_inputs import signal_date_for
 from ..application.v2_pilot_signal_state import fresh_start
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
 from ..application.v2_pilot_wiring_config import PREFIX, load_deployment
@@ -48,8 +47,6 @@ def _capture(runtime: PilotRuntime, day: date, prefix: str, call: dict):
 
 def _run(main, deployment, day: date, call: dict, renewing: bool):
     capturing = deployment.registration_sha256 is None
-    if capturing and signal_date_for(day).month != day.month:
-        return {"status": "blocked", "reasons": ["PILOT_REGISTRATION_MONTH_START"]}, 200
     session = connect_broker(
         connect_ib, host=main.get_ib_host(), port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
         timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=True,
