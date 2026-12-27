@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common.jsonio import strict_json_loads
-from quant_platform_kit.common.runtime_control_client import PilotControlPermit, PilotControlRejected
+from quant_platform_kit.common.runtime_control_client import DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected
 from quant_platform_kit.markets.sessions import resolve_market_session
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, PilotFuseSource
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits
@@ -23,6 +23,7 @@ from .v2_pilot_facts import OrderKeys, _ET
 from .v2_pilot_flex import flex_readers
 from .v2_pilot_order_keys import order_key_reader
 from .v2_pilot_storage import storage_client
+from .v2_pilot_trade_evidence import revisions
 from .v2_pilot_wiring_config import PilotDeployment, PilotWiringError
 
 if TYPE_CHECKING:
@@ -101,7 +102,11 @@ def _permit(text: str, mode: str = "paper") -> tuple[int, bool]:
 _STOPS: dict[str, tuple[int, int, bool, datetime]] = {}
 
 
-class PaperPermitDisabled(PilotControlRejected):
+class PermitDisabled(PilotControlRejected):
+    """An authenticated disabled object retains the ordinary rejection code."""
+
+
+class PaperPermitDisabled(PermitDisabled):
     """Confirmed stop for Owner recovery, with the ordinary PAPER refusal code."""
 
 
@@ -134,17 +139,35 @@ def permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Callable[[
                 if not enabled:
                     if d.mode == "paper":
                         raise PaperPermitDisabled()
-                    raise PilotControlRejected()
+                    raise PermitDisabled()
                 return PilotControlPermit(
                     "ibkr", d.binding.account_key, d.target_id, d.binding.strategy_id, d.risk_tier,
                     generation, revision, revision, as_of, _STOPS[uri][3],
                 )
-        except PaperPermitDisabled:
+        except PermitDisabled:
             raise
         except Exception:
             raise PilotControlRejected() from None
 
     return read
+
+
+def verify_permit(r, batch: PilotControlPermit | None, console: PilotControlPermit | None, checks) -> PilotControlPermit:
+    read = r.live_permit if r.control_env is not None else r.paper_permit
+    if read is None:
+        raise PilotControlRejected()
+    permit = read()
+    if not isinstance(permit, PilotControlPermit):
+        raise PilotControlRejected()
+    revisions(checks, console or permit)
+    if (abs(r.now() - permit.as_of) > timedelta(seconds=DEFAULT_TIMEOUT_SECONDS)
+            or permit.updated_at > permit.as_of or min(permit.revision, permit.stop_revision) < 1
+            or (permit.platform, permit.account, permit.target_id, permit.strategy_profile, permit.risk_tier)
+            != ("ibkr", r.binding.account_key, r.target_id, r.binding.strategy_id, r.risk_tier)
+            or (batch and (permit.revision, permit.risk_revision, permit.stop_revision, permit.updated_at)
+                != (batch.revision, batch.risk_revision, batch.stop_revision, batch.updated_at))):
+        raise PilotControlRejected()
+    return permit
 
 
 def status_inputs(wiring: PilotWiring, now: Callable[[], datetime], env: Mapping[str, str]) -> PilotStatusInputs:

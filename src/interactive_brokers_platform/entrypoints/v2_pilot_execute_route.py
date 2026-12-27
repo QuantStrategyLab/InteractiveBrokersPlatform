@@ -58,6 +58,8 @@ def finish_call(main, received_at: datetime, response, call: dict):
         http_status=status, outcome=outcome, reasons=body.get("reasons", [body["error"]] if "error" in body else []),
         cycle_receipt_key=key,
     )
+    if "settle_only" in call:
+        receipt["settle_only"] = call["settle_only"]
     if "exception" in call:
         receipt["exception"] = call["exception"]
     day = received_at.astimezone(_ET).date()
@@ -111,6 +113,9 @@ def _execute(main, mode: str, call: dict):
             key = _publish(deployment.receipts, asdict(receipt))
             call["artifact"] = ("execute-" + mode, deployment.receipts, key)
             summary = public_summary(receipt)
+            decision = receipt.evidence and receipt.evidence.decision
+            if decision and decision.settle_only:
+                summary["settle_only"] = call["settle_only"] = decision.settle_only
             if receipt.status == "unknown":
                 return {**summary, "error": "execute_outcome_unknown"}, 500
             return summary, 200

@@ -88,6 +88,7 @@ class PilotRuntime:
     control_env: Mapping[str, str] | None = None
     paper_permit: Callable[[], PilotControlPermit] | None = None
     live_permit: Callable[[], PilotControlPermit] | None = None
+    settle_only: bool = False
     paper_approval: PaperApproval | None = None
     live_namespace: PilotNamespace | None = None
     quote_evidence: QuoteEvidence = field(default_factory=QuoteEvidence, compare=False, repr=False)
@@ -100,6 +101,19 @@ class PilotRuntime:
             wait_for_pacing(limits, self.sleep)
         return build_quote_reader(self.ib, limits=limits, source=self.quote_source,
                                   evidence=self.quote_evidence, live=live or ())
+
+    def verified_identity(self, config: PilotRuntimeConfig, *, capture_only: bool) -> PaperIdentity:
+        observed = self.read_identity()
+        live = self.guard.mode == "pilot_live"
+        mode = "live" if live else "paper"
+        _require(observed.broker is self.ib and observed.namespace == self.namespace
+                 and observed.account_key == self.binding.account_key
+                 and observed.target_id == self.target_id and observed.gateway_mode == mode
+                 and observed.permission_source == mode and observed.live_credentials is live
+                 and (observed.live_write_access is live or (capture_only and live and observed.live_write_access is False))
+                 and tuple(self.ib.managedAccounts()) == (config.account_id,),
+                 "PILOT_IDENTITY_MISMATCH")
+        return observed
 
     def approved(self) -> PilotRuntimeConfig:
         return load_pilot_config(

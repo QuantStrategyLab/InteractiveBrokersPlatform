@@ -66,6 +66,7 @@ Use one private Cloud Run service per physical cash account with maximum instanc
 | `IBKR_V2_PILOT_OPS_SUBJECTS` | PAPER ops invoker's OIDC `sub` | LIVE ops invoker's OIDC `sub` |
 | `IBKR_V2_PILOT_STATUS_SUBJECTS` | PAPER status reader's OIDC `sub` | LIVE status reader's OIDC `sub` |
 | `IBKR_V2_PILOT_STATUS_ENABLED` | Enable status collection | Enable status collection |
+| `IBKR_V2_PILOT_SETTLE_ONLY` | Observe and settle during a permit stop | Observe and settle when either control refuses |
 | `IBKR_V2_PILOT_REGISTER_ENABLED` | Enable only during registration | Enable only during registration |
 | `IBKR_V2_PILOT_REAUTHORIZE_ENABLED` | Enable only for Owner recovery | Enable only for Owner recovery |
 | `IBKR_V2_PILOT_REGISTRATION_CANDIDATES` | `gs://<bucket>/paper-candidates/` | `gs://<bucket>/live-candidates/` |
@@ -143,6 +144,10 @@ The delayed book time is the latest local bid or ask receipt time minus 900 seco
 
 Schedule one execution job per service. The first call rolls a prior-session baseline forward and returns. Each later call can place one order or request one cancellation. A call that releases a reservation may continue to order selection only if the journal proves a complete fill of today's order for the same signal, allocation and profile. All other releases end the call. Set the approved `IBKR_V2_PILOT_MAX_OBSERVATION_GAP_SECONDS` to 1,200 seconds to tolerate two consecutive missed calls. A longer gap stops the account for Owner review. Below about 660 seconds, one missed five-minute call does that. Overlapping calls return HTTP 409.
 
+With `IBKR_V2_PILOT_SETTLE_ONLY=true`, a disabled or unreadable permit at entry selects settlement for the entire call. A LIVE runtime-control refusal does the same. The execution route must already be enabled. Other values preserve the ordinary refusal. Under the writer lease, scheduled calls continue risk observations, verify fills and terminal orders, release proven reservations and roll cleared days. They cannot plan, reserve, request a grant, place or cancel. An order already at the broker can still fill. The observation gap limit still applies.
+
+An Owner cancellation can settle with independent terminal proof. Cancelling the first one-share order externally still requires smoke review before trading can continue. A DAY order expiring after the last observation can leave a pending reservation that blocks day roll. An empty broker book alone cannot release it.
+
 New placements and re-quotes stop 30 minutes before the XNYS calendar close. On a regular day the cutoff is 15:30 ET and the last scheduled placement opportunity is 15:25. On a half day with a 13:00 close the cutoff is 12:30 ET and the last opportunity is 12:25. Calls continue to observe and settle through 15:55 or 12:55 respectively. Calls outside the session skip.
 
 Before requesting NAV, execution and day roll require at least one second of remaining lifetime for every captured quote and every delayed last trade. A timeout reading positions or insufficient quote lifetime before the NAV request blocks that call without recording a loss observation gap. The next sample still checks the elapsed gap.
@@ -193,6 +198,8 @@ After publishing a full artifact, the service writes one create-only `pilot-call
 | Registration or register renewal receipt | `IBKR_V2_PILOT_RECEIPTS` | `registered`, `blocked`, `error` |
 | Re-authorization receipt | `IBKR_V2_PILOT_RECEIPTS` | `completed`, `blocked`, `error` |
 
+A successful settlement-only call records `completed` with reason `PILOT_SETTLE_ONLY`. The monitor counts it under `completed_with_alerts`. The call receipt, HTTP response and protected decision include `settle_only` with the refusing control (`permit` or `runtime`) and its state (`off` or `unavailable`). Settlement failures retain their own outcomes and reasons.
+
 Each call receipt has a fresh UUID, even for a repeated schedule time. It records the bound service, operation, UTC `received_at`, HTTP status, public reason codes and any caught exception's class name. The `cycle_receipt_key` field references the full artifact. A valid `X-CloudScheduler-ScheduleTime` supplies `scheduled_at` for monitoring only. Missing or malformed timestamps produce null.
 
 Requests that publish no artifact leave no call receipt. This includes session skips, busy or rejected requests, repeat registrations and failed artifact uploads. If the call receipt upload fails after publication, HTTP 200 becomes HTTP 500 with `receipt_publish_failed`. Other responses keep their status. The service never retries or reconstructs a call receipt. The independent ops monitor compares scheduled calls with stored records to detect gaps.
@@ -205,14 +212,17 @@ The response contains `snapshot_id`, `environment`, the New York `trade_date` an
 
 | Field | Evidence |
 | --- | --- |
+| `broker_reconciliation` | `exact`, `mismatch` or `unknown` for the read-only account check |
 | `working_orders`, `pilot_working_orders` | All working orders on the account and the subset matched to pilot attempts |
 | `pending_reservations`, `guard_generation` | Pending pilot reservations and the guard object's generation |
 | `daily_locked`, `cumulative_locked`, `review_required` | Loss locks and review flags from the guard and journal |
 | `unknown_attempts`, `unresolved_attempts`, `journal_head` | Counts of uncertain and outstanding attempts, and the journal head digest |
 | `lease` | `free` or `held` with the held object's generation, without holder identifiers |
-| `stop` | PAPER permit revision, generation and enabled flag or LIVE runtime-control stop revision and halted flag |
+| `stop` | Revision, generation and enabled flag of the service's own permit object. The LIVE console control is read from the console |
 | `approval_digests`, `valid_until` | Deployment SHA-256 pins and the pinned cap's expiry |
 | `latest_call` | Latest call receipt by `received_at` across configured prefixes, with prefix label, relative key and time |
+
+Only `exact` supports resume. Status checks a stable, order-free book against the pinned baseline, guard fills and broker executions including commissions. Cash and share counts must match exactly. The NAV versus P&L difference must stay within the approved P&L tolerance, as for trading. A larger difference or a cash or position discrepancy gives `mismatch`. Missing evidence, including fills no longer available from Gateway, gives `unknown`. Status cannot apply Flex adjustments or recover a missing history.
 
 After the read releases the strategy lock, the same request publishes the response JSON once at `<receipts prefix>/status/<trade date>/<snapshot id>.json` using create-only storage. This snapshot is the only write. Publication failure returns HTTP 500. Status produces no call receipt.
 

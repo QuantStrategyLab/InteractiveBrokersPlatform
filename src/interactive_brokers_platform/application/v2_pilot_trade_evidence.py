@@ -19,7 +19,7 @@ from .v2_pilot_rehearsal import (
 )
 
 if TYPE_CHECKING:
-    from .v2_pilot_live_factory import _PilotCycle
+    from .v2_pilot_live_factory import _SettlementCycle
     from .v2_pilot_runtime import PilotRuntime
 
 
@@ -48,7 +48,7 @@ def revisions(checks: PilotChecks, permit: PilotControlPermit) -> None:
     checks.stop_revision = permit.stop_revision
 
 
-def read_fuse(cycle: _PilotCycle):
+def read_fuse(cycle: _SettlementCycle):
     """Keep QPK's original source and continuity state. Hash only the bytes it consumes."""
     r = cycle.r
     source = r.fuse
@@ -164,7 +164,7 @@ def _rejected(decision: PilotDecision, unobserved: bool) -> int | None:
     return int(decision.outcome == "Rejected")
 
 
-def full_evidence(cycle: _PilotCycle, alerts: tuple[str, ...], *, interrupted=False) -> PilotCycleEvidence:
+def full_evidence(cycle: _SettlementCycle, alerts: tuple[str, ...], *, interrupted=False) -> PilotCycleEvidence:
     facts, offset = cycle.current.risk, cycle.market.clock_offset
     checked = cycle.checked_at
     trade = cycle.trade

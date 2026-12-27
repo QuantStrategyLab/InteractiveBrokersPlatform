@@ -168,6 +168,7 @@ class PilotDecision:
     outcome: str | None = None
     final_check_completed: bool = False
     final_check_reasons: tuple[str, ...] = ()
+    settle_only: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
