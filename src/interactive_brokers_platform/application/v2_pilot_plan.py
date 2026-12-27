@@ -31,6 +31,7 @@ from .v2_pilot_pricing import limit_price
 from .v2_pilot_runtime import PilotPlan
 
 _ZERO = Decimal(0)
+_FLOAT_EXCESS = Decimal("1e-12")
 _TABLE = MappingProxyType({
     "QQQ": "QNDX", "GLD": "GLDM", "SPY": "SPYM",
     "QLD": "QLD", "SCHD": "SCHD", "XLK": "XLK", "IEF": "IEF", "SHY": "SHY",
@@ -117,9 +118,12 @@ def _substitute(
 ) -> Mapping[str, Decimal]:
     if not weights.keys() <= table.keys():
         raise PilotLimitError("PILOT_SYMBOL_NOT_ALLOWED")
-    return MappingProxyType({
-        table[symbol]: exact_decimal(weight, "weight") for symbol, weight in weights.items()
-    })
+    exact = {table[symbol]: exact_decimal(weight, "weight") for symbol, weight in weights.items()}
+    excess = sum(exact.values(), _ZERO) - 1
+    if 0 < excess <= _FLOAT_EXCESS:
+        # The policy adds floats. Their exact decimals can exceed 1 in the last digit, which the hard cap refuses.
+        exact[max(exact, key=lambda symbol: (exact[symbol], symbol))] -= excess
+    return MappingProxyType(exact)
 
 
 def _remaining(symbol: str, target: Decimal, exposure: PilotExposureFacts) -> Decimal:
