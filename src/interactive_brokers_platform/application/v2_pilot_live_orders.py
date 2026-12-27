@@ -16,9 +16,10 @@ from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import PilotRiskState
 from quant_platform_kit.common.runtime_control_client import DEFAULT_TIMEOUT_SECONDS, PilotControlRejected
-from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
+from quant_platform_kit.common.session_guarded_execution_port import SessionGuardedExecutionPort, SessionGuardRejected
 from quant_platform_kit.ibkr.execution import submit_order_intent
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
+from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, require_pilot_fuse
 from quant_platform_kit.risk.pilot_execution_limits import (
     PilotExposureFacts, PilotLimitError, PilotQuote, evaluate_symbol_exposure, order_notional_bound,
@@ -26,6 +27,7 @@ from quant_platform_kit.risk.pilot_execution_limits import (
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import track_submission
+from .v2_pilot_children import CANCEL_OUTCOME
 from .v2_pilot_facts import _number, _shares
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity
 from .v2_pilot_market import PLACEMENT_CLOSED
@@ -144,7 +146,7 @@ def _check_smoke_binding(cycle: _PilotCycle, item: Any, smoke: OrderIntent) -> N
 
 def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     r = cycle.r
-    checks = cycle.trade.decision.final = PilotChecks()
+    cycle.trade.decision.final = PilotChecks()
     _require(r.approved() == cycle.config)
     cycle.current = cycle._snapshot_once()
     facts = cycle.current.risk
@@ -157,6 +159,11 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
             cycle.risk.hold_pilot_observation(facts=facts)
             raise SessionGuardRejected("PILOT_RESERVATION_EXCEEDED")
     cycle.risk.require_bound(reservation_id=cycle.risk.reservation_id, grant=cycle.risk.grant, facts=facts)
+
+
+def _authorize_place(cycle: _PilotCycle, order: OrderIntent) -> None:
+    """Only reads and local checks follow the final reservation write."""
+    r, facts, checks = cycle.r, cycle.current.risk, cycle.trade.checks
     state = check_order(cycle, order, bound=True)
     scaling = cycle.read_scaling()
     _require(isinstance(scaling, CapitalScalingDecision) and not scaling.state.hold
@@ -165,9 +172,17 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     cycle.fuse = cycle.read_fuse()
 
     def require_open_and_authorized() -> None:
-        cycle.session_port.require_open_now()
-        cycle.risk.session.require_writer_authority()
+        if r.control_env is None:
+            cycle.session_port.require_open_now()
+            cycle.risk.session.require_writer_authority()
+            cycle.permit = cycle.control()
+            return
+        try:
+            cycle.risk.session.require_writer_authority()
+        except AccountSubmissionError as exc:
+            raise SessionGuardRejected("PILOT_WRITER_AUTHORITY_UNAVAILABLE") from exc
         cycle.permit = cycle.control()
+        cycle.session_port.require_open_now()
 
     now = cycle.port.require_final_health(order, require_open_and_authorized)
     require_pilot_fuse(evidence=cycle.fuse, trade_date=cycle.day, now=now)
@@ -195,6 +210,43 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     cycle.market = replace(cycle.market, quotes=quotes)
     cycle.checked_at = now
     cycle.trade.decision.final_check_completed = True
+
+
+def check_cancel_stops(cycle: _PilotCycle) -> None:
+    permit = cycle.control()
+    r = cycle.r
+    try:
+        marker = r.read_halt()
+    except Exception:
+        raise SessionGuardRejected("CENTRAL_HALT_LOAD_FAILED") from None
+    try:
+        halt = evaluate_central_halt(
+            marker, now=r.now(), max_age=r.guard.halt_max_age, clock_skew=r.guard.halt_clock_skew,
+        )
+    except Exception:
+        raise SessionGuardRejected("CENTRAL_HALT_EVALUATION_FAILED") from None
+    _require(not halt.halted, f"CENTRAL_HALT:{halt.reason}")
+    if r.control_env is not None:
+        _require(abs(r.now() - permit.as_of) <= timedelta(seconds=DEFAULT_TIMEOUT_SECONDS),
+                 "PILOT_CONTROL_UNAVAILABLE")
+
+
+def final_cancel(cycle: _PilotCycle, aid: str, close: datetime) -> None:
+    """The create-only cancellation claim survives a refusal. Never replay it."""
+    r = cycle.r
+    if r.control_env is None:
+        _require(r.now() < close, "FUSE_SESSION_BLOCKED")
+        return
+    try:
+        cycle.risk.session.require_writer_authority()
+        check_cancel_stops(cycle)
+        SessionGuardedExecutionPort(cycle, now=r.now).require_open_now()
+        _require(r.now() < close, "FUSE_SESSION_BLOCKED")
+    except (PilotControlRejected, SessionGuardRejected, AccountSubmissionError) as exc:
+        cycle.trade.decision.outcome = "NotSent"
+        reason = "PILOT_WRITER_AUTHORITY_UNAVAILABLE" if isinstance(exc, AccountSubmissionError) else exc.reason
+        cycle.settlement._create(aid, CANCEL_OUTCOME, {"outcome": "not_sent", "reason": public_reason(reason)})
+        raise
 
 
 def _ack_totals(executions) -> dict[str, Any]:
@@ -256,6 +308,7 @@ def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
         decision = cycle.trade.decision
         try:
             cycle._final(order)
+            _authorize_place(cycle, order)
             _require(not cycle.market.placement_closed(r.now()), PLACEMENT_CLOSED)
         except SessionGuardRejected as exc:
             if not decision.final_check_completed:

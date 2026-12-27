@@ -87,6 +87,7 @@ class PilotRuntime:
     sleep: Callable[[float], None] = time.sleep
     control_env: Mapping[str, str] | None = None
     paper_permit: Callable[[], PilotControlPermit] | None = None
+    live_permit: Callable[[], PilotControlPermit] | None = None
     paper_approval: PaperApproval | None = None
     live_namespace: PilotNamespace | None = None
     quote_evidence: QuoteEvidence = field(default_factory=QuoteEvidence, compare=False, repr=False)
@@ -142,10 +143,10 @@ def _require_pilot_mode(r: PilotRuntime, ns: PilotNamespace, guard, config: Pilo
 
 def _require_pilot_service(r: PilotRuntime, ns: PilotNamespace, guard, config: PilotRuntimeConfig) -> None:
     if guard.mode == "pilot_live":
-        _require(r.control_env is not None and r.paper_permit is None)
+        _require(r.control_env is not None and r.paper_permit is None and callable(r.live_permit))
     else:
         approval = r.paper_approval
-        _require(r.control_env is None and callable(r.paper_permit)
+        _require(r.control_env is None and callable(r.paper_permit) and r.live_permit is None
                  and isinstance(approval, PaperApproval) and approval.service_name == guard.service_name
                  and approval.namespace == ns and approval.limits == config.limits
                  and r.live_namespace is not None and ns.isolated_from(r.live_namespace))

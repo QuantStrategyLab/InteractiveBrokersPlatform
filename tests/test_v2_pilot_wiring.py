@@ -260,7 +260,7 @@ def live_env():
     return env(SERVICE_NAME="pilot-live", GATEWAY_SESSION="live-gw", ACCOUNT_ID=LIVE_ACCOUNT, TRADING_SWITCH="live-switch",
                BASELINE_STATE=B + "live/baseline", SIGNAL_STATE=B + "live/signals",
                WRITER_NAMESPACE="live-writer", LEASE_STATE=_lease(B + "live/marker", LIVE_ACCOUNT),
-               EXECUTION_MARKER=B + "live/marker", CAPITAL_STATE=B + "live/capital", STOP_OBJECT="live-stop",
+               EXECUTION_MARKER=B + "live/marker", CAPITAL_STATE=B + "live/capital", STOP_OBJECT=B + "live/stop",
                APPROVAL_PREFIX=B + "live/approvals/", FUSE_URI=B + "live/fuse", HALT_MARKER_URI=B + "live/halt",
                PEER_NAMESPACE_JSON=json.dumps(peer))
 

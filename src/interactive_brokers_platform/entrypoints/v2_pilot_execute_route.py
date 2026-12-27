@@ -23,7 +23,7 @@ from ..application.v2_pilot_route_auth import (
 from ..application.v2_pilot_signal_inputs import signal_date_for
 from ..application.v2_pilot_storage import storage_scope
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
-from ..application.v2_pilot_wiring_config import PREFIX, load_deployment
+from ..application.v2_pilot_wiring_config import PREFIX, load_deployment, valid_permit_uri
 
 
 def _scheduled_at() -> str | None:
@@ -71,6 +71,8 @@ def finish_call(main, received_at: datetime, response, call: dict):
 
 def _enabled_mode(main) -> str | None:
     mode = bound_mode(main)
+    if mode == "live" and not valid_permit_uri(os.getenv(PREFIX + "STOP_OBJECT")):
+        return None
     if mode and os.getenv(PREFIX + mode.upper() + "_ENABLED") == "true":
         return mode
     return None

@@ -47,7 +47,6 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 # consumers strip slashes from the object prefix (QPK _parse_cloud_uri).
 _GS_SCHEME = "gs://"
 _GCS = re.compile(re.escape(_GS_SCHEME) + r"[a-z0-9][a-z0-9._-]*(?:/(?![.]{1,2}(?:/|$))[A-Za-z0-9._-]+)+/?")
-# These are GCS objects in both modes. Only PAPER also requires a GCS stop object.
 _GCS_NAMESPACE_KEYS = frozenset({"execution_marker", "capital_state", "baseline_state", "signal_state"})
 _ACCOUNT = {"paper": re.compile(r"DU[A-Z]?[0-9]+"), "live": re.compile(r"[UFI][0-9]+")}
 _NAMESPACE_KEYS = ("gateway_session", "account_id", "trading_switch", "execution_marker", "capital_state", "stop_object", "baseline_state", "signal_state")
@@ -133,8 +132,15 @@ def _read(env: Mapping[str, str], suffix: str, pattern: re.Pattern[str] | None) 
     return raw
 
 
-def _valid_namespace_value(key: str, value: object, mode: str) -> bool:
-    storage = key in _GCS_NAMESPACE_KEYS or (key == "stop_object" and mode == "paper")
+def valid_permit_uri(value: object) -> bool:
+    return isinstance(value, str) and not value.endswith("/") and _valid_gcs(value)
+
+
+def _valid_namespace_value(key: str, value: object, *, legacy_peer: bool) -> bool:
+    if key == "stop_object":
+        if not legacy_peer or not isinstance(value, str) or value.startswith("gs://"):
+            return valid_permit_uri(value)
+    storage = key in _GCS_NAMESPACE_KEYS
     return (
         isinstance(value, str) and (_valid_gcs(value) if storage else bool(_ID.fullmatch(value)))
         and "//" not in value.removeprefix("gs://") and not value.endswith("/")
@@ -148,8 +154,9 @@ def _namespace(values: Mapping[str, str], mode: str, name: str | None = None) ->
 
     if set(values) != set(_NAMESPACE_KEYS):
         raise PilotWiringError("malformed", name or PREFIX + "NAMESPACE")
+    # Existing PAPER deployments may identify their LIVE peer by a legacy stop ID.
     for key in _NAMESPACE_KEYS:
-        if not _valid_namespace_value(key, values[key], mode):
+        if not _valid_namespace_value(key, values[key], legacy_peer=name is not None and mode == "live"):
             raise PilotWiringError("malformed", blame(key))
     if not _ACCOUNT[mode].fullmatch(values["account_id"]):
         raise PilotWiringError("account_invalid", blame("account_id"))

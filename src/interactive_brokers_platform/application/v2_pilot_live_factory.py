@@ -22,7 +22,6 @@ from quant_platform_kit.common.runtime_control_client import (
 )
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardedExecutionPort, SessionGuardRejected
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
-from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseEvidence, PilotFuseRejected
 from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, evaluate_pilot_targets
 
@@ -30,11 +29,11 @@ from . import v2_pilot_baseline as baselines
 from .v2_pilot_day_roll import prepare_day
 from .v2_pilot_decision import PilotPlanning
 from .v2_pilot_bound_guard import _BoundGuard
-from .v2_pilot_children import CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ordinary_child
+from .v2_pilot_children import CANCEL_OUTCOME, CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ordinary_child
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
-from .v2_pilot_live_orders import final_check, prepare_order, submit_reserved
+from .v2_pilot_live_orders import check_cancel_stops, final_check, final_cancel, prepare_order, submit_reserved
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt, _identity
 from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_key, smoke_pending, working_smoke
 from .v2_pilot_status import session_state
@@ -107,6 +106,7 @@ class _PilotCycle:
         self.settlement = _PilotSettlementStore(self.store, account_id=config.account_id, profile=runtime.binding.strategy_id)
         self.cap = PilotStore(runtime.namespace.capital_state)
         self.batch: PilotControlPermit | None = None
+        self.object_batch: PilotControlPermit | None = None
         self.reconciliation = PilotReconciliation()
         self.checked_at: datetime | None = None
         self.submitted = 0
@@ -128,22 +128,23 @@ class _PilotCycle:
         return observed
 
     def control(self) -> PilotControlPermit:
-        r, batch = self.r, self.batch
+        r, batch = self.r, self.object_batch
+        console = None
         if r.control_env is not None:
-            permit = require_pilot_runtime_control(
+            console = require_pilot_runtime_control(
                 platform="ibkr", account=r.binding.account_key, expected_target_id=r.target_id,
                 expected_profile=r.binding.strategy_id, expected_risk_tier=r.risk_tier,
-                env=r.control_env, batch=batch, now=r.now(),
+                env=r.control_env, batch=self.batch, now=r.now(),
             )
-            revisions(self.trade.checks, permit)
-            return permit
-        # QRS's live endpoint cannot authorize a PAPER order.
-        if r.paper_permit is None:
+            if not isinstance(console, PilotControlPermit):
+                raise PilotControlRejected()
+        read = r.live_permit if r.control_env is not None else r.paper_permit
+        if read is None:
             raise PilotControlRejected()
-        permit = r.paper_permit()
+        permit = read()
         if not isinstance(permit, PilotControlPermit):
             raise PilotControlRejected()
-        revisions(self.trade.checks, permit)
+        revisions(self.trade.checks, console or permit)
         if (abs(r.now() - permit.as_of) > timedelta(seconds=DEFAULT_TIMEOUT_SECONDS)
                 or permit.updated_at > permit.as_of or min(permit.revision, permit.stop_revision) < 1
                 or (permit.platform, permit.account, permit.target_id, permit.strategy_profile, permit.risk_tier)
@@ -151,7 +152,9 @@ class _PilotCycle:
                 or (batch and (permit.revision, permit.risk_revision, permit.stop_revision, permit.updated_at)
                     != (batch.revision, batch.risk_revision, batch.stop_revision, batch.updated_at))):
             raise PilotControlRejected()
-        return permit
+        if batch is None:
+            self.object_batch = permit
+        return console or permit
 
     def read_fuse(self):
         r = self.r
@@ -363,6 +366,10 @@ class _PilotCycle:
             return None
         request = self.settlement._read(aid, CANCEL_REQUEST)
         if request is not None:
+            if self.r.control_env is not None:
+                outcome = self.settlement._read(aid, CANCEL_OUTCOME)
+                if outcome and outcome.get("outcome") == "not_sent":
+                    return self.trade.blocked((_REVIEW,))
             return self._cancel_pending(request)
         if not self.market.placement_closed(self.r.now()):
             ack = self.settlement._read(aid, "pilot_ack")
@@ -386,19 +393,7 @@ class _PilotCycle:
         return None
 
     def _check_cancel_stops(self) -> None:
-        self.control()
-        r = self.r
-        try:
-            marker = r.read_halt()
-        except Exception:
-            raise SessionGuardRejected("CENTRAL_HALT_LOAD_FAILED") from None
-        try:
-            halt = evaluate_central_halt(
-                marker, now=r.now(), max_age=r.guard.halt_max_age, clock_skew=r.guard.halt_clock_skew,
-            )
-        except Exception:
-            raise SessionGuardRejected("CENTRAL_HALT_EVALUATION_FAILED") from None
-        _require(not halt.halted, f"CENTRAL_HALT:{halt.reason}")
+        check_cancel_stops(self)
 
     def _cancel_pending(self, request) -> PilotCycleResult:
         alerts = () if request.get("end_of_day") else ("PILOT_REQUOTE_PENDING",)
@@ -419,11 +414,13 @@ class _PilotCycle:
         if self.market.placement_closed(now):
             request["end_of_day"] = True
         if self.settlement._create(aid, CANCEL_REQUEST, request) is True:
-            _require(self.r.now() < close, "FUSE_SESSION_BLOCKED")
+            final_cancel(self, aid, close)
             self.cancel_attempted = True
             self.trade.cancel_calls += 1
             if self.r.ib.cancelOrder(order) is None:
                 return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,), interrupted=True))
+            if self.r.control_env is not None:
+                self.settlement._create(aid, CANCEL_OUTCOME, {"outcome": "sent"})
         return self._cancel_pending(request)
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
@@ -534,6 +531,9 @@ class _PilotCycle:
 
     def _refused(self, exc: SessionGuardRejected) -> PilotCycleResult:
         reasons = exc.__cause__.reasons if isinstance(exc.__cause__, PilotCapRejected) else (exc.reason,)
+        if isinstance(exc.__cause__, AccountSubmissionError):
+            # A definite non-submission does not grant authority to settle it.
+            self.risk.session.require_writer_authority()
         if self.trade.observation_pending:
             return self._failed_order("Rejected", reasons)
         grant = self.risk.grant
