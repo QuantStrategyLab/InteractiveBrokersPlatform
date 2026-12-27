@@ -115,11 +115,27 @@ def test_configuration_failure_prevents_io(key, value):
 
 
 def test_due_but_absent_does_not_publish_idle(client):
+    trading_day_now = datetime(2026, 10, 30, 22, 10, tzinfo=timezone.utc)
     env = {**ENV, "DIGEST_NOTIFICATION_SCHEDULE_JSON": json.dumps({"scheduler": {
         "main_time": "45 15 * * *", "timezone": "America/New_York"}})}
     with pytest.raises(ValueError, match="candidate_due_source_absent"):
-        publisher.publish(env, now=lambda: NOW, client=client)
+        publisher.publish(env, now=lambda: trading_day_now, client=client)
     assert not any(blob.writes for blob in client.blobs.values())
+
+
+def test_weekday_market_holiday_matching_weekday_cron_publishes_idle(client):
+    # 2027-01-01 is Friday (New Year's Day, NYSE closed) matching 45 15 * * 1-5.
+    holiday_now = datetime(2027, 1, 1, 22, 10, tzinfo=timezone.utc)
+    env = {**ENV, "DIGEST_NOTIFICATION_SCHEDULE_JSON": json.dumps({"scheduler": {
+        "main_time": "45 15 * * 1-5", "timezone": "America/New_York"}})}
+    result = publisher.publish(env, now=lambda: holiday_now, client=client)
+    assert result == {"status": "published", "business_day": "2027-01-01", "readback_verified": True}
+    uri = f"{ENV['DIGEST_CANDIDATES_GCS_URI']}/{PLATFORM}/2027-01-01/synthetic-slot.json"
+    rows = json.loads(client.blobs[uri].body)["runs"]
+    assert len(rows) == 1
+    assert rows[0]["actually_ran"] is False
+    assert rows[0]["scheduled_idle"] is True
+    assert rows[0]["reason_code"] == "not_due"
 
 
 @pytest.mark.parametrize("body", [
