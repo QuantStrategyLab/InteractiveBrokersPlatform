@@ -57,7 +57,9 @@ def _reconciliation(wiring: PilotWiring, state, keys, now: datetime) -> str:
     """Replay the guard's fills against the pinned opening book without requesting quotes or a lease."""
     d = wiring.deployment
     saved, _ = load(d.namespace.baseline_state)
-    require(saved is not None and saved.staged is None and saved.registration_sha256 == d.registration_sha256)
+    if saved is None:
+        raise ValueError
+    require(saved.staged is None and saved.registration_sha256 == d.registration_sha256)
     b = saved.baseline
     require(b.account_id == d.namespace.account_id and saved.max_observation_gap == d.max_observation_gap)
     require(matches(b, state) and state.watermark <= now and state.approval_id == d.approval_id)
