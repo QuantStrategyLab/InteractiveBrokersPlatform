@@ -25,6 +25,22 @@ def _read(args):
     return json.loads(result.stdout)
 
 
+def _is_schedule_due(schedule_raw, target, start, end):
+    from quant_platform_kit.common.runtime_heartbeat_policy import filter_due_targets
+
+    schedule = json.loads(schedule_raw)
+    if not isinstance(schedule, dict):
+        return True, False
+    due, evaluated = filter_due_targets(
+        [{**target, **schedule}],
+        since=start,
+        now=end - timedelta(microseconds=1),
+        publication_grace=timedelta(0),
+        warning_logger=lambda message: None,
+    )
+    return bool(due), bool(evaluated)
+
+
 def emit(env, *, now=None, read=_read, upload=None):
     from interactive_brokers_platform.notifications.unified_adapter import (
         _archived_account_snapshot, effective_mode, enabled as unified_enabled,
@@ -156,21 +172,14 @@ def emit(env, *, now=None, read=_read, upload=None):
             )
 
         if all(_is_healthy_dry_run(r) for r in reports):
-            from quant_platform_kit.common.runtime_heartbeat_policy import filter_due_targets
-            due, evaluated = filter_due_targets(
-                [json.loads(schedule_raw)], since=start, now=end - timedelta(microseconds=1),
-                publication_grace=timedelta(0), warning_logger=lambda message: None,
-            )
+            due, evaluated = _is_schedule_due(schedule_raw, target, start, end)
             if evaluated and not due:
                 reports = []
 
     if not reports:
         if not schedule_raw:
             raise ValueError("candidate_source_absent")
-        from quant_platform_kit.common.runtime_heartbeat_policy import filter_due_targets
-        schedule = json.loads(schedule_raw)
-        due, evaluated = filter_due_targets([schedule], since=start, now=end - timedelta(microseconds=1),
-            publication_grace=timedelta(0), warning_logger=lambda message: None)
+        due, evaluated = _is_schedule_due(schedule_raw, target, start, end)
         if not evaluated or due:
             raise ValueError("candidate_due_source_absent")
         if carryover_snapshot is None and target.get("dry_run_only") is False:
