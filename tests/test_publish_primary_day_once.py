@@ -41,11 +41,36 @@ original_preflight = entry.preflight
 
 
 def test_schedule_accepts_only_current_market_day(env):
-    env["GITHUB_EVENT_NAME"] = "schedule"
+    env["IBKR_RUNTIME_DAILY_SCHEDULED"] = "true"
     with pytest.raises(ValueError, match="date_invalid"):
         entry.preflight(env, today=date(2026, 10, 29))
     env["IBKR_RUNTIME_DAILY_BUSINESS_DATE"] = "2026-10-29"
     entry.preflight(env, today=date(2026, 10, 29))
+
+
+def test_scheduled_round_ends_quietly_on_a_closed_market(env, monkeypatch, capsys):
+    class Closed:
+        def schedule(self, **_kwargs):
+            return self
+
+        empty = True
+
+    monkeypatch.setattr(entry.os, "environ", env)
+    monkeypatch.setattr(entry.calendars, "get_calendar", lambda _name: Closed())
+    monkeypatch.setattr(entry.publisher, "main", lambda **_kwargs: pytest.fail("unexpected publish"))
+    assert entry.main() == 1
+    env["IBKR_RUNTIME_DAILY_SCHEDULED"] = "true"
+    assert entry.main() == 0
+    assert "market_closed" in capsys.readouterr().out
+
+
+def test_workflow_marks_the_daily_round_for_the_publisher():
+    from pathlib import Path
+    source = (Path(__file__).parents[1] / ".github/workflows/execution-report-heartbeat.yml").read_text()
+    step = source.split("- name: Publish today's bound runtime daily projection\n", 1)[1].split("- name:", 1)[0]
+    assert 'IBKR_RUNTIME_DAILY_SCHEDULED: "true"' in step
+    assert "inputs.as_schedule && github.ref == 'refs/heads/main' && github.run_attempt == 1" in step
+    assert "github.event_name == 'schedule'" not in source
 
 
 def test_additional_slot_selects_only_its_explicit_mapping(env, monkeypatch):

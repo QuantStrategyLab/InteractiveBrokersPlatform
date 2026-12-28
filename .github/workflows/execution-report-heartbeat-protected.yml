@@ -173,5 +173,5 @@ jobs:
           EXECUTION_EVIDENCE_SYNC_TOKEN: ${{ secrets.EXECUTION_EVIDENCE_SYNC_TOKEN }}
 
       - name: Send configured daily dry-run digest
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.send_daily_dry_run_digest) }}
+        if: ${{ always() && inputs.send_daily_dry_run_digest }}
         run: uv run --no-sync python scripts/daily_dry_run_digest.py
