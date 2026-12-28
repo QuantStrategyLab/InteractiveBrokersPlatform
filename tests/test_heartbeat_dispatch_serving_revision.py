@@ -15,7 +15,7 @@ def test_dispatch_without_report_name_resolves_the_serving_revision_like_the_sch
     # (the publisher forbids serving-revision resolution together with a named report).
     job = _publisher_job()
     assert (
-        "IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION: ${{ (github.event_name == 'schedule' || "
+        "IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION: ${{ (inputs.as_schedule || "
         "inputs.account_facts_report_name == '') && 'true' || 'false' }}"
     ) in job
     assert 'IBKR_ACCOUNT_FACTS_STABLE_BINDING: "true"' in job

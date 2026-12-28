@@ -1176,7 +1176,7 @@ def test_workflow_scheduled_publisher_is_independent_and_single_target():
     publisher_job = source.split("  account-facts-publisher:", 1)[1].split("  paused-refresh-preflight:", 1)[0]
     assert "target: ${{ fromJSON(" in publisher_job
     assert "fail-fast: false" in publisher_job
-    assert "github.event_name == 'schedule'" in publisher_job
+    assert "if: ${{ inputs.as_schedule ||" in publisher_job
     assert "vars.IBKR_ACCOUNT_FACTS_ADDITIONAL_DAILY_ENABLED == 'true'" in publisher_job
     assert "vars.IBKR_ACCOUNT_FACTS_REMAINING_DAILY_ENABLED == 'true'" in publisher_job
     assert "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON: ${{ secrets.IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON }}" in publisher_job
@@ -1467,7 +1467,7 @@ def test_workflow_explicit_report_name_skips_only_manual_heartbeat():
     for slot in ("additional-1", "additional-2", "additional-3"):
         assert f"inputs.account_facts_target != '{slot}'" in heartbeat_if
     publisher_job = source.split("  account-facts-publisher:", 1)[1].split("  paused-refresh-preflight:", 1)[0]
-    assert "github.event_name == 'schedule'" in publisher_job
+    assert "if: ${{ inputs.as_schedule ||" in publisher_job
     assert "inputs.account_facts_target == 'additional-1'" in publisher_job
     assert "inputs.account_facts_target == 'additional-2'" in publisher_job
     assert "inputs.account_facts_target == 'additional-3'" in publisher_job
