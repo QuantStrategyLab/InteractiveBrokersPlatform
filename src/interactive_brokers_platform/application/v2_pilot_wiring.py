@@ -19,6 +19,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple
 import weakref
 
+from quant_platform_kit.common.execution_state import submission_binding_digest
 from quant_platform_kit.common.observability_contracts import build_broker_heartbeat_observation
 from quant_platform_kit.risk.v2_policy import load_v2_policy
 
@@ -43,6 +44,7 @@ class _ConnectionRecord(NamedTuple):
 
     ib: Any
     requested_port: int
+    connection_digest: str
     readonly: bool
     vps: Mapping[str, object]
 
@@ -120,7 +122,8 @@ def connect_broker(
     ib = connector(host, port, client_id, timeout=timeout, readonly=readonly)
     ib.RequestTimeout = timeout
     session = BrokerSession(_ISSUE_TOKEN)
-    _ISSUED[session] = _ConnectionRecord(ib, port, readonly, MappingProxyType(vps_probe_heartbeat(started)))
+    digest = submission_binding_digest(dict(host=host, port=port, client_id=client_id))
+    _ISSUED[session] = _ConnectionRecord(ib, port, digest, readonly, MappingProxyType(vps_probe_heartbeat(started)))
     return session
 
 

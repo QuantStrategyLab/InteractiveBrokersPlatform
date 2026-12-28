@@ -178,7 +178,7 @@ def test_core_alone_selects_fallback(monkeypatch):
             assert any(o.symbol == "DBMF" for o in plan.orders) is (price == 20)
 
 
-def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z"):
+def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z", gap=420):
     prices["SPY"][initial.ANCHOR] = prices["SPY"][SIGNAL] = 110.
     prices["SPY"][date(2026, 12, 31)] = 80.
     start = NOW.replace(day=31)
@@ -204,7 +204,7 @@ def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z
     for tag in ("NetLiquidation", "TotalCashValue", "SettledCash"):
         p.ib.values[tag].value = "2000"
     p.runtime = replace(p.runtime, read_flex=lambda: report(end="20261230"),
-                        max_observation_gap=timedelta(seconds=420))
+                        max_observation_gap=timedelta(seconds=gap))
     _tick(p, 0)
     p.books = dict.fromkeys(TABLE9.values(), 20.)
 

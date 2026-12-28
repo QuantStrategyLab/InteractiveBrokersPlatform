@@ -5,7 +5,7 @@ upgrade_ring = "ring_d"
 allow_legacy = false
 
 [qsl.requires]
-quant_platform_kit = "b127aa014fa1885d4b6e7864b00ae8e529a52558"
+quant_platform_kit = "5e192caa78730241d132d5f81eaef65c187825c2"
 us_equity_strategies = "3f112f5352efe677a0c480c4ab621b8ea3e85336"
 
 [qsl.compat]

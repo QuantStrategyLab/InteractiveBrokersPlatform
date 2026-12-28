@@ -6,7 +6,6 @@ from datetime import date, timedelta
 from decimal import Decimal
 from hashlib import sha256
 
-from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common._account_run_lease import AccountRunLease, Lease
 from quant_platform_kit.common._execution_state_writer_identity import _check_pinned
 from quant_platform_kit.common.account_domain import _time
@@ -25,7 +24,7 @@ from .v2_pilot_live_factory import _PilotCycle, verified_cycle
 from .v2_pilot_measurement import measure
 from .v2_pilot_rehearsal import PilotCycleReceipt
 from .v2_pilot_trade_evidence import TradeEvidence
-from .v2_pilot_run_lease import PilotStore, _manager, run_with_lease, track_writes
+from .v2_pilot_run_lease import PilotStore, _manager, fence_pilot_state, run_with_lease, track_writes
 from .v2_pilot_runtime import PilotRuntime
 from .v2_pilot_signal_state import SignalState, save_signal
 from .v2_pilot_wiring_config import REGISTRATION
@@ -188,7 +187,7 @@ def register(runtime: PilotRuntime, *, call_id: str | None = None, renewal_only:
 
 
 def _release_approval(manager: AccountRunLease, approval_json: str, pinned_digest: str) -> tuple[str, str]:
-    """Mirror QPK release_stale's read-only checks before either fence write."""
+    """Mirror QPK release_stale's read-only checks before any fence write."""
     _check_pinned(approval_json, pinned_digest)
     approval = strict_json_loads(approval_json)
     _time(approval["released_by_owner_at"])
@@ -209,22 +208,7 @@ def release_stale_pilot_lease(runtime: PilotRuntime, approval_json: str, pinned_
     try:
         manager = _manager(runtime, "release_stale_pilot_lease")
         version, head = _release_approval(manager, approval_json, pinned_digest)
-        ns = runtime.namespace
-        stores = (PilotStore(ns.baseline_state), GcsPilotCapStateStore(ns.capital_state), PilotStore(ns.signal_state))
-        # Snapshot all three before the first CAS. An absent object cannot fence a pending create.
-        snapshots: list[tuple[GcsPilotCapStateStore, str, int]] = []
-        for store in stores:
-            text, generation = store.load()
-            if text is None or generation <= 0:
-                raise ValueError(REVIEW)
-            snapshots.append((store, text, generation))
-        for store, text, generation in snapshots:
-            manager.journal.require_writer_authority()
-            require(manager._read()[1] == version)
-            require(store.compare_and_set(text, generation) is True)
-        for store, text, generation in snapshots:
-            current, fenced = store.load()
-            require(current == text and fenced != generation)
+        fence_pilot_state(runtime, manager, version)
         require(manager._journal_head() == head)
         manager.journal.require_writer_authority()
         manager.release_stale(approval_json, pinned_digest)

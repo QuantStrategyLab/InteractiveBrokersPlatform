@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextvars import ContextVar
-from datetime import date
+from datetime import date, timedelta
+import logging
 import os
 from typing import TYPE_CHECKING
 
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
-from quant_platform_kit.common._account_run_lease import AccountRunLease, Lease, LeaseHolder
+from quant_platform_kit.common._account_run_lease import AccountRunLease, Lease, LeaseHeldError, LeaseHolder
+from quant_platform_kit.common.account_domain import _time
 from quant_platform_kit.common._execution_state_writer_identity import DeploymentWriterIdentity
 from quant_platform_kit.common.execution_state import (
     AccountSubmissionError, AccountSubmissionGrant, AccountSubmissionSession,
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
     from .v2_pilot_runtime import PilotRuntime
 
 
+_RUNS = ("run_pilot_live", "run_pilot_rehearsal")
 REVIEW = "PILOT_BASELINE_OWNER_REVIEW_REQUIRED"
 # None outside registration, roll and approval changes. Nested scheduler entries have their own token.
 _UNCERTAIN: ContextVar[bool | None] = ContextVar("pilot_uncertain_write", default=None)
@@ -143,7 +146,10 @@ def _manager(runtime: PilotRuntime, purpose: str) -> AccountRunLease:
         intent_id=submission_binding_digest({"entry": purpose}), release_id=submission_release_digest(runtime.release),
         clock=runtime.now, writer_identity=identity,
     )
-    holder = LeaseHolder(identity.service_name, os.getenv("K_REVISION") or "unknown", _instance())
+    instance = _instance()
+    if runtime.connection_digest:
+        instance += f":ibkr:{runtime.connection_digest}"
+    holder = LeaseHolder(identity.service_name, os.getenv("K_REVISION") or "unknown", instance)
     manager = AccountRunLease(journal, holder)
     if manager.uri != runtime.lease_state:
         raise AccountSubmissionError("invalid pilot lease binding")
@@ -151,6 +157,53 @@ def _manager(runtime: PilotRuntime, purpose: str) -> AccountRunLease:
     # before even creating a lease. Writing sessions check both again.
     journal.require_writer_authority()
     return manager
+
+
+def fence_pilot_state(runtime: PilotRuntime, manager: AccountRunLease, version: str) -> None:
+    ns = runtime.namespace
+    stores = (PilotStore(ns.baseline_state), GcsPilotCapStateStore(ns.capital_state), PilotStore(ns.signal_state))
+    # Snapshot all three before the first CAS. An absent object cannot fence a pending create.
+    snapshots: list[tuple[GcsPilotCapStateStore, str, int]] = []
+    for store in stores:
+        text, generation = store.load()
+        if text is None or generation <= 0:
+            raise ValueError(REVIEW)
+        snapshots.append((store, text, generation))
+    for store, text, generation in snapshots:
+        manager.journal.require_writer_authority()
+        if manager._read()[1] != version or store.compare_and_set(text, generation) is not True:
+            raise ValueError(REVIEW)
+    for store, text, generation in snapshots:
+        current, fenced = store.load()
+        if current != text or fenced == generation:
+            raise ValueError(REVIEW)
+
+
+def _acquire(runtime: PilotRuntime, manager: AccountRunLease, purpose: str) -> Lease:
+    try:
+        return manager.acquire(purpose)
+    except LeaseHeldError as held:
+        record, version = held.record, held.version
+
+    holder = record["holder"]
+    if (purpose not in _RUNS or record["purpose"] not in _RUNS
+            or holder["service"] != manager.holder.service or not runtime.connection_digest
+            or not holder["instance"].endswith(f":ibkr:{runtime.connection_digest}")
+            or runtime.now() - _time(record["acquired_at"]) < timedelta(minutes=65)
+            or not runtime.approved().limits.books or runtime.ib.isConnected() is not True):
+        raise AccountSubmissionError("account run lease already held")
+
+    # Revoke old lease checks before advancing generations. Until the fence
+    # succeeds, even a confirmed takeover must stay outside release cleanup.
+    lease = manager.take_over(version, record["run_id"], purpose)
+    logging.getLogger(__name__).info("Pilot account run lease taken over")
+    fence_pilot_state(runtime, manager, lease.version)
+    # A process that slept since connecting still reads a cached "connected".
+    # Only an answer from the Gateway proves that this client ID is ours now.
+    if runtime.ib.isConnected() is not True or not runtime.ib.reqCurrentTime():
+        raise AccountSubmissionError("broker disconnected during lease takeover")
+    manager.assert_held(lease)
+    return lease
 
 
 @storage_scope()
@@ -165,12 +218,12 @@ def run_with_lease(runtime: PilotRuntime, signal_date: date, purpose: str,
     except Exception:
         return blocked("PILOT_WRITER_AUTHORITY_UNAVAILABLE")
     try:
-        lease = manager.acquire(purpose)
+        lease = _acquire(runtime, manager, purpose)
     except Exception:
         return blocked("PILOT_RUN_LEASE_UNAVAILABLE")
 
     token = _UNCERTAIN.set(None)
-    reads = _JOURNAL_READS.set({} if purpose in ("run_pilot_live", "run_pilot_rehearsal") else None)
+    reads = _JOURNAL_READS.set({} if purpose in _RUNS else None)
     body_error: BaseException | None = None
     try:
         try:
