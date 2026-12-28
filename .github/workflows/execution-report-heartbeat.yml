@@ -3,6 +3,11 @@ name: Execution Report Heartbeat
 on:
   workflow_dispatch:
     inputs:
+      as_schedule:
+        description: "Run as the daily round; the 22:20 UTC timer sets it together with send_daily_dry_run_digest."
+        required: false
+        type: boolean
+        default: false
       lookback_hours:
         description: "Report lookback window in hours."
         required: false
@@ -55,10 +60,6 @@ on:
         required: false
         type: boolean
         default: false
-  schedule:
-    - cron: "20 22 * * *"
-    # Backup daily run (12:20 CST) in case GitHub Actions delays or drops the 22:20 UTC schedule.
-    - cron: "20 4 * * *"
 
 permissions:
   contents: read
@@ -107,14 +108,14 @@ jobs:
 
   account-facts-publisher:
     name: Publish latest fresh IBKR account-facts report
-    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.account_facts_target == 'primary-live' || inputs.account_facts_target == 'additional-1' || inputs.account_facts_target == 'additional-2' || inputs.account_facts_target == 'additional-3')) }}
+    if: ${{ inputs.as_schedule || (github.event_name == 'workflow_dispatch' && (inputs.account_facts_target == 'primary-live' || inputs.account_facts_target == 'additional-1' || inputs.account_facts_target == 'additional-2' || inputs.account_facts_target == 'additional-3')) }}
     runs-on: ubuntu-latest
     environment: main-credentials
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        target: ${{ fromJSON(github.event_name == 'schedule' && format('["primary-live"{0}{1}]', vars.IBKR_ACCOUNT_FACTS_ADDITIONAL_DAILY_ENABLED == 'true' && ',"additional-1"' || '', vars.IBKR_ACCOUNT_FACTS_REMAINING_DAILY_ENABLED == 'true' && ',"additional-2","additional-3"' || '') || format('["{0}"]', inputs.account_facts_target || 'primary-live')) }}
+        target: ${{ fromJSON(inputs.as_schedule && format('["primary-live"{0}{1}]', vars.IBKR_ACCOUNT_FACTS_ADDITIONAL_DAILY_ENABLED == 'true' && ',"additional-1"' || '', vars.IBKR_ACCOUNT_FACTS_REMAINING_DAILY_ENABLED == 'true' && ',"additional-2","additional-3"' || '') || format('["{0}"]', inputs.account_facts_target || 'primary-live')) }}
     permissions:
       contents: read
       id-token: write
@@ -126,7 +127,7 @@ jobs:
       IBKR_ACCOUNT_FACTS_TARGET: ${{ matrix.target }}
       CLOUD_RUN_REGION: ${{ vars.CLOUD_RUN_REGION }}
       IBKR_ACCOUNT_FACTS_STABLE_BINDING: "true"
-      IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION: ${{ (github.event_name == 'schedule' || inputs.account_facts_report_name == '') && 'true' || 'false' }}
+      IBKR_ACCOUNT_FACTS_RESOLVE_SERVING_REVISION: ${{ (inputs.as_schedule || inputs.account_facts_report_name == '') && 'true' || 'false' }}
       IBKR_ACCOUNT_FACTS_REPORT_NAME: ${{ inputs.account_facts_report_name }}
       IBKR_ACCOUNT_FACTS_INCLUDE_POSITIONS: ${{ (matrix.target == 'primary-live' || matrix.target == 'additional-1' || matrix.target == 'additional-2' || matrix.target == 'additional-3') && 'true' || 'false' }}
       IBKR_ACCOUNT_FACTS_REPORT_PREFIX: ${{ secrets.IBKR_ACCOUNT_FACTS_REPORT_PREFIX }}
@@ -185,19 +186,20 @@ jobs:
           IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON: ${{ (matrix.target == 'additional-1' || matrix.target == 'additional-2' || matrix.target == 'additional-3') && secrets.IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON || '' }}
 
       - name: Publish today's bound runtime daily projection
-        if: ${{ !cancelled() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+        if: ${{ !cancelled() && inputs.as_schedule && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
         env:
           IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON: ${{ secrets.IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON }}
           IBKR_RUNTIME_DAILY_TARGET_KEY: ${{ secrets.IBKR_RUNTIME_DAILY_TARGET_KEY }}
           IBKR_RUNTIME_DAILY_ACCOUNT_KEY: ${{ secrets.IBKR_PERIOD_RETURN_ACCOUNT_KEY }}
           IBKR_RUNTIME_DAILY_SYNC_TOKEN: ${{ secrets.IBKR_RUNTIME_DAILY_SYNC_TOKEN }}
+          IBKR_RUNTIME_DAILY_SCHEDULED: "true"
         run: |
           IBKR_RUNTIME_DAILY_BUSINESS_DATE="$(TZ=America/New_York date +%F)"
           export IBKR_RUNTIME_DAILY_BUSINESS_DATE
           uv run --no-sync python -m scripts.publish_primary_day_once
 
       - name: Notify control-plane on scheduled account-facts failure
-        if: ${{ failure() && github.event_name == 'schedule' }}
+        if: ${{ failure() && inputs.as_schedule }}
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN }}
           GLOBAL_TELEGRAM_CHAT_ID: ${{ secrets.GLOBAL_TELEGRAM_CHAT_ID }}

@@ -14,11 +14,11 @@ def _job_block(workflow: str, name: str) -> str:
     return tail[:len(f"  {name}:") + next_job.start()]
 
 
-def test_execution_report_heartbeat_has_market_neutral_daily_schedule() -> None:
+def test_execution_report_heartbeat_is_started_by_the_timer_only() -> None:
     workflow = (ROOT / ".github/workflows/execution-report-heartbeat.yml").read_text()
 
-    assert 'cron: "20 22 * * *"' in workflow
-    assert 'cron: "20 22 * * 1-5"' not in workflow
+    assert "\n  schedule:" not in workflow
+    assert "\n      as_schedule:\n" in workflow
     workflow = (ROOT / ".github/workflows/execution-report-heartbeat-protected.yml").read_text()
     assert "RUNTIME_HEARTBEAT_MARKET_AWARE:" in workflow
     assert "RUNTIME_HEARTBEAT_PUBLICATION_GRACE_MINUTES:" in workflow
@@ -118,7 +118,6 @@ def test_manual_quiet_control_preserves_existing_alert_and_report_steps() -> Non
     assert "RUNTIME_HEARTBEAT_FAIL_WORKFLOW_ON_ALERT: ${{ inputs.fail_workflow_on_alert || vars.RUNTIME_HEARTBEAT_FAIL_WORKFLOW_ON_ALERT || 'true' }}" in runtime
     assert "uv run --no-sync python scripts/execution_report_heartbeat.py" in runtime
     assert "Publish read-only runtime execution evidence" in runtime
-    assert 'cron: "20 22 * * *"' in workflow
 
 
 def test_ibkr_manual_validation_does_not_opt_into_drills_or_account_facts() -> None:
@@ -128,6 +127,6 @@ def test_ibkr_manual_validation_does_not_opt_into_drills_or_account_facts() -> N
     assert "type: boolean" in digest and "default: false" in digest
     assert "default: disabled" in account_facts
     runtime = (ROOT / ".github/workflows/execution-report-heartbeat-protected.yml").read_text()
-    assert "always() && (github.event_name == 'schedule' || inputs.send_daily_dry_run_digest)" in runtime
+    assert "always() && inputs.send_daily_dry_run_digest" in runtime
     assert "inputs.account_facts_target == 'primary-live'" in workflow
     assert "inputs.account_facts_target == 'additional-1'" in workflow

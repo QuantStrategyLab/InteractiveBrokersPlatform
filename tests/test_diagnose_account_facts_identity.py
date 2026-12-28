@@ -2111,7 +2111,7 @@ def test_stable_rotation_workflow_has_no_caller_chosen_recipient_or_cloud_access
     assert "path: ${{ runner.temp }}/stable-rotations.b64" in workflow
     assert "retention-days: 1" in workflow and workflow.count("actions/upload-artifact@") == 1
     heartbeat = Path(".github/workflows/execution-report-heartbeat.yml").read_text()
-    scheduled = heartbeat.split("fromJSON(github.event_name == 'schedule' && ", 1)[1].split(" || format(", 1)[0]
+    scheduled = heartbeat.split("fromJSON(inputs.as_schedule && ", 1)[1].split(" || format(", 1)[0]
     assert "IBKR_ACCOUNT_FACTS_DAILY_TARGETS: ${{ " + scheduled + " }}" in workflow
     for binding in ("IBKR_RUNTIME_DAILY_TARGET_KEY: ${{ secrets.IBKR_RUNTIME_DAILY_TARGET_KEY }}",
                     "IBKR_RUNTIME_DAILY_ACCOUNT_KEY: ${{ secrets.IBKR_PERIOD_RETURN_ACCOUNT_KEY }}"):
