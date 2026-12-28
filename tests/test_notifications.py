@@ -346,10 +346,6 @@ def test_strategy_display_name_translates_new_live_profiles():
     assert en_name("russell_top50_leader_rotation") == "Russell Top50 Leaders"
     assert zh_name("nasdaq_sp500_smart_dca") == "纳指标普定投"
     assert en_name("nasdaq_sp500_smart_dca") == "NASDAQ/S&P 500 DCA"
-    assert zh_name("hk_global_etf_tactical_rotation") == "港股ETF战术轮动"
-    assert en_name("hk_global_etf_tactical_rotation") == "HK ETF Tactical Rotation"
-    assert zh_name("hk_low_vol_dividend_quality_snapshot") == "港股红利质量"
-    assert en_name("hk_low_vol_dividend_quality_snapshot") == "HK Dividend Quality"
 
 
 def test_supported_strategy_profiles_have_translated_names():

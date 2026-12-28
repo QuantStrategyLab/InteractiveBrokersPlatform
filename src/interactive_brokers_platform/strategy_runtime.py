@@ -77,15 +77,11 @@ from interactive_brokers_platform._strategy_runtime_helpers import (
     _configured_strategy_symbols,
     _enrich_portfolio_metadata,
     _extract_latest_positive_close,
-    _get_direct_market_history_profiles,
-    _loaded_history_to_rows,
-    _market_history_symbols,
     _normalize_symbols,
     _option_overlay_recipe_live_allowed,
     _parse_small_account_hold_policy,
     _portfolio_weight_map_from_snapshot,
     _project_portfolio_snapshot,
-    _requires_materialized_market_history,
     _snapshot_signal_runtime_config,
     _tqqq_execution_timing_metadata,
     _verified_nav_from_capabilities,
@@ -665,12 +661,6 @@ class LoadedStrategyRuntime:
                 close_map[symbol] = latest_close
         return close_map
 
-    def _market_history_symbols(self) -> tuple[str, ...]:
-        return _market_history_symbols(
-            self.merged_runtime_config,
-            getattr(self.entrypoint.manifest, "default_config", None),
-        )
-
     def _configured_strategy_symbols(self, *, include_ranking_pool: bool = False) -> tuple[str, ...]:
         return _configured_strategy_symbols(
             self.merged_runtime_config,
@@ -743,15 +733,7 @@ class LoadedStrategyRuntime:
         ib,
         historical_close_loader: Callable[..., Any],
     ) -> Mapping[str, Any]:
-        if not _requires_materialized_market_history(self.profile):
-            market_inputs = dict(build_market_history_inputs(historical_close_loader))
-        else:
-            market_inputs = {
-                _MARKET_HISTORY_INPUT: {
-                    symbol: _loaded_history_to_rows(historical_close_loader(ib, symbol))
-                    for symbol in self._market_history_symbols()
-                }
-            }
+        market_inputs = dict(build_market_history_inputs(historical_close_loader))
         if self.profile == "nasdaq_sp500_smart_dca":
             # B07 Phase B/C adopt: prefetch signal history in the input builder so UES
             # smart mode can fail-closed without live market_history(broker_client) IO.

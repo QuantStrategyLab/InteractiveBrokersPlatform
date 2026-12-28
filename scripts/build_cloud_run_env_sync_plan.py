@@ -11,7 +11,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 QPK_SRC = ROOT.parent / "QuantPlatformKit" / "src"
 UES_SRC = ROOT.parent / "UsEquityStrategies" / "src"
-HES_SRC = ROOT.parent / "HkEquityStrategies" / "src"
 
 
 def _prepend_local_src(candidate: Path) -> None:
@@ -41,14 +40,8 @@ from quant_platform_kit.common.cloud_run_env_sync import (  # noqa: E402
     target_field,
 )
 
-for candidate in (UES_SRC, HES_SRC):
-    package_name, marker = (
-        ("us_equity_strategies", "russell_top50_leader_rotation")
-        if candidate == UES_SRC
-        else ("hk_equity_strategies", "hk_global_etf_tactical_rotation")
-    )
-    if has_catalog_marker(candidate, package_name, marker):
-        _prepend_local_src(candidate)
+if has_catalog_marker(UES_SRC, "us_equity_strategies", "russell_top50_leader_rotation"):
+    _prepend_local_src(UES_SRC)
 
 from interactive_brokers_platform.strategy_registry import (  # noqa: E402
     IBKR_PLATFORM,
@@ -57,9 +50,7 @@ from interactive_brokers_platform.strategy_registry import (  # noqa: E402
     resolve_strategy_definition,
 )
 from interactive_brokers_platform.runtime_config_support import (  # noqa: E402
-    DEFAULT_MARKET,
     DEFAULT_MARKET_TIMEZONE,
-    resolve_market,
 )
 from quant_platform_kit.common.runtime_heartbeat_policy import (  # noqa: E402
     runtime_target_permits_standard_execution,
@@ -678,13 +669,9 @@ def _build_scheduler_plan(
     runtime_scheduler = runtime_target.get("scheduler") if isinstance(runtime_target, Mapping) else {}
     if not isinstance(runtime_scheduler, Mapping):
         runtime_scheduler = {}
-    market = resolve_market(
-        env_values.get("IBKR_MARKET") or runtime_target.get("market"),
-        account_group=str(env_values.get("ACCOUNT_GROUP") or ""),
-    )
     timezone = str(runtime_scheduler.get("timezone") or env_values.get("IBKR_MARKET_TIMEZONE") or "").strip()
     if not timezone:
-        timezone = "Asia/Hong_Kong" if market == "HK" else "America/New_York"
+        timezone = DEFAULT_MARKET_TIMEZONE
 
     scheduler = {"timezone": timezone}
     for key, env_name in SCHEDULER_TIME_ENV.items():
@@ -698,8 +685,7 @@ def _build_scheduler_plan(
         )
         scheduler[key] = str(runtime_scheduler.get(key) or configured_value or SCHEDULER_TIME_DEFAULTS[key])
     if (
-        market == DEFAULT_MARKET
-        and _runtime_target_enabled(env_values)
+        _runtime_target_enabled(env_values)
         and not _runtime_target_is_dry_run_only(runtime_target, env_values)
     ):
         if timezone != DEFAULT_MARKET_TIMEZONE:

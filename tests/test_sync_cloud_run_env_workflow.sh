@@ -80,12 +80,6 @@ grep -Fq '[ "${INPUT_DEPLOY_IMAGE:-true}" = "true" ]; }; then' "$workflow_file"
 grep -Fq '[ "${INPUT_SYNC_ENV:-true}" = "true" ]; }; then' "$workflow_file"
 grep -Fq 'INPUT_APPROVE_TRAFFIC_SHIFT: ${{ inputs.approve_traffic_shift }}' "$workflow_file"
 grep -Fq 'INPUT_APPROVE_SCHEDULER_SYNC: ${{ inputs.approve_scheduler_sync }}' "$workflow_file"
-grep -Fq 'Apply HK verify-only dispatch defaults' "$workflow_file"
-grep -Fq '"strategy_profile": "hk_global_etf_tactical_rotation"' "$workflow_file"
-grep -Fq 'echo "IBKR_DRY_RUN_ONLY=true"' "$workflow_file"
-grep -Fq 'echo "IBKR_MARKET=HK"' "$workflow_file"
-grep -Fq 'echo "IBKR_MARKET_EXCHANGE=SEHK"' "$workflow_file"
-grep -Fq 'echo "CLOUD_RUN_ENV_SYNC_WAIT_FOR_COMMIT=false" >> "$GITHUB_ENV"' "$workflow_file"
 grep -Fq 'CLOUD_RUN_SERVICE: ${{ secrets.CLOUD_RUN_SERVICE }}' "$workflow_file"
 grep -Fq 'CLOUD_RUN_SERVICES: ${{ secrets.CLOUD_RUN_SERVICES }}' "$workflow_file"
 grep -Fq 'CLOUD_RUN_SERVICE_TARGETS_JSON: ${{ vars.CLOUD_RUN_SERVICE_TARGETS_JSON || secrets.CLOUD_RUN_SERVICE_TARGETS_JSON }}' "$caller_file"
@@ -158,8 +152,6 @@ grep -Fq "steps.config.outputs.scheduler_sync_enabled == 'true'" "$workflow_file
 grep -Fq -- '--no-traffic' "$workflow_file"
 grep -Fq -- '--delete-legacy-schedulers' "$workflow_file"
 grep -Fq '            --delete-legacy-schedulers' "$workflow_file"
-grep -Fq 'HK verify scheduler migration requires the configured migration first.' "$workflow_file"
-test "$(grep -Fc 'Skipping precheck scheduler migration for the isolated HK verify target.' "$workflow_file")" -eq 0
 test "$(grep -Fc -- '--preserve-shared-monitor-dispatcher' "$workflow_file")" -eq 0
 grep -Fq -- '--remove-env-vars=IBKR_MONITOR_DISPATCH_TARGETS_JSON' "$workflow_file"
 
@@ -198,7 +190,7 @@ test "$(grep -Fc 'monitor_dispatch_targets_file=' "$workflow_file")" -eq 0
 test "$(grep -Fc 'shared_env_pairs+=("IBKR_MONITOR_DISPATCH_TARGETS_JSON=' "$workflow_file")" -eq 0
 test "$(grep -Fc '"probe_time": scheduler.get("probe_time")' "$workflow_file")" -eq 0
 grep -Fq 'Sync Cloud Scheduler schedule' "$workflow_file"
-grep -Fq 'scheduler_location="${CLOUD_SCHEDULER_LOCATION:-${CLOUD_RUN_REGION}}"' "$workflow_file"
+grep -Fq 'scheduler_location="${CLOUD_SCHEDULER_LOCATION:-${CLOUD_RUN_REGION:-}}"' "$workflow_file"
 grep -Fq 'Cloud Scheduler schedule sync requires GCP_SCHEDULER_SERVICE_ACCOUNT.' "$workflow_file"
 grep -Fq 'gcloud run services add-iam-policy-binding "${cloud_run_service}"' "$workflow_file"
 grep -Fq -- '--member="serviceAccount:${GCP_SCHEDULER_SERVICE_ACCOUNT}"' "$workflow_file"
@@ -206,7 +198,7 @@ grep -Fq -- '--member="serviceAccount:${GCP_RUNTIME_SERVICE_ACCOUNT}"' "$workflo
 grep -Fq -- '--role="roles/run.invoker"' "$workflow_file"
 grep -Fq 'scheduler = target.get("scheduler") or {}' "$workflow_file"
 grep -Fq 'timezone = str(scheduler.get("timezone") or env.get("IBKR_MARKET_TIMEZONE") or "").strip()' "$workflow_file"
-grep -Fq 'timezone = "Asia/Hong_Kong" if market == "HK" else "America/New_York"' "$workflow_file"
+grep -Fq 'timezone = "America/New_York"' "$workflow_file"
 grep -Fq 'configured_time("CLOUD_SCHEDULER_MAIN_TIME", "45 15 * * 1-5")' "$workflow_file"
 grep -Fq 'configured_time("CLOUD_SCHEDULER_PROBE_TIME", "35 9,15 * * 1-5")' "$workflow_file"
 grep -Fq 'str(scheduler.get("precheck_time") or configured_time("CLOUD_SCHEDULER_PRECHECK_TIME", "45 9 * * 1-5"))' "$workflow_file"

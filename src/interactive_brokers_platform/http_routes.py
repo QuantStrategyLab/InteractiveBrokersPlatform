@@ -534,9 +534,6 @@ def _handle_request(*, dry_run_only_override: bool | None=None, response_body: s
             receipt_summary = settlement_receipt_summary(execution_summary, receipt_observation)
         else:
             receipt_summary = execution_summary
-        notification_delivery_log = main._build_notification_delivery_log_for_report(platform='interactive_brokers', strategy_profile=main.STRATEGY_PROFILE, run_id=str(report.get('run_id') or ''), dry_run=bool(report.get('dry_run')), orders_previewed_count=report_summary.get('orders_previewed_count'), delivery_events=notification_delivery_events)
-        if notification_delivery_log:
-            report_summary['notification_delivery_log'] = notification_delivery_log
         notification_delivery_summary = main._build_notification_delivery_summary(notification_delivery_events)
         if notification_delivery_summary:
             report_summary['notification_delivery_summary'] = notification_delivery_summary

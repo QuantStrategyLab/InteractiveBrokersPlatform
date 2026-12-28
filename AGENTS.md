@@ -4,15 +4,14 @@ Rules for AI assistants and maintainers in `InteractiveBrokersPlatform`. Reusabl
 
 ## What this repository is
 
-Interactive Brokers multi-market execution runtime for US and HK equity
-profiles under dry-run, paper and live controls. Strategy logic lives in
-`UsEquityStrategies` and `HkEquityStrategies`; snapshot artifacts come from the
-matching snapshot pipelines.
+Interactive Brokers execution runtime for US equity profiles under dry-run,
+paper and live controls. Strategy logic lives in `UsEquityStrategies` and
+snapshot artifacts come from `UsEquitySnapshotPipelines`.
 
 ## Stack
 
 Python 3.11, uv with `uv.lock`, pytest, ruff, Docker and Cloud Run. Consumes
-QuantPlatformKit and both strategy packages at pinned revisions.
+QuantPlatformKit and UsEquityStrategies at pinned revisions.
 
 ## Layout
 

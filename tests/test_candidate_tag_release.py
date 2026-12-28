@@ -183,7 +183,7 @@ def test_stale_service_refuses_promotion_and_cleanup_mutation(tmp_path):
     ('russell_top50_leader_rotation', 'configured', 'unit-service', True),
     ('tqqq_growth_income', 'configured', 'unit-service', True),
     ('global_etf_rotation', 'configured', 'unit-service', True),
-    ('russell_top50_leader_rotation', 'hk-verify', 'unit-service', False)])
+    ('russell_top50_leader_rotation', 'unsupported', 'unit-service', False)])
 def test_single_selected_configured_target_gets_lifecycle(profile, workflow, selector, expected):
     assert api().eligible(plan(profile), workflow, selector) is expected
 

@@ -1,6 +1,6 @@
 # InteractiveBrokersPlatform
 
-InteractiveBrokersPlatform is QuantStrategyLab's Interactive Brokers multi-market execution runtime. It runs US and HK equity profiles through IBKR runtime services, under dry-run, paper, and live controls. It is an execution layer, not a strategy research repository: strategy logic comes from `UsEquityStrategies` / `HkEquityStrategies`, and snapshot or validation artifacts come from `UsEquitySnapshotPipelines` / `HkEquitySnapshotPipelines` when a profile requires them.
+InteractiveBrokersPlatform runs US equity profiles through Interactive Brokers under dry-run, paper, and live controls. Strategy logic comes from `UsEquityStrategies`. Profiles that require snapshot or validation artifacts use `UsEquitySnapshotPipelines`.
 
 > Investing involves risk. This project does not provide investment advice and is for education, research, and engineering review only.
 
@@ -10,7 +10,7 @@ This repository provides the `interactive_brokers_platform` package under `src/i
 
 ## Runtime boundary
 
-- Loads only runtime-enabled strategy profiles exposed by the strategy packages.
+- Loads only runtime-enabled strategy profiles exposed by the strategy package.
 - Handles broker/API connectivity, dry-run checks, notifications, and deployment settings.
 - Must keep credentials in GitHub Secrets, cloud secret stores, or the broker-specific secret system, never in Git.
 - Should start with dry-run or paper mode before any live order path is enabled.
@@ -266,10 +266,6 @@ The endpoint is paper-only: the configured IB Gateway mode and the runtime targe
 
 Direct runtime profiles can usually run from market history or portfolio state. Snapshot-backed profiles need a current artifact bundle from the matching snapshot pipeline before this platform should execute them. The platform should not invent strategy eligibility; it should consume the status and artifacts published by the strategy and snapshot repositories.
 
-## HK strategy policy
-
-The pinned HK strategy policy has no selectable profiles. New selection of `hk_global_etf_tactical_rotation` and `hk_low_vol_dividend_quality_snapshot` is rejected, including dry-run switch plans. Historical catalog metadata and adapters remain available while existing US strategy pins and deployment configuration remain active.
-
 ## Account risk facts in runtime reports
 
 When account facts pass the existing physical-account selector check, the report
@@ -334,9 +330,9 @@ required `IBKR_ACCOUNT_FACTS_RUNTIME_REVISION` pin unchanged.
 ## QSL architecture role
 
 - **Layer**: `runtime-platform`.
-- **Responsibility**: Interactive Brokers multi-market execution runtime.
+- **Responsibility**: Interactive Brokers execution runtime for US equities.
 - **Owns**: IBKR connectivity, paper/live controls, account/runtime integration.
-- **Consumes**: UsEquityStrategies, HkEquityStrategies, snapshot artifacts, QuantPlatformKit, QuantRuntimeSettings.
+- **Consumes**: UsEquityStrategies, snapshot artifacts, QuantPlatformKit, QuantRuntimeSettings.
 - **Must not**: own strategy research logic or bypass dry-run checks.
 
 ## Quick start
@@ -349,7 +345,6 @@ uv run --no-sync python scripts/check_qpk_pin_consistency.py
 
 ## Useful docs
 
-- [`docs/hk-equity-runtime.md`](docs/hk-equity-runtime.md)
 - [`docs/ibkr-paper-top50-switch.md`](docs/ibkr-paper-top50-switch.md)
 - [`docs/ibkr-runtime-rollout.md`](docs/ibkr-runtime-rollout.md)
 - [`docs/runtime-target-manifest.md`](docs/runtime-target-manifest.md): public runtime-target manifest contract, add/remove steps, and next-phase workflow wiring boundary

@@ -42,46 +42,6 @@ def _target(
     }
 
 
-def test_due_targets_use_each_strategy_market_calendar() -> None:
-    targets = load_runtime_targets(
-        {
-            "CLOUD_RUN_SERVICE_TARGETS_JSON": json.dumps(
-                {
-                    "targets": [
-                        _target(
-                            service="svc-us",
-                            strategy="us-strategy",
-                            scope="US",
-                            timezone="America/New_York",
-                            calendar="NYSE",
-                        ),
-                        _target(
-                            service="svc-hk",
-                            strategy="hk-strategy",
-                            scope="HK",
-                            timezone="Asia/Hong_Kong",
-                            calendar="XHKG",
-                        ),
-                    ]
-                }
-            )
-        }
-    )
-
-    due, evaluated = filter_due_targets(
-        targets,
-        since=dt.datetime(2026, 7, 3, 0, 0, tzinfo=dt.timezone.utc),
-        now=dt.datetime(2026, 7, 3, 22, 0, tzinfo=dt.timezone.utc),
-        session_dates_loader=lambda calendar, **_kwargs: (
-            {dt.date(2026, 7, 3)} if calendar == "XHKG" else set()
-        ),
-    )
-
-    assert evaluated is True
-    assert [target["strategy_profile"] for target in due] == ["hk-strategy"]
-
-
-
 def test_july_29_us_month_end_target_is_due_at_1545_eastern() -> None:
     raw_target = _target(
         service="svc-us-monthly",
