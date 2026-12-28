@@ -19,7 +19,7 @@ from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_run_lease import REVIEW as REVIEW, PilotStore
 
 
-def require(ok: bool) -> None:
+def require(ok: object) -> None:
     if not ok:
         raise ValueError(REVIEW)
 

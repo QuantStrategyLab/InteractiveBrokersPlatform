@@ -115,7 +115,7 @@ def stable_book(book, values: dict[str, Decimal], stable: bool):
 
 def measure(
     r: PilotRuntime, config: PilotRuntimeConfig, day: date, old: PilotBaseline | None,
-    before_sample: Callable[[], None] | None = None,
+    before_sample: Callable[[], Any] | None = None,
 ) -> Measurement:
     report = r.read_flex()
     ledger, through, sessions = activity_window(report, config, day, old)

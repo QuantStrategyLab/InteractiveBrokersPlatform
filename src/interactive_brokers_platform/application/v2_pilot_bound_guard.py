@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from typing import Any
 from uuid import uuid4
 from decimal import Decimal, Inexact, localcontext
 
@@ -211,6 +212,7 @@ class _BoundGuard(PilotReservationGuard):
         """Carry a fenced interrupted observation into mandatory replay. No grant or release."""
         state, version = self._load()
         marker, = state.pending_observations
+        assert state.history is not None
         h = state.history.copy()
         sample = h.pop("sample", {})
         if sample.get("values"):
@@ -226,6 +228,7 @@ class _BoundGuard(PilotReservationGuard):
         if not self._limits.books:
             return None
         state, version = self._load()
+        assert state.history is not None and self.session._run_lease is not None
         sample = dict(id=uuid4().hex, day=day.isoformat(), at=self._now().isoformat(), lease=self.session._run_lease.run_id,
                       journal=self.session.read_state()["generation"])
         history = state.history.copy()
@@ -243,11 +246,13 @@ class _BoundGuard(PilotReservationGuard):
         def record(values):
             self.trade.hold_lease = True
             current, generation = self._load()
+            assert current.history is not None
             if current.history.get("sample") != sample:
                 raise PilotCapRejected(_REVIEW)
-            raw = dict(sample, values={tag: str(v) for tag, v in values.items()})
+            raw: dict[str, Any] = dict(sample, values={tag: str(v) for tag, v in values.items()})
             current = _confirm_movement(current, raw, self._limits)
-            updated = dict(current.history, sample=raw)
+            assert current.history is not None
+            updated: dict[str, Any] = dict(current.history, sample=raw)
             if not self._save(replace(current, history=updated), generation):
                 raise PilotCapRejected(_REVIEW)
             self.trade.hold_lease = False
@@ -305,7 +310,7 @@ class _BoundGuard(PilotReservationGuard):
 
     def _close_history(self, state, facts, recovery, now):
         if state.history and facts.interval:
-            state = _revised(state, self._limits, *facts.interval[:2], now)
+            state = _revised(state, self._limits, facts.interval[0], facts.interval[1], now)
             state = _replay(state, self._limits, facts.interval, now)
             ledger = facts.interval[1].ledger
             h = dict(state.history, units=ledger.get("units", "1"), income=ledger.get("income", "0"))
@@ -315,6 +320,7 @@ class _BoundGuard(PilotReservationGuard):
 
     def _finish_sample(self, facts):
         state, version = self._load()
+        assert state.history is not None
         h = state.history.copy()
         sample = h.pop("sample")
         if facts.loss.reconciled and sample.get("operation"):

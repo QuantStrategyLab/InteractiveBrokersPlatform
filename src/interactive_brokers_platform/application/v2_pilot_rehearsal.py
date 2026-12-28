@@ -250,6 +250,8 @@ class StrictPilotCycle(Protocol):
     Control reads must use the independent PAPER permission source.
     """
 
+    limits: PilotExecutionLimits
+
     def read_identity(self) -> PaperIdentity: ...
 
     def run(

@@ -84,7 +84,7 @@ def _proof(session, attempts, claim, seq, day=None, closed=None):
     if not match:
         # The prior verified close required an empty reservation book, a
         # terminal journal and full coverage of every system execution.
-        if closed and claim["trade_date"] <= closed < day.isoformat():
+        if closed and day and claim["trade_date"] <= closed < day.isoformat():
             return None
         raise SessionGuardRejected(SMOKE_REVIEW)
     aid, attempt = match

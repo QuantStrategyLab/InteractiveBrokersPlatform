@@ -179,6 +179,7 @@ def _close_evidence(d: PilotDeployment, h) -> dict:
     try:
         saved, _ = load(d.namespace.baseline_state)
         text, _ = GcsPilotCapStateStore(d.namespace.signal_state).load()
+        assert saved is not None and text is not None
         signal = strict_json_loads(text)
         require(saved.registration_sha256 == signal["registration_sha256"] == d.registration_sha256)
         baseline = saved.baseline

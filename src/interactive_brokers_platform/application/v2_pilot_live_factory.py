@@ -181,7 +181,7 @@ class _SettlementCycle:
             before_sample=lambda: self._before_sample(market),
         )
         if self.limits.books and snapshot.risk.loss.reconciled:
-            signal, _ = load_signal(r.namespace.signal_state, r.registration_sha256, self.limits.risk_tier)
+            signal, _ = load_signal(r.namespace.signal_state, r.registration_sha256 or "", self.limits.risk_tier)
             _require(signal.trade_date == self.day, "PILOT_SIGNAL_CHANGED")
             snapshot = sized(snapshot, self.limits, signal.funds)
         if keys is None:

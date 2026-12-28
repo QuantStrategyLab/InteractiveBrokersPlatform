@@ -83,7 +83,7 @@ class PilotSnapshot:
         return replace(self, risk=replace(self.risk, account=account, exposure=exposure))
 
 
-def _require(ok: bool) -> None:
+def _require(ok: object) -> None:
     if not ok:
         raise ValueError("PILOT_FACTS_INCOMPLETE")
 
@@ -105,7 +105,7 @@ def _check_observation(row: Any, now: datetime) -> None:
 
 
 def _account_values(
-    ib: Any, account: str, now: datetime, before_sample: Callable[[], None] | None, automatic=False, outside=False, bridge=None,
+    ib: Any, account: str, now: datetime, before_sample: Callable[[], Any] | None, automatic=False, outside=False, bridge=None,
 ) -> tuple[dict[str, Decimal], bool]:
     # Observe the very same bounded account download as the native cash check.
     # ib_insync AccountValue has no timestamp. Never synthesize simultaneity
@@ -370,7 +370,7 @@ def _confirm_book(read_book: Any, book: Any) -> tuple[Any, bool]:
 def _read_account(
     ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline | None, now: datetime,
     quotes: Mapping[str, PilotQuote], order_keys: OrderKeys, day_start: datetime,
-    include_overnight: bool = False, before_sample: Callable[[], None] | None = None,
+    include_overnight: bool = False, before_sample: Callable[[], Any] | None = None,
 ) -> tuple[Any, dict[str, Decimal], bool]:
     def read_book():
         # Freeze each response before the next request can update live IB objects.
@@ -497,7 +497,7 @@ def collect_pilot_facts(
     flex_report: FlexReport,
     quotes: Mapping[str, PilotQuote],
     order_keys: OrderKeys,
-    before_sample: Callable[[], None] | None = None,
+    before_sample: Callable[[], Any] | None = None,
 ) -> PilotSnapshot:
     """Read one account cycle. Advance cash and positions only after reconciliation.
 
