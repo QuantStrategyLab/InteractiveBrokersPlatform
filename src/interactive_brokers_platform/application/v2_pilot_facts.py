@@ -158,6 +158,23 @@ def _skip_currency(row, account, automatic, values, now):
     return False
 
 
+def _merge(values, row, automatic) -> bool:
+    try:
+        amount = _number(row.value)
+    except (ArithmeticError, ValueError):
+        if row.tag not in _LOSS_TAGS:
+            raise
+        # Either subscription can supply the valid value before the refresh ends.
+        return True
+    if values.setdefault(row.tag, amount) == amount:
+        return True
+    _require(row.tag == "NetLiquidation" or automatic and row.tag in _LOSS_TAGS)
+    # Keep the largest observable loss for QPK even on a disputed refresh.
+    # A disputed result is unknown: the equity of the same sample is settled later.
+    values[row.tag] = min(values[row.tag], amount) if row.tag == "NetLiquidation" else _MISSING
+    return False
+
+
 def _usd_values(rows, account, now, automatic):
     values = {}
     nav_consistent = True
@@ -166,20 +183,7 @@ def _usd_values(rows, account, now, automatic):
             continue
         _require(row.account == account and row.currency == "USD" and not row.modelCode)
         _check_observation(row, now)
-        try:
-            amount = _number(row.value)
-        except (ArithmeticError, ValueError):
-            if row.tag not in _LOSS_TAGS:
-                raise
-            # Either subscription can supply the valid value before the refresh ends.
-            continue
-        if row.tag in values and values[row.tag] != amount:
-            _require(row.tag == "NetLiquidation" or automatic and row.tag in _LOSS_TAGS)
-            # Keep the largest observable loss for QPK even on a disputed refresh.
-            # A disputed result is unknown: the equity of the same sample is settled later.
-            nav_consistent = False
-            amount = min(values[row.tag], amount) if row.tag == "NetLiquidation" else _MISSING
-        values[row.tag] = amount
+        nav_consistent &= _merge(values, row, automatic)
     if "NetLiquidationByCurrency" in values:
         values["NetLiquidation"] = values.pop("NetLiquidationByCurrency")
     if "CashBalance" in values:

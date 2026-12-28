@@ -214,6 +214,14 @@ def _final_quotes(cycle, now, read_quote):
     return quotes
 
 
+def _exclude_outside(cycle, quotes):
+    if cycle.limits.books and cycle.current.outside:
+        exposure = cycle.current.risk.exposure
+        assets = sum(qty * quotes[s].bid for s, qty in exposure.holdings.items())
+        limit = max(Decimal(0), assets + cycle.current.cash_usd - cycle.current.held_cash)
+        cycle.current = replace(cycle.current, sizing_nav=min(cycle.current.sizing_nav, limit))
+
+
 def _authorize_place(cycle: _PilotCycle, order: OrderIntent, *, retry=False) -> None:
     """A new unit peak requires a write, then a fresh admission pass."""
     r, facts, checks = cycle.r, cycle.current.risk, cycle.trade.checks
@@ -263,11 +271,7 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent, *, retry=False) -> 
             return _authorize_place(cycle, order, retry=True)
     if cycle.limits.books or cycle.limits.trend:
         _final_risk(cycle, state, order)
-    if cycle.limits.books and cycle.current.outside:
-        exposure = cycle.current.risk.exposure
-        assets = sum(qty * quotes[s].bid for s, qty in exposure.holdings.items())
-        limit = max(Decimal(0), assets + cycle.current.cash_usd - cycle.current.held_cash)
-        cycle.current = replace(cycle.current, sizing_nav=min(cycle.current.sizing_nav, limit))
+    _exclude_outside(cycle, quotes)
     _check_exposure(cycle, order, state, cycle.current.risk.exposure, now, bound=True)
     cycle.planning.confirm(order, state)
     cycle.market = replace(cycle.market, quotes=quotes)

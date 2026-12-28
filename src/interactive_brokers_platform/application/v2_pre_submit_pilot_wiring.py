@@ -125,3 +125,9 @@ def _validate_pilot_live_wiring(
         raise ValueError("PILOT_BINDING_BROKER_MUST_BE_IBKR")
     if wiring.delegate_account_id != config.account_id:
         raise ValueError("PILOT_DELEGATE_ACCOUNT_MUST_MATCH_CONFIG")
+
+
+def scheduled_growth(port, decision) -> bool:
+    """A two-step pilot inside its loss budget keeps buying while new money waits."""
+    limits = getattr(getattr(port, "_guard", None), "_limits", None)
+    return bool(getattr(limits, "books", None) and decision.within_budget)

@@ -39,7 +39,7 @@ from quant_platform_kit.risk.pilot_live_cap import PilotCapBinding
 
 from .v2_pre_submit_pilot_wiring import (
     PilotLiveGuardWiring,
-    StrictPilotWiring,
+    StrictPilotWiring, scheduled_growth,
     _PostCapFreshnessPort,
     _validate_pilot_live_wiring,
     build_pilot_cap_state_store,
@@ -490,7 +490,6 @@ class V2PreSubmitGuardedExecutionPort:
         self._active_context = local()
 
         self._inner_port: ExecutionPort
-        self._strict_pilot = strict_pilot
         if strict_pilot is not None:
             from quant_platform_kit.common.pilot_cap_guarded_execution_port import StrictPilotCapGuardedExecutionPort
             if pilot_wiring is not None:
@@ -939,9 +938,7 @@ class V2PreSubmitGuardedExecutionPort:
         ):
             return ("OD12_NO_NEW_RISK",)
         if decision.action is RiskAction.PAUSE_NEW_MONEY or not decision.new_money_to_risk:
-            if self._strict_pilot and self._strict_pilot.guard._limits.books and decision.within_budget:
-                return ()
-            if context.symbol in self._defensive_symbols:
+            if context.symbol in self._defensive_symbols or scheduled_growth(self._inner_port, decision):
                 return ()
             return ("OD12_PAUSE_NEW_MONEY",)
         return ()
