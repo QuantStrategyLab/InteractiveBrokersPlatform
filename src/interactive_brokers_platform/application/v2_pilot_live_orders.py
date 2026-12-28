@@ -14,7 +14,7 @@ from ib_insync import Stock
 from quant_platform_kit.common.execution_state import AccountSubmissionError
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
-from quant_platform_kit.common.pilot_reservations import PilotRiskState
+from quant_platform_kit.common.pilot_reservations import PilotRiskState, blocking
 from quant_platform_kit.common.runtime_control_client import DEFAULT_TIMEOUT_SECONDS, PilotControlRejected
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardedExecutionPort, SessionGuardRejected
 from quant_platform_kit.ibkr.execution import submit_order_intent
@@ -26,12 +26,15 @@ from quant_platform_kit.risk.pilot_execution_limits import (
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from .broker_reconciliation import load_read_only_open_trades
 from .order_settlement import track_submission
 from .v2_pilot_children import CANCEL_OUTCOME
 from .v2_pilot_automatic import _cash_sales
-from .v2_pilot_facts import _number, _shares
+from .v2_pilot_facts import _number, _positions, _shares
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity
 from .v2_pilot_market import PLACEMENT_CLOSED
+from .v2_pilot_plan import child_cap
+from .v2_pilot_settlement import _lock_reasons
 from .v2_pilot_pricing import limit_price
 from .v2_pilot_quotes import check_contract, contract_pin, qualify_pinned
 from .v2_pilot_runtime import _require
@@ -113,7 +116,7 @@ def _check_exposure(
 
 def _sale_quantity(cycle, order, state, remaining):
     _require(order.side == "sell" and order.quantity <= remaining, "NOT_A_REDUCTION")
-    if not state.history["ended"] and cycle.current.cash_usd < 0:
+    if state.history and not state.history["ended"] and cycle.current.cash_usd < 0:
         remaining = min(remaining, _cash_sales(cycle.current, cycle.limits).get(order.symbol, Decimal(0)))
     return remaining
 
@@ -141,7 +144,7 @@ def _check_quantity(
     if smoke is None:
         if not bound and cycle.child.seq == 1:
             cycle.child = replace(cycle.child, remaining=int(remaining))
-        size = cycle.child.size(order, remaining, quote, cycle.limits.max_order_notional_usd)
+        size = cycle.child.size(order, remaining, quote, child_cap(cycle.current.risk.exposure, cycle.limits))
         _require(order.quantity == size, "PILOT_TARGET_MISMATCH")
         return
     # QPK deep-copies the selected intent before dispatch. A metadata flag alone grants no exception.
@@ -173,21 +176,65 @@ def final_check(cycle: _PilotCycle, order: OrderIntent) -> None:
     cycle.risk.require_bound(reservation_id=cycle.risk.reservation_id, grant=cycle.risk.grant, facts=facts)
 
 
-def _authorize_place(cycle: _PilotCycle, order: OrderIntent) -> None:
-    """Only reads and local checks follow the final reservation write."""
+def _final_book(cycle, order):
+    ib = cycle.r.ib
+    _require(not load_read_only_open_trades(ib), _OPEN)
+    timeout, errors = ib.RequestTimeout, ib.RaiseRequestErrors
+    try:
+        ib.RequestTimeout, ib.RaiseRequestErrors = min(timeout or 10, 10), True
+        positions = _positions(ib.reqPositions(), cycle.config, cycle.r.now())
+    finally:
+        ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
+    held = {s: q for s, (q, _) in positions.items() if s in cycle.limits.allowed_symbols}
+    _require(held == cycle.current.risk.exposure.holdings, "PILOT_TARGET_MISMATCH")
+    if order.side == "sell":
+        _require(order.quantity <= held.get(order.symbol, 0), "NOT_A_REDUCTION")
+    try:
+        return {s: cycle.read_quote(s) for s in sorted(cycle.limits.allowed_symbols)}
+    except PilotLimitError as exc:
+        raise SessionGuardRejected(exc.code) from exc
+
+
+def _final_risk(cycle, state, order):
+    _require(cycle.risk.active_limits(state) == cycle.limits, "PILOT_APPROVAL_INVALID")
+    if reasons := blocking(_lock_reasons(state), order.side == "sell"):
+        raise PilotCapRejected(*reasons)
+    cycle.risk._action(state, order)
+
+
+def _final_quotes(cycle, now, read_quote):
+    recheck = cycle.market.recheck_quotes
+    if recheck is None:
+        raise SessionGuardRejected("PILOT_CLOCK_INVALID")
+    try:
+        quotes = recheck(now, read_quote)
+    except PilotLimitError as exc:
+        raise SessionGuardRejected(exc.code) from exc
+    cycle.current = cycle.current.with_quotes(quotes)
+    return quotes
+
+
+def _authorize_place(cycle: _PilotCycle, order: OrderIntent, *, retry=False) -> None:
+    """A new unit peak requires a write, then a fresh admission pass."""
     r, facts, checks = cycle.r, cycle.current.risk, cycle.trade.checks
     state = check_order(cycle, order, bound=True)
+    cycle.planning.prepare_final(state)
     scaling = cycle.read_scaling()
     _require(isinstance(scaling, CapitalScalingDecision) and (not scaling.state.hold or order.side == "sell" and cycle.limits.books)
              and scaling.lambda_eff == cycle.scaling.lambda_eff and scaling.action == cycle.scaling.action
              and scaling.new_money_to_risk == cycle.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
     cycle.fuse = cycle.read_fuse()
+    read_quote = cycle.read_quote
 
     def require_open_and_authorized() -> None:
-        if r.control_env is None:
+        nonlocal read_quote
+        opt_in = cycle.limits.books or cycle.limits.trend
+        if opt_in or r.control_env is None:
             cycle.session_port.require_open_now()
             cycle.risk.session.require_writer_authority()
             cycle.permit = cycle.control()
+            if opt_in:
+                read_quote = _final_book(cycle, order).__getitem__
             return
         try:
             cycle.risk.session.require_writer_authority()
@@ -201,8 +248,6 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent) -> None:
     _require(abs(now - cycle.permit.as_of) <= timedelta(seconds=DEFAULT_TIMEOUT_SECONDS),
              "PILOT_CONTROL_UNAVAILABLE")
     _require(permits(cycle.limits, now, reduction=order.side == "sell"))
-    if cycle.limits.books:
-        _require(cycle.risk.active_limits(cycle.risk.read_state()) == cycle.limits, "PILOT_APPROVAL_INVALID")
     age = (now - facts.account.observed_at).total_seconds()
     fresh = 0 <= age <= cycle.limits.max_facts_age_seconds
     checks.facts_age_seconds = check(age, cycle.limits.max_facts_age_seconds, fresh)
@@ -211,14 +256,14 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent) -> None:
         check_contract(cycle.contract, order.symbol, cycle.pin)
     except PilotLimitError:
         raise SessionGuardRejected("PILOT_CONTRACT_INVALID") from None
-    recheck = cycle.market.recheck_quotes
-    if recheck is None:
-        raise SessionGuardRejected("PILOT_CLOCK_INVALID")
-    try:
-        quotes = recheck(now, cycle.read_quote)
-    except PilotLimitError as exc:
-        raise SessionGuardRejected(exc.code) from exc
-    cycle.current = cycle.current.with_quotes(quotes)
+    quotes = _final_quotes(cycle, now, read_quote)
+    if cycle.limits.trend:
+        marked = replace(facts, exposure=replace(facts.exposure, quotes=quotes, observed_at=now))
+        if cycle.risk.sync_trend(state, marked):
+            _require(not retry, "PILOT_QUOTE_CHANGED")
+            return _authorize_place(cycle, order, retry=True)
+    if cycle.limits.books or cycle.limits.trend:
+        _final_risk(cycle, state, order)
     if cycle.limits.books and cycle.current.outside:
         exposure = cycle.current.risk.exposure
         assets = sum(qty * quotes[s].bid for s, qty in exposure.holdings.items())

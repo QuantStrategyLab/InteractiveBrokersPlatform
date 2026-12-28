@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import date, datetime
+from itertools import count
 
 from quant_platform_kit.common._pilot_observation_marker import not_submitted
 from quant_platform_kit.common.models import OrderIntent
@@ -30,15 +31,26 @@ def _digest(session, claim, seq):
     return session._order(order)[0]
 
 
+def _sequence(session, item, history, attempts):
+    if not history:
+        return len(attempts) if len(attempts) <= MAX_SMOKE_ATTEMPTS else None
+    store = replace(session.store, namespace="smoke")
+    for seq in count(1):
+        marker = store.read_marker(smoke_key(session.account_root, seq))
+        if not marker:
+            return None
+        if marker["metadata"]["intent_id"] == item.intent_id:
+            return seq
+
+
 def working_smoke(session: PilotSession, key: str, item, history=None) -> bool:
     """Before the first fill there is exactly one journal attempt per numbered smoke claim."""
     order = item.order
     if order.side != "buy" or order.quantity != 1:
         return False
     attempts = session.read_state()["attempts"]
-    seq = len(attempts) - (history or {}).get("sales", 0)
-    ceiling = len(attempts) if history else MAX_SMOKE_ATTEMPTS
-    if not 1 <= seq <= ceiling:
+    seq = _sequence(session, item, history, attempts)
+    if not seq:
         return False
     daily = session.store.read_marker(smoke_key(f"{key}/smoke", seq))
     if daily is None:
@@ -66,10 +78,14 @@ def _requested_cancel(session, aid, attempt, claim):
     return request in (expected, {**expected, "end_of_day": True})
 
 
-def _proof(session, attempts, claim, seq, day=None):
+def _proof(session, attempts, claim, seq, day=None, closed=None):
     digest = _digest(session, claim, seq)
     match = matching_attempt(session, attempts, claim["intent_id"], digest, 1)
     if not match:
+        # The prior verified close required an empty reservation book, a
+        # terminal journal and full coverage of every system execution.
+        if closed and claim["trade_date"] <= closed < day.isoformat():
+            return None
         raise SessionGuardRejected(SMOKE_REVIEW)
     aid, attempt = match
     if complete_fill(session, aid, attempt, claim["intent_id"], digest, 1):
@@ -84,20 +100,29 @@ def _proof(session, attempts, claim, seq, day=None):
     return False
 
 
-def smoke_pending(session: PilotSession, day: date | None = None, sales=0) -> int | None:
+def buy_smoke(guard, day, plan):
+    if plan.orders and plan.orders[0].side == "buy":
+        h = guard.read_state().history
+        return smoke_pending(guard.session, day, h.get("sales", 0), h.get("previous_session"))
+    return None
+
+
+def smoke_pending(session: PilotSession, day: date | None = None, sales=0, closed=None) -> int | None:
     """Retry only after proven non-submission or a requested zero-fill cancellation."""
     store = replace(session.store, namespace="smoke")
     try:
         attempts = session.read_state()["attempts"]
-        ceiling = len(attempts) - sales + 1 if day else MAX_SMOKE_ATTEMPTS
-        for seq in range(1, ceiling + 1):
+        matched = 0
+        for seq in count(1) if day else range(1, MAX_SMOKE_ATTEMPTS + 1):
             marker = store.read_marker(smoke_key(session.account_root, seq))
             if marker is None:
                 # No unexplained history is allowed before the first proven smoke fill.
-                if len(attempts) - sales == seq - 1:
+                if len(attempts) - sales == matched:
                     return seq
                 break
-            if _proof(session, attempts, marker["metadata"], seq, day):
+            proof = _proof(session, attempts, marker["metadata"], seq, day, closed)
+            matched += int(proof is not None)
+            if proof:
                 return None
     except Exception as exc:
         raise SessionGuardRejected(SMOKE_REVIEW) from exc

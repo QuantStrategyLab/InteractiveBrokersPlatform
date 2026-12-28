@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING
 
@@ -91,6 +92,11 @@ class PilotPlanning:
             if child is not None:
                 return order, child
         return None
+
+    def prepare_final(self, state):
+        provider = getattr(self.planner, "__self__", None)
+        if isinstance(provider, PilotSignals) and (self.cycle.limits.books or self.cycle.limits.trend):
+            self.planner = replace(provider, verified=(state, provider._load())).plan
 
     def confirm(self, order: OrderIntent, state: PilotRiskState) -> None:
         c = self.cycle

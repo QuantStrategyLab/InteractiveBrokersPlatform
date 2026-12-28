@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from functools import cached_property
 
+from quant_platform_kit.common._pilot_schedule import sleeve
 from quant_platform_kit.risk import V2PolicySpec, load_v2_policy
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError
@@ -104,6 +105,7 @@ class PilotSignals:
     _bound: _Checkpoint | None = None
     trend_off: bool = False
     guard: _BoundGuard | None = None
+    verified: tuple | None = None
 
     def bind(self, signal_date: date, guard: _BoundGuard) -> PilotSignals:
         """Pin the first execution session before any opportunity can be claimed."""
@@ -158,8 +160,13 @@ class PilotSignals:
         except (ValueError, TypeError, ArithmeticError):
             return V2Weights({}, {}, False, ("V2_SIGNAL_EVALUATION_FAILED",))
 
+    def _book(self, state, proof, version):
+        if self.verified:
+            raise PilotLimitError("PILOT_SIGNAL_CHANGED")
+        save_signal(self.uri, replace(state, book=proof), self.registration_sha256, version, self.guard)
+
     def _scheduled(self, day, snapshot, limits, scaling, lookup):
-        risk = self.guard.read_state()
+        risk, (current, version) = self.verified or (self.guard.read_state(), self._load())
         state = self._read()
         if self.guard.active_limits(risk) != limits or state.trade_date != risk.trade_date:
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
@@ -175,13 +182,12 @@ class PilotSignals:
         simple = build_v2_simplified_target_weights(spec=self._bound.spec, regime_risk_on=state.regime_risk_on,
                                                    lambda_eff=scaling.lambda_eff)
         off = self.trend_off or risk.history.get("trend_ended", False)
-        current, version = self._load()
         if replace(current, book=state.book) != state:
             raise PilotLimitError("PILOT_SIGNAL_CHANGED")
         targets, eligible, proof = select_book(inputs.full_target_weights, simple, snapshot, limits, off, current.book)
         if current.book is None:
-            save_signal(self.uri, replace(current, book=proof), self.registration_sha256, version, self.guard)
-        eligible = eligible and not (risk.daily_latched_at or risk.max_loss_latched_at)
+            self._book(current, proof, version)
+        eligible = eligible and not any((risk.daily_latched_at, risk.max_loss_latched_at))
         return monthly(snapshot, limits, scaling, targets, eligible, lookup)
 
     def plan(
@@ -192,5 +198,11 @@ class PilotSignals:
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
         if limits.books:
             return self._scheduled(signal_date, snapshot, limits, scaling, lookup)
-        planner = build_pilot_planner(self.read_weights, trend_off=self.trend_off)
+        off = self.trend_off
+        if limits.trend and self.guard:
+            risk = self.verified[0] if self.verified else self.guard.read_state()
+            off = off or sleeve(risk).get("trend_ended", False)
+            if off and snapshot.risk.exposure.holdings.get("DBMF"):
+                return mandatory(snapshot, limits, dict(ended=False, trend_ended=True), lookup)
+        planner = build_pilot_planner(self.read_weights, trend_off=off)
         return planner(signal_date, snapshot, limits, scaling, lookup)

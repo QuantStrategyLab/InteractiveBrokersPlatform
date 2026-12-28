@@ -105,7 +105,7 @@ def _check_observation(row: Any, now: datetime) -> None:
 
 
 def _account_values(
-    ib: Any, account: str, now: datetime, before_sample: Callable[[], None] | None, automatic=False, outside=False,
+    ib: Any, account: str, now: datetime, before_sample: Callable[[], None] | None, automatic=False, outside=False, bridge=None,
 ) -> tuple[dict[str, Decimal], bool]:
     # Observe the very same bounded account download as the native cash check.
     # ib_insync AccountValue has no timestamp. Never synthesize simultaneity
@@ -122,9 +122,19 @@ def _account_values(
     finally:
         ib.accountValueEvent.disconnect(observe)
     values, consistent = _usd_values(rows, account, now, automatic)
-    if automatic and record:
-        record(dict(values, outside=Decimal(1)) if outside else values)
+    if automatic:
+        if bridge:
+            prior, executions = bridge
+            traded = sum(f.net_cash for f in _interval_fills(executions, prior))
+            values["movement"] = values["TotalCashValue"] - prior.cash_usd - traded
+            values["result"] = (values["RealizedPnL"] + prior.realized_offset_usd
+                                + values["UnrealizedPnL"] - prior.initial_unrealized_usd)
+        if record:
+            confirmed = record(dict(values, outside=Decimal(1)) if outside else values)
+            if confirmed:
+                values["confirmed"] = confirmed
     _require(settled is not None and (automatic or settled >= 0))
+    _require(values["SettledCash"].is_finite() and values["TotalCashValue"].is_finite())
     return values, consistent
 
 
@@ -173,8 +183,9 @@ def _usd_values(rows, account, now, automatic):
         values["NetLiquidation"] = values.pop("NetLiquidationByCurrency")
     if "CashBalance" in values:
         values["TotalCashValue"] = values.pop("CashBalance")
-    _require("TotalCashValue" in values and "SettledCash" in values and (automatic or values["SettledCash"] >= 0))
-    for tag in _LOSS_TAGS:
+    if not automatic:
+        _require("TotalCashValue" in values and "SettledCash" in values and values["SettledCash"] >= 0)
+    for tag in _TAGS:
         values.setdefault(tag, _MISSING)
     return values, nav_consistent
 
@@ -376,6 +387,7 @@ def _read_account(
         outside = bool(book[0].keys() - config.limits.allowed_symbols)
         values, nav_consistent = _account_values(
             ib, config.account_id, now, before_sample, bool(config.limits.books), outside,
+            (baseline, book[2]) if baseline and not include_overnight else None,
         )
         book, stable = _confirm_book(read_book, book)
     finally:
@@ -457,6 +469,20 @@ def _build_risk(
     return PilotRiskFacts(account_facts, exposure, loss, fills, baseline.observed_at)
 
 
+def _consistent(values, limits, flow, explained):
+    delta = values["NetLiquidation"] - limits.initial_nav_usd - flow
+    result = values.get("result", _MISSING)
+    if explained and delta.is_finite() and result.is_finite() and abs(delta - result) <= limits.pnl_tolerance_usd:
+        return True
+    # A lagging cash or NAV update must not trip either latch. Only a
+    # separately corroborated investment result survives an unbooked flow.
+    values["NetLiquidation"] = _MISSING
+    residual = delta - result - values.get("movement", _MISSING)
+    if not residual.is_finite() or abs(residual) > limits.pnl_tolerance_usd:
+        values["UnrealizedPnL"] = _MISSING
+    return False
+
+
 def collect_pilot_facts(
     *,
     ib: Any,
@@ -485,8 +511,9 @@ def collect_pilot_facts(
 
     cash, settled = values["TotalCashValue"], values["SettledCash"]
     shares = {symbol: int(qty) for symbol, (qty, _) in positions.items()}
+    confirmed = values.get("confirmed", _ZERO)
     events = reconcile_cash_events(
-        cash - _number(baseline.cash_usd),
+        cash - _number(baseline.cash_usd) - confirmed,
         previous_at=baseline.observed_at, current_at=now.astimezone(baseline.observed_at.tzinfo),
         previous_positions=baseline.positions, current_positions=shares, fills=interval_fills,
         account_id=account, report=flex_report, funds=baseline.ledger and baseline.ledger["entries"],
@@ -505,9 +532,10 @@ def collect_pilot_facts(
     holdings, capital = _holdings_capital(shares, positions, quotes)
     costs = {s: positions[s][1] for s in holdings}
     sellable, buys = _sellable_buys(orders, fills, holdings)
-    if limits.books and not events.explained:
-        # Until the statement explains the cash delta, only independent P&L is usable.
-        values["NetLiquidation"] = _MISSING
+    if limits.books:
+        day_flow += confirmed
+        pilot_flow += confirmed
+        nav_consistent = _consistent(values, limits, pilot_flow, events.explained) and nav_consistent
     risk = _build_risk(
         config, baseline, now, quotes, values, (clean, nav_consistent, events.explained),
         (day_flow, pilot_flow), (fills, working, holdings, capital, buys, sellable),

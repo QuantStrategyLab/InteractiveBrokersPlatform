@@ -120,7 +120,8 @@ def _step(
                     day_net_flow_usd=Decimal(0), pilot_net_flow_usd=candidate.flow,
                     realized_pnl_since_start=candidate.realized_offset_usd,
                     unrealized_pnl_since_start=unrealized),
-            (), old.observed_at, interval=(old, candidate), covered_until=min(m.now, m.sessions[candidate.trade_date][1]),
+            (), old.observed_at, interval=(old, candidate, facts.loss.nav_usd, facts.loss.pilot_net_flow_usd),
+            covered_until=min(m.now, m.sessions[candidate.trade_date][1]),
         )
         _recover_day(r, guard, m, stage, close)
     _confirmed(guard, stage, resuming=resuming)
@@ -190,6 +191,23 @@ def _closing_pages(m, old, config):
     return pages
 
 
+def _confirmed_flow(m, state, old, limits):
+    h = state.history
+    if h.get("confirmed"):
+        return Decimal(h["confirmed"])
+    prior = h.get("disputed", [])
+    if not prior or prior[-1]["day"] != m.now.date().isoformat():
+        return None
+    sample = prior[-1]
+    if sample.get("at") == h["sample"]["at"]:
+        return None
+    tags = ("TotalCashValue", "NetLiquidation", "UnrealizedPnL", "RealizedPnL")
+    if all(Decimal(sample["values"][k]) == m.values[k] for k in tags):
+        pnl = old.realized_offset_usd + m.values["UnrealizedPnL"] - old.initial_unrealized_usd
+        return m.values["NetLiquidation"] - limits.initial_nav_usd - old.flow - pnl
+    return None
+
+
 def _roll(
     r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard, day: date,
     saved: BaselineState, version: int, *, measurement: Measurement | None = None,
@@ -199,6 +217,8 @@ def _roll(
     if not pending:
         journal = roll_journal(guard)
     m = measurement or measure_roll(r, config, guard, day, old)
+    if old.ledger:
+        m = replace(m, confirmed=_confirmed_flow(m, guard.read_state(), old, config.limits))
     pages = _closing_pages(m, old, config)
     facts = m.facts(config, pages[-1][1])
     if pending:

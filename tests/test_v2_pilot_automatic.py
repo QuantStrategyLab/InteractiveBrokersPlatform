@@ -22,6 +22,7 @@ from tests.pilot_live_support import initial_signal
 from tests.test_v2_pilot_config import CAP, LIMITS, NOW, SPEC, config
 from tests.test_v2_pilot_facts import ACCOUNT, DAY, PRIOR, FakeIB, collect, make_guard, report
 from tests.test_v2_pilot_trend import _book, _document
+from tests.test_v2_pilot_initial_build import prices as prices  # noqa: F401
 
 
 def _approval(start=NOW, replaces=None):
@@ -58,7 +59,9 @@ def test_native_overlap_reversal_and_incomplete_windows():
     assert proof["flow"] == "0" and len(proof["entries"]) == 2
     next_day = DAY + timedelta(days=1)
     old = replace(old, ledger=proof, flex_through=DAY, trade_date=next_day)
-    for bad in (_statement(DAY, next_day, dep), _statement(DAY, next_day, dep + _fund(DAY, "a", 10)),
+    assert booked(_statement(DAY, next_day, dep), old, next_day)["flow"] == "20"
+    assert booked(_statement(DAY, next_day, _fund(DAY, "a", 15)), old, next_day)["flow"] == "15"
+    for bad in (_statement(DAY, next_day, dep + _fund(DAY, "a", 10)),
                 _statement(next_day + timedelta(days=1), next_day + timedelta(days=1), "")):
         with pytest.raises(ValueError):
             booked(bad, old, next_day)
@@ -361,3 +364,163 @@ def test_deployment_image_changes_writer_binding(monkeypatch):
     before = writer(load(), limits)
     env[PREFIX + "IMAGE_SHA256"] = "b" * 64
     assert writer(load(), limits)["release"] != before["release"]
+
+
+def test_two_independent_readings_settle_credit_without_spending_it(monkeypatch, prices):
+    from tests.test_v2_pilot_trend import _pilot, _run, _tick
+    from quant_platform_kit.common.pilot_reservations import _parse
+    from tests.pilot_live_support import GcsPilotCapStateStore
+
+    p = _pilot(monkeypatch, prices, automatic=True)
+    _tick(p, 60)
+    for tag in ("NetLiquidation", "SettledCash", "TotalCashValue"):
+        p.ib.values[tag].value = "2100"
+    assert _run(p).status == "blocked" and not p.ib.writes
+    _tick(p, 60)
+    result = _run(p)
+    h = _parse(GcsPilotCapStateStore(p.ns.capital_state).load()[0]).history
+    assert "disputed" not in h and D(h["confirmed"]) == 100
+    assert result.evidence.submitted, result.reasons
+
+
+def test_orphan_smoke_claim_needs_close_before_next_number(monkeypatch, prices):
+    from tests.test_v2_pilot_trend import _pilot, _run, _tick, _roll
+    from interactive_brokers_platform.application import v2_pilot_live_factory as factory
+    from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
+
+    p = _pilot(monkeypatch, prices, automatic=True)
+    _tick(p, 60)
+    create = factory.claim_smoke
+
+    def crash(*args):
+        create(*args)
+        raise SessionGuardRejected("PILOT_SMOKE_REVIEW")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(factory, "claim_smoke", crash)
+        assert _run(p).status == "blocked" and not p.ib.writes
+    _tick(p, 60)
+    _run(p)
+    assert not p.ib.writes
+    _roll(p, NOW.replace(year=2027, month=1, day=4), pnl=0)
+    _tick(p, 60)
+    receipt = _run(p)
+    assert receipt.evidence.smoke and len(p.ib.writes) == 1, receipt.reasons
+
+
+def test_delayed_observation_still_ends_before_next_month(monkeypatch, prices):
+    from tests.test_v2_pilot_trend import _pilot, _run, _tick, _roll
+    from interactive_brokers_platform.application import v2_pilot_live_factory as factory
+    from quant_platform_kit.common.pilot_reservations import _parse
+    from tests.pilot_live_support import GcsPilotCapStateStore
+
+    p = _pilot(monkeypatch, prices, automatic=True)
+    _tick(p, 60)
+    p.ib.values["NetLiquidation"].value = "1900"
+    p.ib.values["UnrealizedPnL"].value = "-100"
+    load = factory.load_signal
+
+    def slow(*args):
+        p.ib.now += timedelta(seconds=31)
+        return load(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(factory, "load_signal", slow)
+        assert _run(p).status == "blocked"
+    p.ib.values["NetLiquidation"].value = "2000"
+    p.ib.values["UnrealizedPnL"].value = "0"
+    _roll(p, NOW.replace(year=2027, month=1, day=4), pnl=0)
+    assert _parse(GcsPilotCapStateStore(p.ns.capital_state).load()[0]).history["ended"]
+    _tick(p, 60)
+    _run(p)
+    assert not p.ib.writes
+
+
+def _window(old, rows, cash, nav, *, fx="", gap=0):
+    from interactive_brokers_platform.application.v2_pilot_flows import candidates
+
+    _, limits = _approval()
+    through = old.trade_date + timedelta(days=gap)
+    statement = _statement(old.trade_date, through, rows)
+    equity = (f'<EquitySummaryInBase><EquitySummaryByReportDateInBase reportDate="{through:%Y%m%d}" '
+              f'total="{nav}"/></EquitySummaryInBase>')
+    statement.append(fromstring(equity))
+    if fx:
+        statement.append(fromstring(fx))
+    ledger = dict(external_flow_facts=dict(status="available"), executions=dict(status="available", records=[]))
+    sessions = {old.trade_date + timedelta(days=i): (old.observed_at + timedelta(days=i),
+                old.observed_at + timedelta(days=i, hours=5)) for i in range(gap + 2)}
+    measurement = SimpleNamespace(ledger=ledger, report=report(), sessions=sessions, through=through,
+                                  confirmed=None, now=old.observed_at + timedelta(days=gap + 1))
+    return candidates(measurement, statement, old, limits, {through: D(nav)}, {}, D(0), D(cash), None)
+
+
+def test_opening_credit_gap_and_conversion_without_usd_row():
+    old = replace(PRIOR, ledger=dict(flow="0", entries={}))
+    captured, = _window(old, _fund(DAY, "opening", 100), 1000, 1000)
+    assert captured.flow == 0 and captured.ledger["captured"] == ["opening"]
+    gap = _window(captured, "", 1000, 990, gap=2)
+    assert len(gap) == 3 and gap[-1].day_start_nav_usd == 990
+    fx = (f'<CashReport><CashReportCurrency accountId="{ACCOUNT}" currency="EUR" '
+          'startingCash="50" endingCash="10"/></CashReport>')
+    converted, = _window(gap[-1], "", 1043, 1033, fx=fx)
+    assert converted.flow == 43 and converted.realized_offset_usd == -10
+
+
+def test_revised_entry_replays_closes_without_reset(tmp_path):
+    from interactive_brokers_platform.application.v2_pilot_bound_guard import _revised
+    from interactive_brokers_platform.application.v2_pilot_flows import _closes
+
+    raw, limits = _approval()
+    guard = make_guard(tmp_path, lambda: NOW)
+    guard._limits, guard._load_record = limits, lambda: raw
+    guard.initialize(approval_id=limits.approval_id, facts=collect(FakeIB()).risk)
+    old = replace(PRIOR, ledger=dict(flow="0", entries={}))
+    prior, = _window(old, _fund(DAY, "credit", 50), 1050, 1060)
+    for value in (20, 0):
+        row = _fund(DAY, "credit", value) if value else ""
+        ledger = booked(_statement(DAY, prior.trade_date, row), prior, prior.trade_date)
+        _closes(ledger, prior, prior.trade_date, 1010 + value, [])
+        candidate = replace(prior, ledger=ledger)
+        state = _revised(guard.read_state(), limits, prior, candidate, NOW)
+        assert D(state.history["index"]) == D("1.01")
+        assert D(state.history["flow"]) == value and state.day_start_nav_usd == 1010 + value
+
+
+@pytest.mark.parametrize("fresh, ended", [(1000, False), (900, True)])
+def test_unsettled_period_uses_three_sessions_and_fresh_evidence(tmp_path, fresh, ended):
+    from interactive_brokers_platform.application.v2_pilot_bound_guard import _replay
+
+    raw, limits = _approval()
+    guard = make_guard(tmp_path, lambda: NOW)
+    guard._limits, guard._load_record = limits, lambda: raw
+    guard.initialize(approval_id=limits.approval_id, facts=collect(FakeIB()).risk)
+    state = guard.read_state()
+    sample = dict(NetLiquidation="900", RealizedPnL="0", UnrealizedPnL="0")
+    state.history["disputed"] = [dict(day=DAY.isoformat(), values=sample, at=NOW.isoformat())]
+    old = replace(PRIOR, ledger=dict(flow="0", entries={}))
+    for n in range(3):
+        state = _replay(state, limits, (old, old, D(fresh), D(0)), NOW + timedelta(days=n + 1))
+        assert bool(state.history.get("disputed")) == (n < 2)
+        assert state.history["ended"] == (ended and n == 2)
+        old = replace(old, trade_date=old.trade_date + timedelta(days=1))
+    if ended:
+        assert state.max_loss_latched_at == NOW
+
+
+def test_failed_account_download_recovers_on_broker_evidence(monkeypatch, prices):
+    from tests.test_v2_pilot_trend import _pilot, _run, _tick
+    from interactive_brokers_platform.application import v2_pilot_facts as facts
+
+    p = _pilot(monkeypatch, prices, automatic=True)
+    _tick(p, 60)
+
+    def interrupted(*args, **kwargs):
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(facts, "_settled_cash_for_currency", interrupted)
+        assert _run(p).status == "blocked" and not p.ib.writes
+    _tick(p, 60)
+    receipt = _run(p)
+    assert receipt.evidence.smoke and len(p.ib.writes) == 1, receipt.reasons

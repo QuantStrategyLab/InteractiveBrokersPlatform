@@ -132,7 +132,7 @@ def test_switch_only_reduces_and_mode_binding_still_applies():
     assert plan.targets == {"SHY": D(".35")}
     assert [(o.symbol, o.side, o.quantity) for o in plan.orders][:1] == [("DBMF", "sell", 5)]
     limits = replace(config(data=_document()).limits, no_trade_band_bps=D(201))
-    assert all(o.symbol != "DBMF" for o in _plan({"SHY": .35}, off=True, book=_book(held=1), limits=limits).orders)
+    assert any(o.symbol == "DBMF" for o in _plan({"SHY": .35}, off=True, book=_book(held=1), limits=limits).orders)
 
 
 def test_legacy_registration_bytes_and_core_intent(monkeypatch):
@@ -178,11 +178,11 @@ def test_core_alone_selects_fallback(monkeypatch):
             assert any(o.symbol == "DBMF" for o in plan.orders) is (price == 20)
 
 
-def _pilot(monkeypatch, prices, *, automatic=False):
+def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z"):
     prices["SPY"][initial.ANCHOR] = prices["SPY"][SIGNAL] = 110.
     prices["SPY"][date(2026, 12, 31)] = 80.
     start = NOW.replace(day=31)
-    cap = json.loads(support.CAP) | dict(valid_until="2027-02-10T00:00:00Z")
+    cap = json.loads(support.CAP) | dict(valid_until=expiry)
     cap["steps"][0]["max_capital"] = "2000"
     if automatic:
         cap["steps"].append(dict(step=2, max_capital="2000", max_loss="40"))
@@ -310,7 +310,9 @@ def _roll(p, start, *, dividend=False, off=False, retain=False, flow=0, pnl=1):
         <EquitySummaryInBase status="Final">{equity}</EquitySummaryInBase>
         <CashReport status="Final"><CashReportCurrency accountId="{account}" model="" currency="USD"
         fromDate="20261206" toDate="{end}" endingCash="{cash}" endingSettledCash="{cash}"/></CashReport>""")
-    flex = replace(flex, content=flex.content.replace(b"20261206", days[0].strftime("%Y%m%d").encode()))
+    baseline = load(p.ns.baseline_state)[0].baseline
+    first = baseline.flex_through + timedelta(days=1) if baseline.ledger else days[0]
+    flex = replace(flex, content=flex.content.replace(b"20261206", first.strftime("%Y%m%d").encode()))
     if not retain:
         ib.executions = []
     roll._next(p, flex, start=start)
@@ -339,7 +341,7 @@ def test_registration_initial_build_restart_and_off(monkeypatch, prices):
         series.update({day: 100. for day in history.sessions(february.date()) if day > january.date()})
     _roll(p, february, off=True)
     before = len(p.ib.writes)
-    assert "DBMF" not in _rebalance(p, off=True)
+    assert "DBMF" not in _rebalance(p)
     assert [(o.action, o.totalQuantity) for c, o in p.ib.writes[before:] if c.symbol == "DBMF"] == [("SELL", 10)]
 
 
@@ -442,3 +444,135 @@ def test_unbooked_credit_cannot_mask_loss_and_end_reduces(monkeypatch, prices):
     assert receipt.status == "completed" and receipt.evidence.submitted, receipt.reasons
     [(contract, order)] = p.ib.writes
     assert contract.symbol == "SHY" and order.action == "SELL" and 0 < order.totalQuantity <= 30
+
+
+@pytest.mark.parametrize("lag", [True, False])
+def test_withdrawal_never_ends_pilot(monkeypatch, prices, lag):
+    from quant_platform_kit.common.pilot_reservations import _parse
+
+    p = _pilot(monkeypatch, prices, automatic=True)
+    _tick(p, 60)
+    p.ib.values["NetLiquidation"].value = "1900"
+    if not lag:
+        p.ib.values["TotalCashValue"].value = "1900"
+        p.ib.values["UnrealizedPnL"].value = "NaN"
+    assert _run(p).status == "blocked" and not p.ib.writes
+    store = support.GcsPilotCapStateStore(p.ns.capital_state)
+    assert not _parse(store.load()[0]).max_loss_latched_at
+    p.ib.values["UnrealizedPnL"].value = "0"
+    p.ib.values["TotalCashValue"].value = "1900"
+    _roll(p, NOW.replace(year=2027, month=1, day=4), flow=-100, pnl=0)
+    assert not _parse(store.load()[0]).max_loss_latched_at
+
+
+def test_end_child_respects_turnover_left():
+    from tests.test_v2_pilot_automatic import _approval
+    from interactive_brokers_platform.application.v2_pilot_automatic import mandatory
+
+    _, limits = _approval()
+    limits = replace(limits, max_order_notional_usd=D(600), max_daily_turnover_usd=D(300))
+    book = _book(held=25)
+    exposure = replace(book.risk.exposure, filled_turnover_usd=D(100))
+    snapshot = replace(book, risk=replace(book.risk, exposure=exposure))
+    sale, = mandatory(snapshot, limits, dict(ended=True), None).orders
+    assert sale.quantity == 10
+
+
+def _after_binding(monkeypatch, action):
+    from interactive_brokers_platform.application.v2_pilot_live_factory import _PilotCycle
+
+    original = _PilotCycle._final
+
+    def final(cycle, order):
+        original(cycle, order)
+        action()
+
+    monkeypatch.setattr(_PilotCycle, "_final", final)
+
+
+@pytest.mark.parametrize("source", ["signal", "quote"])
+def test_expiry_during_last_read(monkeypatch, prices, source):
+    p = _pilot(monkeypatch, prices, automatic=True, expiry="2026-12-31T15:01:01Z")
+    _tick(p, 60)
+    load = PilotSignals._load
+
+    def delay(signals):
+        checkpoint = load(signals)
+        p.ib.now += timedelta(seconds=2)
+        return checkpoint
+
+    class DelayedQuotes(dict):
+        def __getitem__(self, key):
+            if key == "DBMF":
+                p.ib.now += timedelta(seconds=2)
+            return super().__getitem__(key)
+
+    if source == "signal":
+        _after_binding(monkeypatch, lambda: monkeypatch.setattr(PilotSignals, "_load", delay))
+    else:
+        _after_binding(monkeypatch, lambda: monkeypatch.setattr(p, "books", DelayedQuotes(p.books)))
+    assert _run(p).status == "blocked" and not p.ib.writes
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_stop_at_last_tick_survives_rebound(monkeypatch, prices, automatic):
+    from quant_platform_kit.common.pilot_reservations import _parse
+
+    p = _pilot(monkeypatch, prices, automatic=automatic)
+    _tick(p, 60)
+    assert _run(p).evidence.smoke
+    _fill(p)
+    p.books["DBMF"] = 15.01
+    _tick(p, 60)
+    _after_binding(monkeypatch, lambda: p.books.update(DBMF=15.))
+    _run(p)
+    store = support.GcsPilotCapStateStore(p.ns.capital_state)
+    assert len(p.ib.writes) == 1
+    state = _parse(store.load()[0])
+    assert (state.history if automatic else state.sleeve)["trend_ended"]
+    p.books["DBMF"] = 20.
+    _tick(p, 60)
+    _run(p)
+    assert all(c.symbol != "DBMF" or o.action == "SELL" for c, o in p.ib.writes[1:])
+
+
+def test_end_does_not_oversell_after_owner_sale(monkeypatch, prices):
+    p = _pilot(monkeypatch, prices, automatic=True)
+    _tick(p, 60)
+    _manual(p, "SHY", 20, "manual")
+    p.ib.values["NetLiquidation"].value = "1900"
+    _roll(p, NOW.replace(year=2027, month=1, day=4), retain=True, pnl=-100)
+    p.ib.executions = []
+    _tick(p, 60)
+    _after_binding(monkeypatch, lambda: _manual(p, "SHY", -10, "second"))
+    assert _run(p).status == "blocked" and not p.ib.writes
+    assert p.ib.positions[0].position == 10
+
+
+@pytest.mark.parametrize("choice", ["full", "simplified"])
+def test_signed_orders_in_both_steps(monkeypatch, prices, choice):
+    from quant_platform_kit.common.pilot_reservations import _parse
+
+    p = _pilot(monkeypatch, prices, automatic=True)
+    if choice == "simplified":
+        p.books.update(SPYM=500., QNDX=500., IEF=500., GLDM=500., XLK=500.)
+    jan = NOW.replace(year=2027, month=1, day=4)
+    feb = jan.replace(month=2, day=1)
+    for series in prices.values():
+        series.update({day: 100. for day in history.sessions(feb.date()) if day > jan.date()})
+    for n, opening in enumerate([None, jan, feb]):
+        if opening:
+            loss = -50 if opening == feb else 0
+            p.ib.values["NetLiquidation"].value = str(2000 + loss)
+            _roll(p, opening, retain=True, pnl=loss)
+            p.ib.executions = []
+        _tick(p, 60)
+        result = _run(p)
+        state = _parse(support.GcsPilotCapStateStore(p.ns.capital_state).load()[0])
+        tier = "CAPITAL_PRESERVATION" if n == 2 else p.tier
+        assert state.history["step"] == (2 if n == 2 else 1)
+        signal = states.load_signal(p.ns.signal_state, p.runtime.registration_sha256, tier)[0]
+        assert signal.book["choice"] == choice, signal.book
+        assert result.status == "completed" and result.evidence.submitted, result.reasons
+        assert result.evidence.smoke == (n == 0)
+        _fill(p)

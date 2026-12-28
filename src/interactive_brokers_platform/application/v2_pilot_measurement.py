@@ -42,6 +42,7 @@ class Measurement:
     executions: dict[str, Any]
     values: dict[str, Decimal]
     windows: tuple = ()
+    confirmed: Decimal | None = None
 
     @property
     def shares(self) -> dict[str, int]:

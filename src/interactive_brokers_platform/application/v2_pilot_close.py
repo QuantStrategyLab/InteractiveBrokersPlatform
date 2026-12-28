@@ -58,7 +58,8 @@ def closing_baselines(m: Measurement, old: PilotBaseline, config: PilotRuntimeCo
     require(cash["status"] == "available_period_end" and m.values["RealizedPnL"] == 0)
     positions, unrealized = _positions(statement, old.account_id, m.through)
     days = list(m.sessions)
-    closes = {d: _nav(statement, old.account_id, d) for d in days[:-1]}
+    dates = {_day(row.get("reportDate")) for row in statement.findall("./EquitySummaryInBase/EquitySummaryByReportDateInBase")}
+    closes = {d: _nav(statement, old.account_id, d) for d in days[:-1] if not config.limits.books or d.isoformat() in dates}
     if config.limits.books:
         return candidates(m, statement, old, config.limits, closes, positions, unrealized,
                           amount(cash["values"]["endingCash"]), _cash_fill)

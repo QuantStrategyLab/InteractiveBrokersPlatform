@@ -14,6 +14,7 @@ from .v2_pilot_runtime import PilotPlan
 def sized(snapshot, limits, funds):
     exposure = snapshot.risk.exposure
     held = Decimal(funds["held_cash"]) if funds else Decimal(0)
+    held += max(Decimal(0), snapshot.risk.loss.day_net_flow_usd)
     base = min(limits.cap_record.max_capital, exposure.nav_usd - held)
     equity = exposure.nav_usd
     if snapshot.outside:

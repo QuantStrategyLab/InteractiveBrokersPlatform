@@ -33,20 +33,14 @@ def _funds(statement, account):
 def booked(statement, old, through):
     start, end = _day(statement.get("fromDate")), _day(statement.get("toDate"))
     require(start <= (old.flex_through + timedelta(days=1)).isoformat() and through.isoformat() <= end)
-    prior = old.ledger["entries"]
     entries = _funds(statement, old.account_id)
-    for key, row in prior.items():
-        if start <= row[0] <= end:
-            require(entries.get(key) == row)
-    result = dict(prior)
-    change = Decimal(0)
+    dates = {row[0] for row in entries.values()}
+    result = {k: v for k, v in old.ledger["entries"].items()
+              if not start <= v[0] <= through.isoformat() or v[2] == "BALANCE" and v[0] not in dates}
     for key, row in sorted(entries.items(), key=lambda item: item[1][0]):
         day, value, _, original = row
         require(start <= day <= end)
         if day < old.pilot_start.isoformat() or day > through.isoformat():
-            continue
-        if day <= old.flex_through.isoformat():
-            require(prior.get(key) == row)
             continue
         require(key not in result)
         if original:
@@ -54,8 +48,65 @@ def booked(statement, old, through):
             require(source and source[0] <= day and original != key and amount(source[1]) == -amount(value))
             require(all(item[3] != original for item in result.values()))
         result[key] = row
-        change += amount(value)
-    return dict(old.ledger, entries=result, flow=str(old.flow + change))
+    ledger = dict(old.ledger, entries=result)
+    return dict(ledger, flow=str(_total(ledger, through.isoformat())))
+
+
+def _total(ledger, through):
+    return sum((amount(row[1]) for k, row in ledger["entries"].items()
+                if row[0] <= through and k not in ledger.get("captured", [])), Decimal(0))
+
+
+def _conversion(statement, old, difference):
+    for row in statement.findall("./CashReport/CashReportCurrency"):
+        currency = row.get("currency")
+        if currency in ("USD", "BASE_SUMMARY") or not row.get("startingCash"):
+            continue
+        require(row.get("accountId") == old.account_id and not row.get("model"))
+        delta = amount(row.attrib["endingCash"]) - amount(row.attrib["startingCash"])
+        lines = statement.findall(f"./StmtFunds/StatementOfFundsLine[@currency='{currency}']")
+        delta -= sum(amount(v.attrib["amount"]) for v in lines if v.get("activityCode") in ("DEP", "WITH"))
+        if difference * delta < 0:
+            return True
+    return False
+
+
+def _bridge(m, statement, old, cash, fill):
+    ledger = booked(statement, old, m.through)
+    trades = m.ledger["executions"]["records"]
+    delta = sum(fill(row).net_cash for row in trades if row["trade_date"] >= old.trade_date.isoformat()
+                and row["asset_category"] != "CASH")
+    events = _interval_events(m.report, old.account_id, old.observed_at, m.sessions[m.through][1].astimezone(_ET),
+                              funds=ledger["entries"])
+    require(isinstance(events, list))
+    delta += sum(amount(row.attrib["amount"]) for row in events if row.tag == "CashTransaction")
+    difference = cash - old.cash_usd - delta - amount(ledger["flow"]) + old.flow
+    if not difference:
+        return old, None
+    if old.trade_date == old.pilot_start:
+        captured, total = [], Decimal(0)
+        for key, row in ledger["entries"].items():
+            if row[0] <= old.trade_date.isoformat() and row[2] == "DEP":
+                captured.append(key)
+                total += amount(row[1])
+                if total == -difference:
+                    return replace(old, ledger=dict(old.ledger, captured=captured)), None
+    if _conversion(statement, old, difference) or difference == m.confirmed:
+        return old, difference
+    raise ValueError("cash_mismatch")
+
+
+def _closes(ledger, old, day, nav, equity):
+    history = dict(old.ledger.get("closes", {}))
+    summaries = {_day(row.get("reportDate")): row for row in equity}
+    for prior, (value, flow) in history.items():
+        corrected = _total(ledger, prior)
+        if corrected != amount(flow):
+            row = summaries.get(prior)
+            adjusted = amount(row.attrib["total"]) if row is not None else amount(value) + corrected - amount(flow)
+            history[prior] = [str(adjusted), str(corrected)]
+    history[day.isoformat()] = [str(nav), ledger["flow"]]
+    ledger["closes"] = history
 
 
 def movements(m, old, through, fills, ledger):
@@ -88,16 +139,24 @@ def candidates(m, statement, old, limits, closes, positions, unrealized, cash, f
     require(m.ledger["executions"]["status"] == "available")
     result = []
     equity = statement.findall("./EquitySummaryInBase/EquitySummaryByReportDateInBase")
+    old, inferred = _bridge(m, statement, old, cash, fill)
     for day, target in zip(m.sessions, list(m.sessions)[1:], strict=False):
         ledger = booked(statement, old, day)
+        if inferred and day == m.through:
+            ledger["entries"]["balance/" + day.isoformat()] = [day.isoformat(), str(inferred), "BALANCE", None]
+            ledger["flow"] = str(amount(ledger["flow"]) + inferred)
         fills = [fill(row) for row in m.ledger["executions"]["records"]
                  if row["trade_date"] == day.isoformat() and row["asset_category"] != "CASH"]
         shares, balance = movements(m, old, day, fills, ledger)
-        summary, = [row for row in equity if _day(row.get("reportDate")) == day.isoformat()]
-        if "cash" in summary.attrib:
+        summary = next((r for r in equity if _day(r.get("reportDate")) == day.isoformat()), None)
+        if summary is None:
+            require(day != m.through and not inferred and ledger["entries"] == old.ledger["entries"])
+            closes[day] = old.day_start_nav_usd
+        elif "cash" in summary.attrib:
             # The statement base total can include converted non-USD balances.
             # Replace the entire cash component with the proved USD bridge.
             closes[day] += balance - amount(summary.attrib["cash"])
+        _closes(ledger, old, day, closes[day], equity)
         offset = old.realized_offset_usd
         if day == m.through:
             require(balance == cash and shares == positions)

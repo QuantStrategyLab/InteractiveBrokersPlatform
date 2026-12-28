@@ -10,6 +10,7 @@ from decimal import Decimal
 from typing import Any
 
 from quant_platform_kit.common._account_run_lease import Lease
+from quant_platform_kit.common._pilot_schedule import sleeve
 from quant_platform_kit.common.execution_state import (
     AccountSubmissionError, build_execution_marker_key, claim_account_owner, submission_binding_digest,
     submission_intent_digest, submission_release_digest,
@@ -37,7 +38,7 @@ from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
 from .v2_pilot_live_orders import check_cancel_stops, final_check, final_cancel, prepare_order, submit_reserved
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt, _identity
-from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_key, smoke_pending, working_smoke
+from .v2_pilot_smoke import SMOKE_REVIEW, buy_smoke, claim_smoke, smoke_key, smoke_pending, working_smoke
 from .v2_pilot_status import PermitDisabled, session_state, verify_permit
 from .v2_pilot_storage import claim_opportunity
 from .v2_pilot_trade_evidence import TradeEvidence, full_evidence, read_fuse
@@ -231,6 +232,8 @@ class _SettlementCycle:
         _require(type(signal_date) is date and signal_date <= self.day, "INVALID_SIGNAL_DATE")
         # Observation uses the account journal without creating an order intent or grant.
         self.risk = self._guard(submission_binding_digest({"observe": r.approval_id, "day": self.day.isoformat()}))
+        if self.limits.trend and getattr(getattr(r.plan, "__self__", None), "trend_off", False):
+            self.risk.sync_trend(self.risk.read_state())
         try:
             self.report = r.read_flex()
         except Exception:
@@ -427,10 +430,11 @@ class _PilotCycle(_SettlementCycle):
     def _cancel_now(self, order, state):
         if self.market.placement_closed(self.r.now()):
             return True
+        if order.side == "buy" and order.symbol == "DBMF" and sleeve(state).get("trend_ended"):
+            return True
         return bool(state.history and order.side == "buy" and (
             state.daily_latched_at or state.max_loss_latched_at or self.fuse.reductions_only
-            or self.r.now() >= self.limits.cap_record.valid_until
-            or order.symbol == "DBMF" and state.history.get("trend_ended")))
+            or self.r.now() >= self.limits.cap_record.valid_until))
 
     def _cancel_working(self, item, key: str) -> PilotCycleResult | None:
         aid, order = item.attempt_id, item.order
@@ -511,11 +515,6 @@ class _PilotCycle(_SettlementCycle):
     def _smoke_pending(self):
         return None if self.limits.books else smoke_pending(self.risk.session)
 
-    def _buy_smoke(self, plan):
-        if plan.orders and plan.orders[0].side == "buy":
-            return smoke_pending(self.risk.session, self.day, self.risk.read_state().history.get("sales", 0))
-        return None
-
     def _select(
         self, signal_date: date, plan: PilotPlan, pending: int | None, live: tuple[str, ...],
     ) -> PilotCycleResult:
@@ -535,7 +534,7 @@ class _PilotCycle(_SettlementCycle):
         if not targets.allowed:
             raise PilotCapRejected(*targets.reasons)
         if self.limits.books:
-            pending = self._buy_smoke(plan)
+            pending = buy_smoke(self.risk, self.day, plan)
         self.mandatory = plan.mandatory
         self._wire(signal_date, plan, smoke=bool(pending and plan.orders))
         # A day-wide claim from a pre-v3 revision means this day already executed under the old rule.

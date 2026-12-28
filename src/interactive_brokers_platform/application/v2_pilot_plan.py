@@ -181,7 +181,8 @@ def _order(
     nav, sizing = exposure.nav_usd, limit_price(quote)
     target = nav * weight // sizing
     delta = _remaining(symbol, target, exposure)
-    if abs(delta) * sizing * 10_000 <= nav * limits.no_trade_band_bps:
+    band = _ZERO if symbol == "DBMF" and not weight else limits.no_trade_band_bps
+    if abs(delta) * sizing * 10_000 <= nav * band:
         return None
 
     side = "buy" if delta > 0 else "sell"
@@ -233,6 +234,14 @@ def _orders(
     return (first,) if first is not None else ()
 
 
+def child_cap(exposure, limits):
+    cap = limits.max_order_notional_usd
+    if limits.books or limits.trend:
+        used = exposure.filled_turnover_usd + sum(row.notional_bound for row in exposure.working)
+        cap = min(cap, max(_ZERO, limits.max_daily_turnover_usd - used))
+    return cap
+
+
 def _children(
     deltas: Iterable[OrderIntent], targets: Mapping[str, Decimal], exposure: PilotExposureFacts,
     limits: PilotExecutionLimits, lookup: ChildLookup | None,
@@ -242,7 +251,7 @@ def _children(
         if child is None:
             continue
         quote = exposure.quotes[order.symbol]
-        size = child.size(order, Decimal(order.quantity), quote, limits.max_order_notional_usd)
+        size = child.size(order, Decimal(order.quantity), quote, child_cap(exposure, limits))
         if size > 0:
             yield replace(order, quantity=size)
 
