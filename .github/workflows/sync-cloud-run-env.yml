@@ -55,13 +55,12 @@ on:
         type: boolean
         default: false
       target:
-        description: "Deployment target to run. Use hk-verify for an isolated HK dry-run Cloud Run service."
+        description: "Deployment target to run."
         required: true
         type: choice
         default: configured
         options:
           - configured
-          - hk-verify
       configured_service:
         description: "Exact inventory service_name required for configured target."
         required: false
@@ -99,31 +98,13 @@ on:
         description: "Fresh P-approved SHA256 of the full current Service spec; binding preparation only."
         required: false
         type: string
-      cloud_run_region:
-        description: "Cloud Run region for hk-verify. Leave blank to use repository/environment variables."
-        required: false
-        type: string
-      cloud_run_service:
-        description: "Cloud Run service for hk-verify."
-        required: false
-        type: string
-        default: interactive-brokers-hk-verify-service
-      account_group:
-        description: "IBKR account-group selector for hk-verify."
-        required: false
-        type: string
-        default: hk-verify
-      account_group_config_secret_name:
-        description: "Optional Secret Manager secret name for the IBKR account-group config."
-        required: false
-        type: string
       deploy_image:
-        description: "Build and deploy the container image for hk-verify."
+        description: "Build and deploy the container image for the selected service."
         required: true
         type: boolean
         default: true
       sync_env:
-        description: "Sync hk-verify Cloud Run environment variables without shifting traffic or Scheduler state."
+        description: "Sync Cloud Run environment variables without shifting traffic or Scheduler state."
         required: true
         type: boolean
         default: true
@@ -171,10 +152,6 @@ jobs:
       expected_serving_revision_digest: ${{ inputs.expected_serving_revision_digest }}
       expected_full_target_digest: ${{ inputs.expected_full_target_digest }}
       expected_service_spec_digest: ${{ inputs.expected_service_spec_digest }}
-      cloud_run_region: ${{ inputs.cloud_run_region }}
-      cloud_run_service: ${{ inputs.cloud_run_service }}
-      account_group: ${{ inputs.account_group }}
-      account_group_config_secret_name: ${{ inputs.account_group_config_secret_name }}
       deploy_image: ${{ inputs.deploy_image }}
       sync_env: ${{ inputs.sync_env }}
       approve_traffic_shift: ${{ inputs.approve_traffic_shift }}
