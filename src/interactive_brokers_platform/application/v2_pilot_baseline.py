@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import re
@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from quant_platform_kit.common.jsonio import canonical_json_bytes, strict_json_loads
+from quant_platform_kit.common.execution_state import submission_release_digest
 from quant_platform_kit.common.pilot_reservations import PilotRiskState
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
@@ -18,7 +19,7 @@ from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_run_lease import REVIEW as REVIEW, PilotStore
 
 
-def require(ok: bool) -> None:
+def require(ok: object) -> None:
     if not ok:
         raise ValueError(REVIEW)
 
@@ -47,7 +48,7 @@ def encode(b: PilotBaseline) -> dict[str, Any]:
         initial_unrealized_usd=format(exact_decimal(b.initial_unrealized_usd, "unrealized"), "f"),
         flex_through=b.flex_through.isoformat(), observed_at=b.observed_at.astimezone(_ET).isoformat(),
         cash_usd=format(exact_decimal(b.cash_usd, "cash"), "f"), positions=dict(b.positions),
-        execution_ids=sorted(b.execution_ids),
+        execution_ids=sorted(b.execution_ids), **({"ledger": b.ledger} if b.ledger is not None else {}),
     )
 
 
@@ -60,7 +61,7 @@ def decode(data: dict[str, Any]) -> PilotBaseline:
         data["account_id"], date.fromisoformat(data["pilot_start"]), date.fromisoformat(data["trade_date"]),
         amount(data["day_start_nav_usd"]), amount(data["realized_offset_usd"]), amount(data["initial_unrealized_usd"]),
         date.fromisoformat(data["flex_through"]), _time(data["observed_at"]).astimezone(_ET),
-        amount(data["cash_usd"]), MappingProxyType(positions.copy()), frozenset(ids),
+        amount(data["cash_usd"]), MappingProxyType(positions.copy()), frozenset(ids), data.get("ledger"),
     )
     require(b.pilot_start <= b.trade_date == b.observed_at.date() and b.flex_through < b.trade_date)
     require(b.day_start_nav_usd > 0 and encode(b) == data)
@@ -136,3 +137,29 @@ def initialized(cap_uri: str) -> bool:
         return False
     require(text == '{"initialized":true}')
     return True
+
+
+def writer(runtime, limits):
+    return dict(identity=runtime.writer_identity.as_dict(), release=submission_release_digest(runtime.release),
+                cap_record_digest=limits.cap_record.digest)
+
+
+def continue_writer(runtime, saved, version, guard):
+    from .v2_pilot_wiring_config import SUCCESSOR
+
+    b = saved.baseline
+    if b.ledger is None:
+        return saved, version
+    current = writer(runtime, guard._limits)
+    if b.ledger["writer"] == current:
+        return saved, version
+    ns = runtime.namespace
+    proof = strict_json_loads(runtime.read_document(SUCCESSOR))
+    require(proof == dict(schema_version=SUCCESSOR, registration_sha256=saved.registration_sha256,
+                          predecessor=b.ledger["writer"], successor=current, drained=True,
+                          journal=ns.execution_marker, baseline=ns.baseline_state, capital=ns.capital_state,
+                          signal=ns.signal_state, account_key=runtime.binding.account_key))
+    require(saved.staged is None and current not in b.ledger["retired"])
+    ledger = dict(b.ledger, writer=current, retired=[*b.ledger["retired"], b.ledger["writer"]])
+    updated = replace(saved, baseline=replace(b, ledger=ledger))
+    return updated, save(ns.baseline_state, updated, version, guard)

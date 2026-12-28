@@ -49,6 +49,18 @@ def _read_state(wiring: PilotWiring, limits: PilotExecutionLimits) -> PilotRiskS
     return guard.read_state()
 
 
+def _loss_only(state):
+    return (state.history and not state.history.get("disputed") and not state.history.get("sample")
+            and not state.review_required and not state.init_incomplete
+            and not state.loss_evidence_stopped_at and not state.blocked_days and not state.pending_observations)
+
+
+def _scheduled_fuse(state, armed, tripped):
+    if not armed or not _loss_only(state):
+        return False, True, "GUARD_UNREADABLE"
+    return True, tripped, "LOSS_LOCK_REDUCE_ONLY" if tripped else None
+
+
 def _observe(wiring: PilotWiring, limits: PilotExecutionLimits, day: date) -> tuple[bool, bool, str | None]:
     try:
         state = _read_state(wiring, limits)
@@ -57,6 +69,8 @@ def _observe(wiring: PilotWiring, limits: PilotExecutionLimits, day: date) -> tu
                  and limits.max_daily_loss_usd > 0 and cap.max_loss > 0)
         tripped = (state.max_loss_latched_at is not None or state.daily_latched_on == day
                    or state.loss_evidence_stopped_at is not None or state.review_required or state.init_incomplete)
+        if getattr(limits, "lower_limits", None):
+            return _scheduled_fuse(state, armed, tripped)
         return armed, tripped or not armed, None if armed else "LOSS_LIMITS_UNBOUND"
     except PilotCapRejected:
         return False, True, "GUARD_UNREADABLE"

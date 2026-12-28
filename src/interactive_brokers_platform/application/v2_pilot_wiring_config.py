@@ -25,7 +25,7 @@ from .v2_pilot_rehearsal import PilotNamespace
 
 PREFIX = "IBKR_V2_PILOT_"
 _ROUTE_ENV = frozenset(PREFIX + suffix for suffix in (
-    "SETTLE_ONLY", "STATUS_ENABLED", "STATUS_SUBJECTS", "OPS_SUBJECTS",
+    "IMAGE_SHA256", "SUCCESSOR_SHA256", "TREND_OFF", "SETTLE_ONLY", "STATUS_ENABLED", "STATUS_SUBJECTS", "OPS_SUBJECTS",
     "REAUTHORIZE_ENABLED", "REAUTHORIZATION_SHA256",
     "REGISTER_ENABLED", "REGISTRATION_CANDIDATES",
     "OBSERVE_ENABLED", "OBSERVE_REPORTS", "OIDC_AUDIENCE", "CALLER_SUBJECTS", "RECEIPTS",
@@ -38,7 +38,8 @@ LEGACY_PAPER_URIS = (
 SERVICE_MODES = {"pilot-paper": "paper", "pilot-live": "live"}
 REGISTRATION = "pilot-baseline-registration.v1"
 REAUTHORIZATION = "pilot-reauthorization.v1"
-APPROVED_DOCUMENTS = ("pilot-live-cap.v1", "pilot-execution-limits.v1", REGISTRATION, REAUTHORIZATION)
+SUCCESSOR = "pilot-successor.v1"
+APPROVED_DOCUMENTS = (SUCCESSOR, "pilot-live-cap.v1", "pilot-execution-limits.v1", REGISTRATION, REAUTHORIZATION)
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _WRITER_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -103,6 +104,7 @@ class PilotDeployment:
     observe_reports: str | None
     receipts: str | None
     registration_candidates: str | None
+    trend_off: bool
 
     def __post_init__(self) -> None:
         # Direct construction and dataclasses.replace() both land here and are refused.
@@ -258,6 +260,8 @@ def _output_prefixes(env: Mapping[str, str], mode: str) -> dict[str, str]:
 def _approval_pins(env: Mapping[str, str]) -> dict[str, str]:
     reauthorize = env.get(PREFIX + "REAUTHORIZE_ENABLED") == "true"
     pins = {}
+    if PREFIX + "SUCCESSOR_SHA256" in env:
+        pins["successor"] = _read(env, "SUCCESSOR_SHA256", _SHA256)
     for name in ("registration", "reauthorization"):
         suffix = name.upper() + "_SHA256"
         if reauthorize or PREFIX + suffix in env:
@@ -295,6 +299,8 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
     caller_subjects(env)
     raw = {name: _read(env, suffix, pattern) for name, suffix, pattern in _FIELDS}
     raw.update(_approval_pins(env))
+    if PREFIX + "TREND_OFF" in env:
+        raw["trend_off"] = _read(env, "TREND_OFF", re.compile("true|false"))
     mode = SERVICE_MODES.get(raw["service_name"])
     if mode is None:
         raise PilotWiringError("service_name_invalid", PREFIX + "SERVICE_NAME")
@@ -318,6 +324,8 @@ def load_deployment(environ: Mapping[str, str] | None = None) -> PilotDeployment
 def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: PilotNamespace) -> PilotDeployment:
     prefix = raw["approval_prefix"]
     pins = [("pilot-live-cap.v1", raw["cap_sha256"]), ("pilot-execution-limits.v1", raw["limits_sha256"])]
+    if "successor" in raw:
+        pins.append((SUCCESSOR, raw["successor"]))
     if "registration" in raw:
         pins.append((REGISTRATION, raw["registration"]))
     if "reauthorization" in raw:
@@ -329,5 +337,5 @@ def _build(raw: Mapping[str, str], mode: str, namespace: PilotNamespace, peer: P
         raw["fuse_uri"], raw["fuse_spec_digest"], raw["fuse_producer_version"], raw["halt_marker_uri"],
         DeploymentWriterIdentity(raw["writer_namespace"], raw["service_name"], raw["writer_generation"]),
         raw["lease_state"], timedelta(seconds=int(raw["gap"])), raw.get("registration"), raw.get("reports"),
-        raw.get("receipts"), raw.get("candidates"),
+        raw.get("receipts"), raw.get("candidates"), raw.get("trend_off") == "true",
     )

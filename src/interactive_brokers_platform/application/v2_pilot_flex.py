@@ -105,7 +105,15 @@ def _section(report: flex.FlexReport, account: str) -> tuple[Element, Element]:
     return statement, section
 
 
-def _parse(report: flex.FlexReport, account: str, start: datetime, end: datetime) -> TradeConfirmations:
+def _conversion(row, account):
+    if row.get("assetCategory") != "CASH":
+        return False
+    require(row.tag == "TradeConfirm" and row.get("accountId") == account and not _correction(row))
+    require(not row.get("orderReference") and not row.get("orderRef"))
+    return True
+
+
+def _parse(report: flex.FlexReport, account: str, start: datetime, end: datetime, automatic=False) -> TradeConfirmations:
     statement, section = _section(report, account)
     first, last = (_date(statement.attrib[k]) for k in ("fromDate", "toDate"))
     raw = statement.attrib["whenGenerated"]
@@ -115,7 +123,7 @@ def _parse(report: flex.FlexReport, account: str, start: datetime, end: datetime
     upper = min(datetime.combine(last, time(20), _ET), generated)
     if not lower <= start < end <= upper:
         raise FlexEvidenceError("TRADE_CONFIRMATION_GAP")
-    rows = [_row(row, account) for row in section]
+    rows = [_row(row, account) for row in section if not (automatic and _conversion(row, account))]
     require(len({r.execution_id for r in rows}) == len(rows))
     require(all(first <= r.trade_date <= last and r.execution_time <= generated for r in rows))
     return TradeConfirmations(account, lower, upper, tuple(rows))
@@ -142,7 +150,7 @@ def _log_failure(name: str, exc: Exception) -> None:
 
 
 def flex_readers(
-    account: str, env: Mapping[str, str], *,
+    account: str, env: Mapping[str, str], automatic: bool = False, *,
     sleep: Callable[[float], None] | None = None, monotonic: Callable[[], float] = clock.monotonic,
 ) -> tuple[
     Callable[[], flex.FlexReport], Callable[[datetime, datetime], TradeConfirmations],
@@ -179,8 +187,8 @@ def flex_readers(
                 raise
         return call
 
-    def read_flex() -> flex.FlexReport:
-        report = download(activity)
+    def read_flex(start=None, end=None) -> flex.FlexReport:
+        report = download(activity, from_date=start, to_date=end)
         flex.verify_report_accounts(report, expected_account_ids=(account,))
         require_final_activity(report)
         return report
@@ -194,7 +202,7 @@ def flex_readers(
             from_date=start.astimezone(_ET).date().isoformat(), to_date=last.isoformat(),
         )
         try:
-            return _parse(report, account, start, end)
+            return _parse(report, account, start, end, automatic)
         except FlexEvidenceError:
             raise
         except (KeyError, ValueError, OverflowError):

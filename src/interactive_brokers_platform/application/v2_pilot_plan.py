@@ -113,17 +113,41 @@ def signal_prices(
     return prices, tuple(reasons)
 
 
-def _substitute(
+def _core_weights(
     weights: Mapping[str, Decimal | float], table: Mapping[str, str],
 ) -> Mapping[str, Decimal]:
-    if not weights.keys() <= table.keys():
+    if "DBMF" in weights or not weights.keys() <= table.keys():
         raise PilotLimitError("PILOT_SYMBOL_NOT_ALLOWED")
-    exact = {table[symbol]: exact_decimal(weight, "weight") for symbol, weight in weights.items()}
+    exact = {symbol: exact_decimal(weight, "weight") for symbol, weight in weights.items()}
     excess = sum(exact.values(), _ZERO) - 1
     if 0 < excess <= _FLOAT_EXCESS:
         # The policy adds floats. Their exact decimals can exceed 1 in the last digit, which the hard cap refuses.
-        exact[max(exact, key=lambda symbol: (exact[symbol], symbol))] -= excess
-    return MappingProxyType(exact)
+        exact[max(exact, key=lambda symbol: (exact[symbol], table[symbol]))] -= excess
+    return exact
+
+
+def _substitute(weights: Mapping[str, Decimal], table: Mapping[str, str]) -> Mapping[str, Decimal]:
+    merged = {}
+    for symbol, weight in weights.items():
+        target = table[symbol]
+        merged[target] = merged[target] + weight if target in merged else weight
+    return MappingProxyType(merged)
+
+
+def _transfer(
+    reference: Mapping[str, Decimal], targets: Mapping[str, Decimal], trend_off: bool,
+) -> tuple[Mapping[str, Decimal], Mapping[str, Decimal], Decimal]:
+    shy = targets.get("SHY", _ZERO)
+    floor = Decimal("0.15")
+    ceiling = Decimal("0.10")
+    debit = _ZERO if trend_off else min(ceiling, max(_ZERO, min(shy, reference.get("SHY", _ZERO)) - floor))
+    if not debit:
+        return reference, targets, debit
+
+    def split(weights):
+        return {**weights, "SHY": weights["SHY"] - debit, "DBMF": debit}
+
+    return split(reference), split(targets), debit
 
 
 def _remaining(symbol: str, target: Decimal, exposure: PilotExposureFacts) -> Decimal:
@@ -157,7 +181,8 @@ def _order(
     nav, sizing = exposure.nav_usd, limit_price(quote)
     target = nav * weight // sizing
     delta = _remaining(symbol, target, exposure)
-    if abs(delta) * sizing * 10_000 <= nav * limits.no_trade_band_bps:
+    band = _ZERO if symbol == "DBMF" and not weight else limits.no_trade_band_bps
+    if abs(delta) * sizing * 10_000 <= nav * band:
         return None
 
     side = "buy" if delta > 0 else "sell"
@@ -209,6 +234,14 @@ def _orders(
     return (first,) if first is not None else ()
 
 
+def child_cap(exposure, limits):
+    cap = limits.max_order_notional_usd
+    if limits.books or limits.trend:
+        used = exposure.filled_turnover_usd + sum(row.notional_bound for row in exposure.working)
+        cap = min(cap, max(_ZERO, limits.max_daily_turnover_usd - used))
+    return cap
+
+
 def _children(
     deltas: Iterable[OrderIntent], targets: Mapping[str, Decimal], exposure: PilotExposureFacts,
     limits: PilotExecutionLimits, lookup: ChildLookup | None,
@@ -218,7 +251,7 @@ def _children(
         if child is None:
             continue
         quote = exposure.quotes[order.symbol]
-        size = child.size(order, Decimal(order.quantity), quote, limits.max_order_notional_usd)
+        size = child.size(order, Decimal(order.quantity), quote, child_cap(exposure, limits))
         if size > 0:
             yield replace(order, quantity=size)
 
@@ -259,47 +292,66 @@ def _simplified_within_caps(targets: Mapping[str, Decimal], limits: PilotExecuti
     )
 
 
+def _allocate(inputs, full, effective, limits, table, trend, trend_off):
+    reference, allocation = full, effective
+    if inputs.used_simplified_fallback:
+        if not _simplified_within_caps(_substitute(effective, table), limits):
+            return PilotPlan(_substitute(full, table), _substitute(effective, table),
+                             False, ("PILOT_TARGET_LIMIT",), ())
+        reference = effective
+    if trend:
+        reference, allocation, debit = _transfer(reference, effective, trend_off)
+    reference_targets = _substitute(reference, table)
+    targets = _substitute(allocation, table)
+    if trend:
+        shy = effective.get("SHY", _ZERO)
+        if (sum(full.values()) > 1 or targets.get("DBMF", _ZERO) != debit
+                or targets.get("SHY", _ZERO) != shy - debit or shy - debit < min(shy, Decimal("0.15"))
+                or not _simplified_within_caps(targets, limits)):
+            return PilotPlan(reference_targets, targets, False, ("PILOT_TARGET_LIMIT",), ())
+    return reference_targets, targets
+
+
 def build_pilot_planner(
-    read_weights: Callable[[date, CapitalScalingDecision, PilotSnapshot], V2Weights],
+    read_weights: Callable[[date, CapitalScalingDecision, PilotSnapshot], V2Weights], *, trend_off: bool = False,
 ):
     """Bind the adapter table to the cycle's verified limits before reading signals."""
     def plan(
         signal_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
         scaling: CapitalScalingDecision, lookup: ChildLookup | None = None,
     ) -> PilotPlan:
-        if limits.substitution_digest == SUBSTITUTION_DIGEST:
-            table = _TABLE
-        elif limits.substitution_digest == QQQM_SUBSTITUTION_DIGEST:
-            table = _ALTERNATIVE
-        else:
-            raise PilotLimitError("PILOT_APPROVAL_INVALID")
-        if table != limits.substitution_table:
+        trend = limits.trend is not None
+        table = _ALTERNATIVE if limits.substitution_table.get("QQQ") == "QQQM" else _TABLE
+        if trend:
+            table = {**table, "DBMF": "DBMF"}
+        if table != limits.substitution_table or substitution_digest(table) != limits.substitution_digest:
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
         inputs = read_weights(signal_date, scaling, snapshot)
-        frozen = _substitute(inputs.full_target_weights, table)
-        targets = _substitute(inputs.effective_target_weights, table)
+        full = _core_weights(inputs.full_target_weights, table)
+        effective = _core_weights(inputs.effective_target_weights, table)
         if inputs.is_valid is not True or inputs.reason_codes:
-            return PilotPlan(frozen, targets, inputs.is_valid, inputs.reason_codes, ())
+            return PilotPlan(_substitute(full, table), _substitute(effective, table),
+                             inputs.is_valid, inputs.reason_codes, ())
         if not inputs.rebalance:
-            if frozen or targets:
+            if full or effective:
                 raise PilotLimitError("PILOT_TARGET_MISMATCH")
             return PilotPlan({}, {}, True, (), (), rebalance=False)
         if scaling.state.hold or scaling.lambda_eff is None:
             return PilotPlan({}, {}, False, ("OD12_NO_NEW_RISK",), ())
-        if not any(targets.values()):
-            return PilotPlan(frozen, targets, False, ("PILOT_ALL_ZERO_TARGETS",), ())
-        reference_targets = frozen
-        if inputs.used_simplified_fallback:
-            if not _simplified_within_caps(targets, limits):
-                return PilotPlan(frozen, targets, False, ("PILOT_TARGET_LIMIT",), ())
-            reference_targets = targets
+        if not any(effective.values()):
+            return PilotPlan(_substitute(full, table), _substitute(effective, table),
+                             False, ("PILOT_ALL_ZERO_TARGETS",), ())
+        result = _allocate(inputs, full, effective, limits, table, trend, trend_off)
+        if isinstance(result, PilotPlan):
+            return result
+        reference_targets, targets = result
         decision = evaluate_pilot_targets(
             targets=targets, frozen_targets=reference_targets, is_valid=inputs.is_valid,
             reason_codes=inputs.reason_codes, target_id=limits.target_id,
             risk_tier=limits.risk_tier, limits=limits, now=snapshot.risk.exposure.observed_at,
         )
         if not decision.allowed:
-            return PilotPlan(frozen, targets, False, decision.reasons, ())
+            return PilotPlan(_substitute(full, table), targets, False, decision.reasons, ())
         orders = _orders(snapshot, limits, targets, table, lookup)
         return PilotPlan(reference_targets, targets, True, (), orders)
 

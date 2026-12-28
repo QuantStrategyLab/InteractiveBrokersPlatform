@@ -165,6 +165,8 @@ class FakeIB:
 
 
 class FakeCycle:
+    limits = APPROVAL.limits
+
     def __init__(self, root: Path, ib: FakeIB, *, intent="a", initialize=True):
         self.ib = ib
         self.plan = (ORDER,)

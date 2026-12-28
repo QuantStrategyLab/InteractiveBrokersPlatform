@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import localcontext
+from decimal import Decimal, localcontext
 import re
 
 from google.cloud import storage
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common._account_run_lease import _validate_record
 from quant_platform_kit.common._pilot_loss_basis import _LossBasis
+from quant_platform_kit.common._pilot_schedule import pnl
 from quant_platform_kit.common._pilot_loss_lock import _DAILY, _unknown
 from quant_platform_kit.common.execution_state import submission_binding_digest
 from quant_platform_kit.common.jsonio import strict_json_loads
@@ -80,7 +81,7 @@ def _reconciliation(wiring: PilotWiring, state, keys, now: datetime) -> str:
         return "mismatch"
     require(cash.explained)
     pnl = values["RealizedPnL"] + b.realized_offset_usd + values["UnrealizedPnL"] - b.initial_unrealized_usd
-    difference = abs(values["NetLiquidation"] - config.limits.initial_nav_usd - pnl)
+    difference = abs(values["NetLiquidation"] - config.limits.initial_nav_usd - b.flow - pnl)
     # Cash, shares and fills match exactly. NAV and P&L get the tolerance that trading itself uses.
     return "mismatch" if difference > config.limits.pnl_tolerance_usd else "exact"
 
@@ -150,6 +151,9 @@ def _loss_locks(state, journal, stops) -> tuple[bool, bool]:
                 day_stop = False
             with localcontext(_CONTEXT):
                 losses = basis.measure(state.initial_nav_usd, state.day_start_nav_usd, state.first_day)
+                if state.history:
+                    value = pnl(basis, state.initial_nav_usd)
+                    cumulative |= value is not None and value <= Decimal(state.history["floor"])
         breaches = PilotReservationGuard._accepted_breaches(state, losses)
         daily = daily or day_stop or _DAILY in breaches
         cumulative = cumulative or total_stop or MAX_LOSS_REACHED in breaches
@@ -164,10 +168,45 @@ def _risk(state, journal: dict) -> dict:
     unknown, unresolved = _attempt_counts(state, journal)
     return dict(
         daily_locked=daily, cumulative_locked=cumulative,
-        review_required=any((state.review_required, state.init_incomplete, state.pending_observations,
+        review_required=any((bool(state.history and state.history.get("disputed")), state.review_required, state.init_incomplete, state.pending_observations,
                              state.blocked_days, stops, unknown, journal["circuit_breaker_open"])),
         unknown_attempts=unknown, unresolved_attempts=unresolved,
     )
+
+
+def _close_evidence(d: PilotDeployment, h) -> dict:
+    """Describe the last settled close. Missing evidence must not hide the risk fields."""
+    try:
+        saved, _ = load(d.namespace.baseline_state)
+        text, _ = GcsPilotCapStateStore(d.namespace.signal_state).load()
+        assert saved is not None and text is not None
+        signal = strict_json_loads(text)
+        require(saved.registration_sha256 == signal["registration_sha256"] == d.registration_sha256)
+        baseline = saved.baseline
+        require(baseline.trade_date > baseline.pilot_start)
+        level = "lower_" if h["step"] == 2 else ""
+        book = signal.get("book") or {}  # Unset between a month's first close and its rebalance.
+        drawdown = max(Decimal(0), 1 - Decimal(h["index"]) / Decimal(h[level + "peak"]))
+        return dict(date=baseline.flex_through.isoformat(), drawdown=round(float(drawdown), 6),
+                    dd_eff_current=float(h[level + "budget"]), book=book.get("choice"))
+    except Exception:
+        return {}
+
+
+def _schedule(d, state, fields):
+    h = state.history
+    notices = h.get("notices", {})
+    expiry = fields["valid_until"]["value"]
+    level = "NORMAL"
+    if notices.get("warning", {}).get("active"):
+        level = "L2"
+    if notices.get("severe", {}).get("active"):
+        level = "L3"
+    if state.max_loss_latched_at or state.daily_latched_at or not expiry or datetime.fromisoformat(expiry) <= _utc_now():
+        level = "L4"
+    keys = ("step", "floor", "ended", "breach", "trend_ended", "notices")
+    return {"schedule": dict({k: h[k] for k in keys if k in h}, level=level, **_close_evidence(d, h),
+                             disputed_samples=len(h.get("disputed", ())))}
 
 
 def _read_risk(fields, d: PilotDeployment, root: str):
@@ -189,6 +228,8 @@ def _read_risk(fields, d: PilotDeployment, root: str):
     names = ("daily_locked", "cumulative_locked", "review_required", "unknown_attempts", "unresolved_attempts")
     _sample(fields, names, "PILOT_RISK_UNAVAILABLE", lambda: _risk(state, journal) if state and journal else {},
             sampled_at=fields["pending_reservations"]["sampled_at"])
+    if state and getattr(state, "history", None):
+        _sample(fields, ("schedule",), "PILOT_RISK_UNAVAILABLE", lambda: _schedule(d, state, fields))
     if fields["review_required"]["value"] is False and fields["unresolved_attempts"]["value"] == 0:
         return state
     return None
@@ -264,7 +305,7 @@ def read_status(main, d: PilotDeployment) -> dict:
     _sample(fields, ("valid_until",), "APPROVAL_UNAVAILABLE", lambda: _expiry(d))
     state = _read_risk(fields, d, root)
     expiry = fields["valid_until"]["value"]
-    if not expiry or datetime.fromisoformat(expiry) <= _utc_now():
+    if not expiry or (datetime.fromisoformat(expiry) <= _utc_now() and not getattr(state, "history", None)):
         state = None
     _read_book(fields, main, d, state)
     _sample(fields, ("lease",), "LEASE_UNAVAILABLE", lambda: _lease(d, root))

@@ -19,8 +19,11 @@ def isolate_pacing(monkeypatch):
     monkeypatch.setattr(v2_pilot_quotes, "_last_request", {})
 
 
-def test_eight_symbol_universe_batches_tick_by_tick_streams_at_most_four():
+@pytest.mark.parametrize("trend", [False, True])
+def test_universe_batches_tick_by_tick_streams_at_most_four(trend):
     symbols = ["GLDM", "IEF", "QLD", "QNDX", "SCHD", "SHY", "SPYM", "XLK"]
+    if trend:
+        symbols.insert(0, "DBMF")
     universe = {
         sym: {"signal_symbol": sym, "con_id": 1000 + i, "primary_exchange": "ARCA"}
         for i, sym in enumerate(symbols)
@@ -31,6 +34,7 @@ def test_eight_symbol_universe_batches_tick_by_tick_streams_at_most_four():
     ib.client.getReqId.side_effect = lambda: next(next_id)
     active_tbt: set[int] = set()
     peak_tbt = 0
+    batch_sizes = []
     pending_reqs: list[tuple[str, int]] = []
 
     def req_tbt(req_id, contract, *_):
@@ -56,6 +60,7 @@ def test_eight_symbol_universe_batches_tick_by_tick_streams_at_most_four():
         assert 0 < timeout <= ib.RequestTimeout
         if not pending_reqs:
             return False
+        batch_sizes.append(len(active_tbt))
         batch = list(pending_reqs)
         pending_reqs.clear()
         for kind, req_id in batch:
@@ -76,12 +81,13 @@ def test_eight_symbol_universe_batches_tick_by_tick_streams_at_most_four():
         ib.wrapper.priceSizeTick(first_mkt_id, 2, 50.05, 1)
         assert read(symbols[0]).ask == Decimal(50)
         assert read(symbols[0]).event_time.timestamp() == T - 2
+    assert batch_sizes == ([4, 4, 1] if trend else [4, 4])
     assert peak_tbt == 4
     assert not active_tbt
-    assert ib.client.reqTickByTickData.call_count == 8
-    assert ib.client.cancelTickByTickData.call_count == 8
-    assert ib.client.reqMktData.call_count == 8
-    assert ib.client.cancelMktData.call_count == 8
+    assert ib.client.reqTickByTickData.call_count == len(symbols)
+    assert ib.client.cancelTickByTickData.call_count == len(symbols)
+    assert ib.client.reqMktData.call_count == len(symbols)
+    assert ib.client.cancelMktData.call_count == len(symbols)
     assert ib.original == tuple(getattr(ib.wrapper, name) for name in HOOKS)
 
 

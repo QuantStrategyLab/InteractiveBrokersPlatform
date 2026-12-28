@@ -227,6 +227,9 @@ class Harness:
         calendar = version("pandas_market_calendars")
         fuse_uri = "gs://example-synthetic-test/" + mode + "/fuse"
         limits = LIMITS | dict(target_id=self.target, calendar_version=calendar, fuse_source=fuse_uri)
+        if "lower_limits" in limits:
+            limits["lower_limits"] = limits["lower_limits"] | dict(
+                target_id=self.target, calendar_version=calendar, fuse_source=fuse_uri)
         self.docs = {"pilot-live-cap.v1": CAP, "pilot-execution-limits.v1": json.dumps(limits)}
         self.fuse = dict(
             account_key=BINDING.account_key, broker="ibkr", strategy_id=BINDING.strategy_id,

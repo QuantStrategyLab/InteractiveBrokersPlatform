@@ -83,12 +83,22 @@ def _event_time(row: Element, reference: datetime) -> datetime | None:
     return event if event.tzinfo else event.replace(tzinfo=reference.tzinfo)
 
 
+def _fund_copy(row, funds, account):
+    if funds is None or row.tag != "CashTransaction":
+        return False
+    if row.get("currency") != "USD":
+        return True
+    copy = funds.get(row.get("transactionID"))
+    if copy and (Decimal(row.attrib["amount"]) != Decimal(copy[1]) or row.get("accountId") != account):
+        raise ValueError("flow_identity_conflict")
+    return bool(copy)
+
+
 def _interval_events(
-    report: FlexReport | None, account_id: str, previous_at: datetime, current_at: datetime,
+    report: FlexReport | None, account_id: str, previous_at: datetime, current_at: datetime, *, funds=None,
 ) -> list[Element] | str:
     if report is None:
         return []
-    events: list[Element] = []
     try:
         verify_report_accounts(report, expected_account_ids=(account_id,))
         root = _xml_root(report.content, endpoint="GetStatement")
@@ -101,11 +111,18 @@ def _interval_events(
     sections = ("CashTransactions", "CorporateActions")
     if not _native_accounts_match(statement, account_id, sections):
         return "event_scope_mismatch"
+    return _scoped_events(statement, account_id, previous_at, current_at, funds, sections)
+
+
+def _scoped_events(statement, account_id, previous_at, current_at, funds, sections):
+    events = []
     seen: set[str] = set()
     for section in sections:
         for row in statement.findall(f"./{section}/*"):
             if row.tag != CONFIGURED_COVERAGE_SECTIONS[section]:
                 return "unsupported_flex_row"
+            if _fund_copy(row, funds, account_id):
+                continue
             when = _event_time(row, previous_at)
             if when is None:
                 return "invalid_event_time"
@@ -219,7 +236,7 @@ def reconcile_cash_events(
     current_positions: Mapping[str, int],
     fills: Sequence[PilotFill],
     account_id: str,
-    report: FlexReport | None,
+    report: FlexReport | None, funds=None,
 ) -> CashEventResult:
     """Explain (previous_at, current_at] without changing either snapshot.
 
@@ -239,7 +256,7 @@ def reconcile_cash_events(
     traded, expected_cash = applied
 
     splits: dict[str, int] = {}
-    events = _interval_events(report, account_id, previous_at, current_at)
+    events = _interval_events(report, account_id, previous_at, current_at, funds=funds)
     if isinstance(events, str):
         return CashEventResult(events)
     for row in events:

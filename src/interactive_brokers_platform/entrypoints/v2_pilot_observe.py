@@ -183,7 +183,7 @@ def run_pilot_observe(runtime: ObserveRuntime) -> dict[str, Any]:
                            day_start_nav_usd=str(b.day_start_nav_usd)) for b in candidates],
         )
         reason = "PILOT_PLAN_UNAVAILABLE"
-        plan = preview_plan(runtime.config, snapshot, signal)
+        plan = preview_plan(runtime.config, snapshot, signal, trend_off=runtime.trend_off)
         report["plan"] = plan
         report["reasons"].extend(plan["reasons"])
         if plan["valid"] and not report["reasons"]:
