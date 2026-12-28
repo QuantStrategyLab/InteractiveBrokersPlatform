@@ -223,18 +223,17 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent, *, retry=False) -> 
     _require(isinstance(scaling, CapitalScalingDecision) and (not scaling.state.hold or order.side == "sell" and cycle.limits.books)
              and scaling.lambda_eff == cycle.scaling.lambda_eff and scaling.action == cycle.scaling.action
              and scaling.new_money_to_risk == cycle.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
+    opt_in = cycle.limits.books or cycle.limits.trend
+    # The slow broker reads come first, so that a halt, stop or lost permit
+    # that arrives while they run is still seen by every check below.
+    read_quote = _final_book(cycle, order).__getitem__ if opt_in else cycle.read_quote
     cycle.fuse = cycle.read_fuse()
-    read_quote = cycle.read_quote
 
     def require_open_and_authorized() -> None:
-        nonlocal read_quote
-        opt_in = cycle.limits.books or cycle.limits.trend
         if opt_in or r.control_env is None:
             cycle.session_port.require_open_now()
             cycle.risk.session.require_writer_authority()
             cycle.permit = cycle.control()
-            if opt_in:
-                read_quote = _final_book(cycle, order).__getitem__
             return
         try:
             cycle.risk.session.require_writer_authority()

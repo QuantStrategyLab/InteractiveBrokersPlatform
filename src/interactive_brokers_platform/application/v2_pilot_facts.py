@@ -174,10 +174,11 @@ def _usd_values(rows, account, now, automatic):
             # Either subscription can supply the valid value before the refresh ends.
             continue
         if row.tag in values and values[row.tag] != amount:
-            _require(row.tag == "NetLiquidation")
+            _require(row.tag == "NetLiquidation" or automatic and row.tag in _LOSS_TAGS)
             # Keep the largest observable loss for QPK even on a disputed refresh.
+            # A disputed result is unknown: the equity of the same sample is settled later.
             nav_consistent = False
-            amount = min(values[row.tag], amount)
+            amount = min(values[row.tag], amount) if row.tag == "NetLiquidation" else _MISSING
         values[row.tag] = amount
     if "NetLiquidationByCurrency" in values:
         values["NetLiquidation"] = values.pop("NetLiquidationByCurrency")

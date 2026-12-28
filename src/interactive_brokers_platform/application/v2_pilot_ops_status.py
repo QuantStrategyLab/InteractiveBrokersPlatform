@@ -174,7 +174,25 @@ def _risk(state, journal: dict) -> dict:
     )
 
 
-def _schedule(state, fields):
+def _close_evidence(d: PilotDeployment, h) -> dict:
+    """Describe the last settled close. Missing evidence must not hide the risk fields."""
+    try:
+        saved, _ = load(d.namespace.baseline_state)
+        text, _ = GcsPilotCapStateStore(d.namespace.signal_state).load()
+        signal = strict_json_loads(text)
+        require(saved.registration_sha256 == signal["registration_sha256"] == d.registration_sha256)
+        baseline = saved.baseline
+        require(baseline.trade_date > baseline.pilot_start)
+        level = "lower_" if h["step"] == 2 else ""
+        book = signal.get("book") or {}  # Unset between a month's first close and its rebalance.
+        drawdown = max(Decimal(0), 1 - Decimal(h["index"]) / Decimal(h[level + "peak"]))
+        return dict(date=baseline.flex_through.isoformat(), drawdown=round(float(drawdown), 6),
+                    dd_eff_current=float(h[level + "budget"]), book=book.get("choice"))
+    except Exception:
+        return {}
+
+
+def _schedule(d, state, fields):
     h = state.history
     notices = h.get("notices", {})
     expiry = fields["valid_until"]["value"]
@@ -186,7 +204,7 @@ def _schedule(state, fields):
     if state.max_loss_latched_at or state.daily_latched_at or not expiry or datetime.fromisoformat(expiry) <= _utc_now():
         level = "L4"
     keys = ("step", "floor", "ended", "breach", "trend_ended", "notices")
-    return {"schedule": dict({k: h[k] for k in keys if k in h}, level=level,
+    return {"schedule": dict({k: h[k] for k in keys if k in h}, level=level, **_close_evidence(d, h),
                              disputed_samples=len(h.get("disputed", ())))}
 
 
@@ -210,7 +228,7 @@ def _read_risk(fields, d: PilotDeployment, root: str):
     _sample(fields, names, "PILOT_RISK_UNAVAILABLE", lambda: _risk(state, journal) if state and journal else {},
             sampled_at=fields["pending_reservations"]["sampled_at"])
     if state and getattr(state, "history", None):
-        _sample(fields, ("schedule",), "PILOT_RISK_UNAVAILABLE", lambda: _schedule(state, fields))
+        _sample(fields, ("schedule",), "PILOT_RISK_UNAVAILABLE", lambda: _schedule(d, state, fields))
     if fields["review_required"]["value"] is False and fields["unresolved_attempts"]["value"] == 0:
         return state
     return None

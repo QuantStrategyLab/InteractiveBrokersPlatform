@@ -71,6 +71,16 @@ def _conversion(statement, old, difference):
     return False
 
 
+def _captured(ledger, day, total):
+    """Deposits that the starting value already contained, whatever their order in the statement."""
+    sums = {Decimal(0): []}
+    for key, row in ledger["entries"].items():
+        if row[0] <= day and row[2] == "DEP":
+            for value, keys in list(sums.items()):
+                sums.setdefault(value + amount(row[1]), [*keys, key])
+    return sums.get(total)
+
+
 def _bridge(m, statement, old, cash, fill):
     ledger = booked(statement, old, m.through)
     trades = m.ledger["executions"]["records"]
@@ -84,13 +94,9 @@ def _bridge(m, statement, old, cash, fill):
     if not difference:
         return old, None
     if old.trade_date == old.pilot_start:
-        captured, total = [], Decimal(0)
-        for key, row in ledger["entries"].items():
-            if row[0] <= old.trade_date.isoformat() and row[2] == "DEP":
-                captured.append(key)
-                total += amount(row[1])
-                if total == -difference:
-                    return replace(old, ledger=dict(old.ledger, captured=captured)), None
+        captured = _captured(ledger, old.trade_date.isoformat(), -difference)
+        if captured:
+            return replace(old, ledger=dict(old.ledger, captured=captured)), None
     if _conversion(statement, old, difference) or difference == m.confirmed:
         return old, difference
     raise ValueError("cash_mismatch")

@@ -32,6 +32,11 @@ class FlexCloseFacts(PilotRiskFacts):
     interval: tuple | None = None
 
 
+def _recognise(state, h, limits, old, value, day, stamp):
+    basis = _LossBasis(old.day_start_nav_usd, state.first_day, None, None, None, value)
+    return _pilot_schedule.observe(replace(state, history=h), limits, basis, day, stamp)
+
+
 def _replay(state, limits, interval, now):
     old, candidate, *fresh = interval
     h = state.history.copy()
@@ -43,6 +48,11 @@ def _replay(state, limits, interval, now):
             continue
         sample = sample.copy()
         value = _confirmed_pnl(sample, limits, old, candidate)
+        stamp = datetime.fromisoformat(sample["at"]) if "at" in sample else now
+        if "certain" in sample:
+            # Only the difference between the readings is open, not this loss.
+            state = _recognise(state, h, limits, old, Decimal(sample.pop("certain")), day, stamp)
+            h = state.history
         if value is None:
             if not fresh:
                 raise PilotCapRejected(_REVIEW)
@@ -51,9 +61,7 @@ def _replay(state, limits, interval, now):
                 later.append(dict(sample, sessions=age))
                 continue
             value = max(Decimal(sample["delta"]), fresh[0] - limits.initial_nav_usd - fresh[1])
-        stamp = datetime.fromisoformat(sample["at"]) if "at" in sample else now
-        basis = _LossBasis(old.day_start_nav_usd, state.first_day, None, None, None, value)
-        state = _pilot_schedule.observe(replace(state, history=h), limits, basis, day, stamp)
+        state = _recognise(state, h, limits, old, value, day, stamp)
         h = state.history
     if later:
         h["disputed"] = later
@@ -77,7 +85,8 @@ def _confirmed_pnl(sample, limits, old, candidate):
         movement = Decimal(raw["movement"]) if "movement" in raw else (
             Decimal(raw.get("TotalCashValue", "NaN")) - old.cash_usd)
         if movement.is_finite() and low <= movement <= high and movement:
-            if movement > 0 and delta < movement:
+            # Equity can show more of several movements than cash does.
+            if movement != low and delta < movement:
                 sample["delta"] = str(delta - movement)
                 return None
             return delta - movement
@@ -85,6 +94,7 @@ def _confirmed_pnl(sample, limits, old, candidate):
     tolerance = limits.pnl_tolerance_usd
     if not low - tolerance <= delta - pnl <= high + tolerance:
         sample["delta"] = str(min(delta, pnl))
+        sample["certain"] = str(max(delta - low, pnl))
         return None
     return min(pnl, delta - min(high, max(low, delta - pnl)))
 
@@ -134,6 +144,8 @@ def _revised(state, limits, old, candidate, now):
     # clearing a breach or lowering a previously observed peak.
     original = state.history
     h = dict(original, index="1", peak="1", flow="0")
+    # The history of the lower step starts at the breach, not before it.
+    lower = {key: h.pop(key) for key in ("lower_peak", "lower_budget") if key in h}
     state = replace(state, history=h, day_start_nav_usd=state.initial_nav_usd)
     for day in sorted(previous):
         nav, flow = map(Decimal, records[day])
@@ -143,8 +155,11 @@ def _revised(state, limits, old, candidate, now):
                 ctx.traps[Inexact] = False
                 _pilot_schedule._close(state.history, state, limits, basis)
         else:
+            state.history.update(lower)
+            lower = {}
             state = _pilot_schedule.observe(state, limits, basis, date.fromisoformat(day), now, close=True)
         state = replace(state, day_start_nav_usd=nav)
+    state.history.update(lower)
     state.history["peak"] = str(max(Decimal(state.history["peak"]), Decimal(original["peak"])))
     return state
 
