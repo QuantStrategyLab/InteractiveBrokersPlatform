@@ -193,9 +193,12 @@ def _pilot(monkeypatch, paper, backend):
         backend.put(d.approval_prefix + name, text.encode())
     if paper:
         backend.put(PERMIT, _text().encode())
+    else:
+        backend.put(d.namespace.stop_object, _text().replace("paper", "live").encode())
     p.runtime = replace(p.runtime, read_document=wiring.read_document, read_halt=wiring.read_halt,
                         fuse=status.fuse_source(wiring, p.runtime.approved().limits, p.ib.now.date()),
-                        paper_permit=status.paper_permit_reader(d, p.runtime.now) if paper else None)
+                        paper_permit=status.paper_permit_reader(d, p.runtime.now) if paper else None,
+                        live_permit=status.permit_reader(d, p.runtime.now) if not paper else None)
     return p, d
 
 
@@ -303,7 +306,9 @@ def test_storage_http_budget(monkeypatch, paper, milliseconds):
         assert age == timedelta(milliseconds=milliseconds * (end - start)) <= timedelta(seconds=10)
         ages = receipt.evidence.decision.final.quote_age_seconds
         assert len(ages) == 8 and all(c.result == "passed" and Decimal(c.value) <= 10 for c in ages.values())
-        assert backend.requests[end - 1] == ((PERMIT, "download") if paper else ("control", "get"))
+        assert backend.requests[end - 1] == (d.namespace.stop_object, "download")
+        if not paper:
+            assert backend.requests[end - 3:end - 1] == [("control", "get"), (d.namespace.stop_object, "metadata")]
         assert any("/smoke/" in uri and action == "metadata" for uri, action in backend.requests[:start])
         assert not any("/smoke/" in uri and action != "upload" for uri, action in backend.requests[start:end])
         for stop, writer, lease in ((first, 29, 21), (end, 37, 27)):
@@ -311,7 +316,8 @@ def test_storage_http_budget(monkeypatch, paper, milliseconds):
             assert sum("/account_writer_ownership/" in uri for uri in reads) == writer
             assert reads.count(p.runtime.lease_state) == lease
         totals.append(len(backend.requests))
-        assert (first - start, end - start) == ((92, 125) if step == 0 else (93, 126))
+        extra = 0 if paper else 2  # Generation-pinned metadata and media reads for the LIVE permit.
+        assert (first - start, end - start) == ((92, 125 + extra) if step == 0 else (93, 126 + extra))
         print(d.mode, milliseconds, step, totals[-1], first - start, end - start, age)
         _fill(p)
     assert totals[-1] > totals[1] > totals[0]

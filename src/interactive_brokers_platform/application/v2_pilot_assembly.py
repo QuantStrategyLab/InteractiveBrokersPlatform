@@ -65,6 +65,7 @@ def _assemble(
         quote_source=source, quote_evidence=evidence, read_halt=wiring.read_halt, read_heartbeats=read_heartbeats,
         build_scaling_reader=signals.build_scaling_reader if signals else _no_execution,
         plan=signals.plan if signals else _no_execution, now=now,
+        settle_only=signals is not None and env.get(PREFIX + "SETTLE_ONLY") == "true",
         control_env=None if paper else env, live_namespace=d.peer_namespace if paper else None,
         paper_approval=PaperApproval(d.namespace, limits, d.service_name) if paper else None,
         **wiring.status_inputs(now, env),

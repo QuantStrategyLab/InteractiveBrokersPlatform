@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, TypedDict
 
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common.jsonio import strict_json_loads
-from quant_platform_kit.common.runtime_control_client import PilotControlPermit, PilotControlRejected
+from quant_platform_kit.common.runtime_control_client import DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected
 from quant_platform_kit.markets.sessions import resolve_market_session
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, PilotFuseSource
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits
@@ -23,6 +23,7 @@ from .v2_pilot_facts import OrderKeys, _ET
 from .v2_pilot_flex import flex_readers
 from .v2_pilot_order_keys import order_key_reader
 from .v2_pilot_storage import storage_client
+from .v2_pilot_trade_evidence import revisions
 from .v2_pilot_wiring_config import PilotDeployment, PilotWiringError
 
 if TYPE_CHECKING:
@@ -35,6 +36,7 @@ class PilotStatusInputs(TypedDict):
     read_order_keys: Callable[[], OrderKeys]
     fuse: PilotFuseSource
     paper_permit: Callable[[], PilotControlPermit] | None
+    live_permit: Callable[[], PilotControlPermit] | None
     max_observation_gap: timedelta
 
 
@@ -86,9 +88,9 @@ def fuse_source(wiring: PilotWiring, limits: PilotExecutionLimits, day: date) ->
         return source
 
 
-def _permit(text: str) -> tuple[int, bool]:
+def _permit(text: str, mode: str = "paper") -> tuple[int, bool]:
     raw = strict_json_loads(text)
-    if set(raw) != {"schema_version", "enabled", "stop_revision"} or raw["schema_version"] != "pilot-paper-permit.v1":
+    if set(raw) != {"schema_version", "enabled", "stop_revision"} or raw["schema_version"] != f"pilot-{mode}-permit.v1":
         raise PilotControlRejected()
     revision, enabled = raw["stop_revision"], raw["enabled"]
     if type(revision) is not int or revision < 1 or type(enabled) is not bool:
@@ -100,17 +102,25 @@ def _permit(text: str) -> tuple[int, bool]:
 _STOPS: dict[str, tuple[int, int, bool, datetime]] = {}
 
 
-class PaperPermitDisabled(PilotControlRejected):
+class PermitDisabled(PilotControlRejected):
+    """An authenticated disabled object retains the ordinary rejection code."""
+
+
+class PaperPermitDisabled(PermitDisabled):
     """Confirmed stop for Owner recovery, with the ordinary PAPER refusal code."""
 
 
 def paper_permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Callable[[], PilotControlPermit]:
     if d.mode != "paper":
         raise PilotWiringError("paper_permit_mode")
+    return permit_reader(d, now)
+
+
+def permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Callable[[], PilotControlPermit]:
     uri = d.namespace.stop_object
     GcsPilotCapStateStore._parse_uri(uri)
 
-    def paper_permit() -> PilotControlPermit:
+    def read() -> PilotControlPermit:
         try:
             with _LOCK:
                 as_of = now()
@@ -118,7 +128,7 @@ def paper_permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Call
                 text, generation = store.load()  # download uses if_generation_match
                 if text is None or type(generation) is not int or generation < 1:
                     raise PilotControlRejected()
-                revision, enabled = _permit(text)
+                revision, enabled = _permit(text, d.mode)
                 prior = _STOPS.get(uri)
                 if prior is None or generation != prior[0]:
                     if prior and revision <= prior[1]:
@@ -127,17 +137,37 @@ def paper_permit_reader(d: PilotDeployment, now: Callable[[], datetime]) -> Call
                 elif (revision, enabled) != prior[1:3]:
                     raise PilotControlRejected()
                 if not enabled:
-                    raise PaperPermitDisabled()
+                    if d.mode == "paper":
+                        raise PaperPermitDisabled()
+                    raise PermitDisabled()
                 return PilotControlPermit(
                     "ibkr", d.binding.account_key, d.target_id, d.binding.strategy_id, d.risk_tier,
                     generation, revision, revision, as_of, _STOPS[uri][3],
                 )
-        except PaperPermitDisabled:
+        except PermitDisabled:
             raise
         except Exception:
             raise PilotControlRejected() from None
 
-    return paper_permit
+    return read
+
+
+def verify_permit(r, batch: PilotControlPermit | None, console: PilotControlPermit | None, checks) -> PilotControlPermit:
+    read = r.live_permit if r.control_env is not None else r.paper_permit
+    if read is None:
+        raise PilotControlRejected()
+    permit = read()
+    if not isinstance(permit, PilotControlPermit):
+        raise PilotControlRejected()
+    revisions(checks, console or permit)
+    if (abs(r.now() - permit.as_of) > timedelta(seconds=DEFAULT_TIMEOUT_SECONDS)
+            or permit.updated_at > permit.as_of or min(permit.revision, permit.stop_revision) < 1
+            or (permit.platform, permit.account, permit.target_id, permit.strategy_profile, permit.risk_tier)
+            != ("ibkr", r.binding.account_key, r.target_id, r.binding.strategy_id, r.risk_tier)
+            or (batch and (permit.revision, permit.risk_revision, permit.stop_revision, permit.updated_at)
+                != (batch.revision, batch.risk_revision, batch.stop_revision, batch.updated_at))):
+        raise PilotControlRejected()
+    return permit
 
 
 def status_inputs(wiring: PilotWiring, now: Callable[[], datetime], env: Mapping[str, str]) -> PilotStatusInputs:
@@ -149,6 +179,7 @@ def status_inputs(wiring: PilotWiring, now: Callable[[], datetime], env: Mapping
         read_flex=activity, read_trade_confirmations=confirmations,
         read_order_keys=order_key_reader(d, wiring.broker(), now),
         fuse=fuse_source(wiring, limits, instant.astimezone(_ET).date()),
-        paper_permit=paper_permit_reader(d, now) if d.mode == "paper" else None,
+        paper_permit=permit_reader(d, now) if d.mode == "paper" else None,
+        live_permit=permit_reader(d, now) if d.mode == "live" else None,
         max_observation_gap=d.max_observation_gap,
     )

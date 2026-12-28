@@ -281,6 +281,7 @@ class Harness:
                 "RUNTIME_CONTROL_CONFIG_READ_TOKEN": "<test>", "RUNTIME_CONTROL_ACCOUNT_KEY": BINDING.account_key,
             },
             paper_permit=self.paper_permit if paper else None,
+            live_permit=None if paper else self.live_permit,
             live_namespace=PilotNamespace("other", "other-account", "other-switch", "other-marker",
                                           "other-cap", "other-stop", "other-baseline", "other-signals") if paper else None,
         )
@@ -302,6 +303,10 @@ class Harness:
         setattr(response, "geturl", lambda: req.full_url)
         setattr(response, "headers", {"Cache-Control": "private, no-store"})
         return response
+
+    def live_permit(self):
+        return PilotControlPermit("ibkr", BINDING.account_key, self.target, BINDING.strategy_id,
+                                  self.tier, 10, 1, 1, self.ib.now, NOW)
 
     def paper_permit(self):
         return PilotControlPermit("ibkr", BINDING.account_key, self.target, BINDING.strategy_id,

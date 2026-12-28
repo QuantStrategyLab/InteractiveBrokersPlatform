@@ -1,4 +1,4 @@
-"""Read-only V2 decisions for an observed pilot account."""
+"""Checkpoint-bound V2 decisions for an observed pilot account."""
 
 from __future__ import annotations
 
@@ -12,12 +12,14 @@ from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError
 
 from .v2_paper_service import build_v2_simplified_target_weights, compute_whole_share_deviation_pp
+from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_children import ChildLookup
 from .v2_pilot_facts import PilotSnapshot, _ET
 from .v2_pilot_plan import V2Weights, build_pilot_planner, build_scaling_reader, scaling_decision, signal_prices
+from .v2_pilot_run_lease import track_writes
 from .v2_pilot_runtime import PilotPlan
 from .v2_pilot_signal_inputs import signal_date_for
-from .v2_pilot_signal_state import SignalError, SignalState, load_signal, portfolio
+from .v2_pilot_signal_state import SignalError, SignalState, load_signal, portfolio, save_signal
 
 
 @dataclass(frozen=True)
@@ -80,7 +82,7 @@ def checkpoint_weights(
 
 
 def _checkpoint_weights(checkpoint, snapshot, scaling, table) -> V2Weights:
-    if checkpoint.signal_date.month == checkpoint.state.trade_date.month:
+    if checkpoint.state.initial_build is None and checkpoint.signal_date.month == checkpoint.state.trade_date.month:
         if snapshot.risk.exposure.working:
             return V2Weights({}, {}, False, ("working_orders_present",), rebalance=False)
         return V2Weights({}, {}, True, (), rebalance=False)
@@ -98,20 +100,34 @@ class PilotSignals:
     now: Callable[[], datetime]
     _bound: _Checkpoint | None = None
 
-    def bind(self) -> PilotSignals:
-        """One lease, one checkpoint and one verified portfolio across all three plans."""
-        return replace(self, _bound=_Checkpoint(self._read()))
+    def bind(self, signal_date: date, guard: _BoundGuard) -> PilotSignals:
+        """Pin the first execution session before any opportunity can be claimed."""
+        state, version = self._load()
+        if signal_date != signal_date_for(state.trade_date):
+            raise PilotLimitError("INVALID_SIGNAL_DATE")
+        if state.initial_build == "pending":
+            # Month open already has an ordinary rebalance. Both paths expire on roll.
+            build = state.trade_date.isoformat() if signal_date.month == state.trade_date.month else None
+            state = replace(state, initial_build=build)
+            track_writes()
+            try:
+                save_signal(self.uri, state, self.registration_sha256, version, guard)
+            except Exception:
+                raise PilotLimitError("PILOT_SIGNAL_STATE_UNAVAILABLE") from None
+            track_writes(enabled=False)
+        return replace(self, _bound=_Checkpoint(state))
 
-    def _read(self) -> SignalState:
-        if self._bound is not None:
-            return self._bound.state
+    def _load(self) -> tuple[SignalState, int]:
         try:
-            state, _ = load_signal(self.uri, self.registration_sha256, self.risk_tier)
+            state, version = load_signal(self.uri, self.registration_sha256, self.risk_tier)
             if state.trade_date != self.now().astimezone(_ET).date():
                 raise ValueError
-            return state
+            return state, version
         except Exception:
             raise PilotLimitError("PILOT_SIGNAL_STATE_UNAVAILABLE") from None
+
+    def _read(self) -> SignalState:
+        return self._bound.state if self._bound is not None else self._load()[0]
 
     def build_scaling_reader(self) -> Callable[[], CapitalScalingDecision]:
         return build_scaling_reader(lambda: self._read().scaling)

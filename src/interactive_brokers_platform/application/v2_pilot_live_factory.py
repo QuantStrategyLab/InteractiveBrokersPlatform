@@ -18,11 +18,10 @@ from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import PilotOrderEvidence, blocking
 from quant_platform_kit.common.runtime_control_client import (
-    DEFAULT_TIMEOUT_SECONDS, PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
+    PilotControlPermit, PilotControlRejected, require_pilot_runtime_control,
 )
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardedExecutionPort, SessionGuardRejected
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
-from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseEvidence, PilotFuseRejected
 from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, evaluate_pilot_targets
 
@@ -30,16 +29,16 @@ from . import v2_pilot_baseline as baselines
 from .v2_pilot_day_roll import prepare_day
 from .v2_pilot_decision import PilotPlanning
 from .v2_pilot_bound_guard import _BoundGuard
-from .v2_pilot_children import CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ordinary_child
+from .v2_pilot_children import CANCEL_OUTCOME, CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ordinary_child
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_commission_wait import read_with_commission_wait
 from .v2_pilot_facts import PilotSnapshot, _ET, collect_pilot_facts
-from .v2_pilot_live_orders import final_check, prepare_order, submit_reserved
+from .v2_pilot_live_orders import check_cancel_stops, final_check, final_cancel, prepare_order, submit_reserved
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _OrderBook, _WorkingAttempt, _identity
 from .v2_pilot_smoke import SMOKE_REVIEW, claim_smoke, smoke_key, smoke_pending, working_smoke
-from .v2_pilot_status import session_state
+from .v2_pilot_status import PermitDisabled, session_state, verify_permit
 from .v2_pilot_storage import claim_opportunity
-from .v2_pilot_trade_evidence import TradeEvidence, full_evidence, read_fuse, revisions
+from .v2_pilot_trade_evidence import TradeEvidence, full_evidence, read_fuse
 from .v2_pilot_settlement import _grant_gate, _lock_reasons, _reconcile_pilot_orders, _release_refused
 from .v2_pilot_market import PLACEMENT_CLOSED, PilotMarketDecision, read_pilot_market
 from .v2_pilot_quotes import live_batch
@@ -66,10 +65,17 @@ _MAX_ACK_TIMEOUT_SECONDS = 30.0
 
 def build_pilot_cycle(
     runtime: PilotRuntime, *, run_lease: Lease | None = None, trade: TradeEvidence | None = None,
-) -> _PilotCycle:
+) -> _SettlementCycle:
     """Without an entry lease the cycle can only be inspected, never executed."""
     cycle = verified_cycle(runtime, run_lease, trade=trade)
-    cycle.batch = cycle.control()
+    try:
+        cycle.batch = cycle.control()
+    except (PilotControlRejected, OSError) as exc:
+        if run_lease is None or not runtime.settle_only:
+            raise
+        disabled = isinstance(exc, PermitDisabled) or getattr(exc, "reason", None) == "PILOT_STOP_ACTIVE"
+        cycle.trade.decision.settle_only = {cycle.control_source: "off" if disabled else "unavailable"}
+        return _SettlementCycle(runtime, cycle.config, run_lease, cycle.trade)
     if run_lease is None:
         cycle.read_fuse()
     return cycle
@@ -91,11 +97,9 @@ def verified_cycle(
     return cycle
 
 
-class _PilotCycle:
-    permit: PilotControlPermit
+class _SettlementCycle:
+    """Account observation and settlement without a planner, cancellation path or execution port."""
     fuse: PilotFuseEvidence
-    scaling: CapitalScalingDecision
-    read_scaling: Callable[[], CapitalScalingDecision]
 
     def __init__(self, runtime: PilotRuntime, config: PilotRuntimeConfig, run_lease: Lease | None, trade: TradeEvidence):
         self.run_lease, self.trade = run_lease, trade
@@ -106,52 +110,14 @@ class _PilotCycle:
         self.store = PilotJournalStore(local_dir=None, cloud_prefix_uri=runtime.namespace.execution_marker)
         self.settlement = _PilotSettlementStore(self.store, account_id=config.account_id, profile=runtime.binding.strategy_id)
         self.cap = PilotStore(runtime.namespace.capital_state)
-        self.batch: PilotControlPermit | None = None
         self.reconciliation = PilotReconciliation()
         self.checked_at: datetime | None = None
         self.submitted = 0
         self.cancel_attempted = False
         self.child_alerts: set[str] = set()
-        self.smoke_order: OrderIntent | None = None
 
     def read_identity(self, *, capture_only: bool = False) -> PaperIdentity:
-        r = self.r
-        observed = r.read_identity()
-        live = r.guard.mode == "pilot_live"
-        mode = "live" if live else "paper"
-        _require(observed.broker is r.ib and observed.namespace == r.namespace and observed.account_key == r.binding.account_key
-                 and observed.target_id == r.target_id and observed.gateway_mode == mode
-                 and observed.permission_source == mode and observed.live_credentials is live
-                 and (observed.live_write_access is live or (capture_only and live and observed.live_write_access is False))
-                 and tuple(r.ib.managedAccounts()) == (self.config.account_id,),
-                 "PILOT_IDENTITY_MISMATCH")
-        return observed
-
-    def control(self) -> PilotControlPermit:
-        r, batch = self.r, self.batch
-        if r.control_env is not None:
-            permit = require_pilot_runtime_control(
-                platform="ibkr", account=r.binding.account_key, expected_target_id=r.target_id,
-                expected_profile=r.binding.strategy_id, expected_risk_tier=r.risk_tier,
-                env=r.control_env, batch=batch, now=r.now(),
-            )
-            revisions(self.trade.checks, permit)
-            return permit
-        # QRS's live endpoint cannot authorize a PAPER order.
-        if r.paper_permit is None:
-            raise PilotControlRejected()
-        permit = r.paper_permit()
-        if not isinstance(permit, PilotControlPermit):
-            raise PilotControlRejected()
-        revisions(self.trade.checks, permit)
-        if (abs(r.now() - permit.as_of) > timedelta(seconds=DEFAULT_TIMEOUT_SECONDS)
-                or permit.updated_at > permit.as_of or min(permit.revision, permit.stop_revision) < 1
-                or (permit.platform, permit.account, permit.target_id, permit.strategy_profile, permit.risk_tier)
-                != ("ibkr", r.binding.account_key, r.target_id, r.binding.strategy_id, r.risk_tier)
-                or (batch and (permit.revision, permit.risk_revision, permit.stop_revision, permit.updated_at)
-                    != (batch.revision, batch.risk_revision, batch.stop_revision, batch.updated_at))):
-            raise PilotControlRejected()
-        return permit
+        return self.r.verified_identity(self.config, capture_only=capture_only)
 
     def read_fuse(self):
         r = self.r
@@ -253,6 +219,100 @@ class _PilotCycle:
         self.trade.reconciliation = self.reconciliation
         return filled_intent
 
+    def _start(self, signal_date: date) -> PilotCycleResult:
+        r = self.r
+        _require(type(signal_date) is date and signal_date <= self.day, "INVALID_SIGNAL_DATE")
+        # Observation uses the account journal without creating an order intent or grant.
+        self.risk = self._guard(submission_binding_digest({"observe": r.approval_id, "day": self.day.isoformat()}))
+        try:
+            self.report = r.read_flex()
+        except Exception:
+            return self.trade.blocked(("PILOT_FLEX_UNAVAILABLE",))
+        if result := prepare_day(replace(r, read_flex=lambda: self.report), self.config, self.risk, self.day):
+            return result
+        result = None
+        try:
+            with ExitStack() as self.quotes:
+                self.read_quote = self.quotes.enter_context(r.open_quotes(self.limits))
+                result = self._execute(signal_date)
+        except Exception:
+            if self.cancel_attempted:
+                return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,), interrupted=True))
+            # A disconnect can also break cancellation after an unknown submission.
+            if result is None or result.status != "unknown":
+                raise
+        return result
+
+    def _execute(self, signal_date: date) -> PilotCycleResult:
+        self._observe()
+        _require(self.reconciliation.fills != "unresolved" and self.reconciliation.orders != "unresolved", _REVIEW)
+        return PilotCycleResult("completed", (), self._evidence(()))
+
+    def _evidence(self, alerts: tuple[str, ...], *, interrupted=False) -> PilotCycleEvidence:
+        return full_evidence(self, alerts, interrupted=interrupted)
+
+    def run(self, *, signal_date: date, approval: PaperApproval, guard: V2PreSubmitGuardConfig) -> PilotCycleResult:
+        _require(guard == self.r.guard and approval == self.r.paper_approval)
+        return self.execute(signal_date)
+
+    def execute(self, signal_date: date) -> PilotCycleResult:
+        try:
+            result = self._start(signal_date)
+        except PilotLimitError as exc:
+            result = self.trade.blocked((exc.code,))
+        except PilotCapRejected as exc:
+            try:
+                record = self._evidence if self.reconciliation.orders == "unresolved" else self.trade.evidence
+                evidence = record(exc.reasons, interrupted=True)
+            except PilotCapRejected as unavailable:
+                result = self.trade.blocked(tuple(dict.fromkeys((*exc.reasons, *unavailable.reasons))))
+            else:
+                result = PilotCycleResult("blocked", exc.reasons, evidence)
+        except AccountSubmissionError:
+            status = "unknown" if self.submitted else "blocked"
+            reasons = ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",)
+            result = PilotCycleResult(status, reasons, self.trade.evidence(reasons, interrupted=True))
+        except V2PreSubmitBlocked as exc:
+            result = self.trade.blocked(exc.reason_codes)
+        except (PilotControlRejected, PilotFuseRejected, SessionGuardRejected) as exc:
+            result = self.trade.blocked((exc.reason,))
+        if self.submitted > 0 and result.status == "blocked":
+            return replace(result, status="unknown", reasons=(*result.reasons, _REVIEW))
+        if result.status == "completed" and self.trade.decision.settle_only:
+            return replace(result, reasons=("PILOT_SETTLE_ONLY",))
+        return result
+
+
+class _PilotCycle(_SettlementCycle):
+    permit: PilotControlPermit
+    scaling: CapitalScalingDecision
+    read_scaling: Callable[[], CapitalScalingDecision]
+    batch: PilotControlPermit | None = None
+    object_batch: PilotControlPermit | None = None
+    smoke_order: OrderIntent | None = None
+
+    def _start(self, signal_date: date) -> PilotCycleResult:
+        _require(self.batch is not None)
+        return super()._start(signal_date)
+
+    def control(self) -> PilotControlPermit:
+        r, batch = self.r, self.object_batch
+        console = None
+        if r.control_env is not None:
+            self.control_source = "runtime"
+            console = require_pilot_runtime_control(
+                platform="ibkr", account=r.binding.account_key, expected_target_id=r.target_id,
+                expected_profile=r.binding.strategy_id, expected_risk_tier=r.risk_tier,
+                env=r.control_env, batch=self.batch, now=r.now(),
+            )
+            if not isinstance(console, PilotControlPermit):
+                raise PilotControlRejected()
+        self.control_source = "permit"
+        permit = verify_permit(r, batch, console, self.trade.checks)
+        if batch is None:
+            self.object_batch = permit
+        return console or permit
+
     def _intent(self, signal_date: date, targets: Mapping[str, Decimal]) -> str:
         metadata = dict(signal_date=signal_date.isoformat(), trade_date=self.day.isoformat(),
                         allocation={symbol: str(weight) for symbol, weight in targets.items()})
@@ -328,31 +388,6 @@ class _PilotCycle:
     def submit_order(self, order: OrderIntent) -> ExecutionReport:
         return submit_reserved(self, order)
 
-    def _start(self, signal_date: date) -> PilotCycleResult:
-        r = self.r
-        _require(self.batch is not None)
-        _require(type(signal_date) is date and signal_date <= self.day, "INVALID_SIGNAL_DATE")
-        # Observation uses the account journal without creating an order intent or grant.
-        self.risk = self._guard(submission_binding_digest({"observe": r.approval_id, "day": self.day.isoformat()}))
-        try:
-            self.report = r.read_flex()
-        except Exception:
-            return self.trade.blocked(("PILOT_FLEX_UNAVAILABLE",))
-        if result := prepare_day(replace(r, read_flex=lambda: self.report), self.config, self.risk, self.day):
-            return result
-        result = None
-        try:
-            with ExitStack() as self.quotes:
-                self.read_quote = self.quotes.enter_context(r.open_quotes(self.limits))
-                result = self._execute(signal_date)
-        except Exception:
-            if self.cancel_attempted:
-                return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,), interrupted=True))
-            # A disconnect can also break cancellation after an unknown submission.
-            if result is None or result.status != "unknown":
-                raise
-        return result
-
     def _cancel_open(self, signal_date: date) -> PilotCycleResult | None:
         state = self.risk.read_state()
         if len(state.pending) != 1 or blocking(_lock_reasons(state), True):
@@ -363,6 +398,10 @@ class _PilotCycle:
             return None
         request = self.settlement._read(aid, CANCEL_REQUEST)
         if request is not None:
+            if self.r.control_env is not None:
+                outcome = self.settlement._read(aid, CANCEL_OUTCOME)
+                if outcome and outcome.get("outcome") == "not_sent":
+                    return self.trade.blocked((_REVIEW,))
             return self._cancel_pending(request)
         if not self.market.placement_closed(self.r.now()):
             ack = self.settlement._read(aid, "pilot_ack")
@@ -386,19 +425,7 @@ class _PilotCycle:
         return None
 
     def _check_cancel_stops(self) -> None:
-        self.control()
-        r = self.r
-        try:
-            marker = r.read_halt()
-        except Exception:
-            raise SessionGuardRejected("CENTRAL_HALT_LOAD_FAILED") from None
-        try:
-            halt = evaluate_central_halt(
-                marker, now=r.now(), max_age=r.guard.halt_max_age, clock_skew=r.guard.halt_clock_skew,
-            )
-        except Exception:
-            raise SessionGuardRejected("CENTRAL_HALT_EVALUATION_FAILED") from None
-        _require(not halt.halted, f"CENTRAL_HALT:{halt.reason}")
+        check_cancel_stops(self)
 
     def _cancel_pending(self, request) -> PilotCycleResult:
         alerts = () if request.get("end_of_day") else ("PILOT_REQUOTE_PENDING",)
@@ -419,11 +446,13 @@ class _PilotCycle:
         if self.market.placement_closed(now):
             request["end_of_day"] = True
         if self.settlement._create(aid, CANCEL_REQUEST, request) is True:
-            _require(self.r.now() < close, "FUSE_SESSION_BLOCKED")
+            final_cancel(self, aid, close)
             self.cancel_attempted = True
             self.trade.cancel_calls += 1
             if self.r.ib.cancelOrder(order) is None:
                 return PilotCycleResult("unknown", (_REVIEW,), self.trade.evidence((_REVIEW,), interrupted=True))
+            if self.r.control_env is not None:
+                self.settlement._create(aid, CANCEL_OUTCOME, {"outcome": "sent"})
         return self._cancel_pending(request)
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
@@ -534,6 +563,9 @@ class _PilotCycle:
 
     def _refused(self, exc: SessionGuardRejected) -> PilotCycleResult:
         reasons = exc.__cause__.reasons if isinstance(exc.__cause__, PilotCapRejected) else (exc.reason,)
+        if isinstance(exc.__cause__, AccountSubmissionError):
+            # A definite non-submission does not grant authority to settle it.
+            self.risk.session.require_writer_authority()
         if self.trade.observation_pending:
             return self._failed_order("Rejected", reasons)
         grant = self.risk.grant
@@ -565,35 +597,3 @@ class _PilotCycle:
             str(version), self.risk.reservation_id, self.risk.grant.attempt_id,
             str(self.permit.stop_revision) if self.checked_at else None, self.checked_at, status,
         ))
-
-    def _evidence(self, alerts: tuple[str, ...], *, interrupted=False) -> PilotCycleEvidence:
-        return full_evidence(self, alerts, interrupted=interrupted)
-
-    def run(self, *, signal_date: date, approval: PaperApproval, guard: V2PreSubmitGuardConfig) -> PilotCycleResult:
-        _require(guard == self.r.guard and approval == self.r.paper_approval)
-        return self.execute(signal_date)
-
-    def execute(self, signal_date: date) -> PilotCycleResult:
-        try:
-            result = self._start(signal_date)
-        except PilotLimitError as exc:
-            result = self.trade.blocked((exc.code,))
-        except PilotCapRejected as exc:
-            try:
-                record = self._evidence if self.reconciliation.orders == "unresolved" else self.trade.evidence
-                evidence = record(exc.reasons, interrupted=True)
-            except PilotCapRejected as unavailable:
-                result = self.trade.blocked(tuple(dict.fromkeys((*exc.reasons, *unavailable.reasons))))
-            else:
-                result = PilotCycleResult("blocked", exc.reasons, evidence)
-        except AccountSubmissionError:
-            status = "unknown" if self.submitted else "blocked"
-            reasons = ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",)
-            result = PilotCycleResult(status, reasons, self.trade.evidence(reasons, interrupted=True))
-        except V2PreSubmitBlocked as exc:
-            result = self.trade.blocked(exc.reason_codes)
-        except (PilotControlRejected, PilotFuseRejected, SessionGuardRejected) as exc:
-            result = self.trade.blocked((exc.reason,))
-        if self.submitted > 0 and result.status == "blocked":
-            return replace(result, status="unknown", reasons=(*result.reasons, _REVIEW))
-        return result

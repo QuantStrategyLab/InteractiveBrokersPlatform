@@ -1,6 +1,7 @@
 """Offline first-session ops calls with real approvals, leases and state."""
 
 from dataclasses import replace
+from datetime import date
 from hashlib import sha256
 from importlib.metadata import version
 import json
@@ -19,7 +20,7 @@ from interactive_brokers_platform.application import v2_pilot_route_auth as auth
 from interactive_brokers_platform.application import v2_pilot_signal_inputs as inputs
 from interactive_brokers_platform.application import v2_pilot_status as status
 from interactive_brokers_platform.application.v2_pilot_baseline import REVIEW, load
-from interactive_brokers_platform.application.v2_pilot_signal_state import load_signal
+from interactive_brokers_platform.application.v2_pilot_signal_state import SignalState, load_signal
 from interactive_brokers_platform.application.v2_pilot_wiring import CONTROL_TOKEN_ENV, PilotWiring
 from interactive_brokers_platform.application.v2_pilot_wiring_config import (
     PREFIX, REGISTRATION, PilotWiringError, load_deployment,
@@ -105,8 +106,10 @@ def service(request, monkeypatch, strategy_module_factory):
     monkeypatch.setattr(auth.storage, "Client", storage)
     signals = Mock(side_effect=AssertionError)
     monkeypatch.setattr(PilotWiring, "signals", signals)
-    days = inputs.sessions(NOW.date())[-201:-1]
+    inputs.signal_inputs.cache_clear()
+    days = inputs.sessions(NOW.date())
     prices = Mock(return_value=dict.fromkeys(days, 100.0))
+    prices.return_value[date(2026, 10, 30)] = 110.
     monkeypatch.setattr(inputs, "_prices", prices)
     client = main.app.test_client()
     blob = storage.return_value.bucket.return_value.blob
@@ -192,12 +195,15 @@ def test_existing_baseline_stops_before_lease_or_gateway(monkeypatch, service, p
     service.upload.assert_not_called()
 
 
-def test_first_session_after_weekend_refuses_capture(monkeypatch, service):
+def test_first_session_after_weekend_reaches_capture(monkeypatch, service):
     monkeypatch.setattr(route, "_utc_now", lambda: NOW.replace(month=11, day=2))
-    result = service.post()
-    assert result.json == {"status": "blocked", "reasons": ["PILOT_REGISTRATION_MONTH_START"]}
-    service.connect.assert_not_called()
-    service.upload.assert_not_called()
+    # The synthetic approval window is in December.
+    monkeypatch.setattr(route, "build_registration_runtime", Mock())
+    capture = Mock(return_value=({"status": "captured"}, 200))
+    monkeypatch.setattr(route, "_capture", capture)
+    assert service.post().json == {"status": "captured"}
+    assert capture.call_args.args[1] == date(2026, 11, 2)
+    service.connect.assert_called_once()
 
 
 def test_capture_bytes_are_opaque_and_lease_held(monkeypatch, service):
@@ -234,15 +240,19 @@ def _capture_and_pin(monkeypatch, service):
 @pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
 @pytest.mark.parametrize("close,regime", [(90., False), (100., True), (110., True)])
 def test_owner_sequence_with_execution_off(monkeypatch, service, close, regime):
-    service.prices.return_value[service.days[-1]] = close
+    end = date(2026, 11, 30)
+    service.prices.return_value[end] = close
+    service.prices.return_value[date(2026, 12, 7)] = 20. if regime else 200.
     service.pilot.ib.values["NetLiquidation"].value = "999.99"
     digest = _capture_and_pin(monkeypatch, service)
     assert service.reader.call_count == 8
     service.reader.reset_mock()
     candidate = json.loads(service.docs[REGISTRATION])
     assert candidate["measured_nav_usd"] == "999.99"
-    initial = initial_signal(regime=regime)
-    assert candidate["initial_signal"] == initial.encode()
+    initial = SignalState.decode(candidate["initial_signal"])
+    assert initial.weights and initial.regime_risk_on is regime
+    assert initial == replace(initial_signal(regime=regime), prior_regime_risk_on=True,
+                              last_rebalance_signal_date=end, weights=initial.weights, initial_build="pending")
     service.pilot.ib.values["NetLiquidation"].value = "1000"
     result = service.post()
     assert result.status_code == 200
@@ -262,7 +272,9 @@ def test_owner_sequence_with_execution_off(monkeypatch, service, close, regime):
     assert service.connect.call_args.kwargs["readonly"] is True
     _check_registered_state(service, initial, digest)
     _check_repeat_registration(service)
-    service.prices.assert_called_once_with("SPY", service.days[0], service.days[-1], "<test>")
+    service.prices.assert_any_call("SPY", service.days[0], end, "<test>")
+    assert [c.args[0] for c in service.prices.call_args_list] == list(inputs.SYMBOLS)
+    assert all(c.args[2] == end for c in service.prices.call_args_list)
     assert service.pilot.ib.disconnect.call_count == 2 and not service.pilot.ib.writes
     service.signals.assert_not_called()
 

@@ -172,6 +172,22 @@ def test_qpk_rejects_malformed_or_increased_targets(weights, frozen):
     assert not result.is_valid and result.reason_codes and not result.orders
 
 
+ROUNDED = {"GLD": 0.11812499999999998, "IEF": 0.05512499999999999, "SCHD": 0.135, "SHY": 0.6917500000000001}
+
+
+def test_float_rounding_of_a_full_portfolio_cannot_refuse_it():
+    assert sum(D(repr(w)) for w in ROUNDED.values()) == D("1.00000000000000007")
+    result = _plan(ROUNDED)
+    assert result.is_valid and result.orders and sum(result.targets.values()) == 1
+    assert result.targets == {TABLE[s]: D(repr(w)) for s, w in ROUNDED.items()} | {TABLE["SHY"]: D("0.69175000000000003")}
+
+
+@pytest.mark.parametrize("excess", [1e-11, 0.0001])
+def test_real_excess_over_the_full_portfolio_is_still_refused(excess):
+    result = _plan(ROUNDED | {"SHY": ROUNDED["SHY"] + excess})
+    assert not result.is_valid and result.reason_codes == ("PILOT_POSITION_LIMIT",) and not result.orders
+
+
 @pytest.mark.parametrize("settled, available, count", [
     ("103", "100", 1), ("103", "99.99", 0), ("102.99", "100", 0),
     ("203", "200", 1), ("204", "201", 2), ("99", "96", 0),

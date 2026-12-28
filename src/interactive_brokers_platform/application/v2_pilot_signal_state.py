@@ -10,7 +10,7 @@ from typing import Any
 from quant_platform_kit.common.jsonio import canonical_json_bytes, strict_json_loads
 from quant_platform_kit.risk import (
     FlowAdjustedHwmState, SmaHysteresisRegimeConfig, V2PolicySpec, V2PortfolioTarget, advance_flow_adjusted_hwm,
-    compute_v2_bucket_a_target_weights, compute_v2_portfolio_target_weights, evaluate_sma_hysteresis_regime, load_v2_policy,
+    compute_v2_bucket_a_target_weights, compute_v2_portfolio_target_weights, load_v2_policy,
 )
 from quant_platform_kit.risk.capital_scaling import (
     CapitalScalingState, RiskAction, advance_capital_scaling, nav_s_from_net_deposits,
@@ -22,7 +22,7 @@ from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_facts import PilotBaseline
 from .v2_pilot_plan import PilotScalingState, scaling_decision
 from .v2_pilot_run_lease import PilotStore
-from .v2_pilot_signal_inputs import SYMBOLS, registration_closes, signal_date_for, signal_inputs
+from .v2_pilot_signal_inputs import SYMBOLS, month_end_for, registration_inputs, signal_date_for, signal_inputs
 
 
 class SignalError(ValueError):
@@ -36,6 +36,10 @@ def portfolio(day: date, prior: bool, spec: V2PolicySpec) -> V2PortfolioTarget:
         monthly, spy = signal_inputs(day)
     except Exception:
         raise SignalError("PILOT_SIGNAL_HISTORY_UNAVAILABLE") from None
+    return _portfolio(monthly, spy, prior, spec)
+
+
+def _portfolio(monthly, spy, prior: bool, spec: V2PolicySpec) -> V2PortfolioTarget:
     try:
         bucket = compute_v2_bucket_a_target_weights(
             monthly_total_returns=monthly, spy_daily_closes=spy,
@@ -68,11 +72,16 @@ class SignalState:
     regime_risk_on: bool
     last_rebalance_signal_date: date | None
     weights: dict[str, float]
+    # Pending until the first execution plan, then eligible only on that session.
+    initial_build: str | None = None
 
     def encode(self) -> dict[str, Any]:
         last = self.last_rebalance_signal_date
+        data = asdict(self)
+        if self.initial_build is None:
+            del data["initial_build"]
         return {
-            **asdict(self), "trade_date": self.trade_date.isoformat(),
+            **data, "trade_date": self.trade_date.isoformat(),
             "last_rebalance_signal_date": last and last.isoformat(),
             "scaling": {**asdict(self.scaling), "action": self.scaling.action.value},
         }
@@ -88,6 +97,7 @@ class SignalState:
             date.fromisoformat(data["trade_date"]), data["risk_tier"],
             FlowAdjustedHwmState(**data["hwm"]), scaling, data["prior_regime_risk_on"],
             data["regime_risk_on"], None if last is None else date.fromisoformat(last), data["weights"],
+            data.get("initial_build"),
         )
         require(state.encode() == data)
         state.validate()
@@ -108,6 +118,9 @@ class SignalState:
         require(all(type(x) in (int, float) and 0 <= x <= 1 for x in self.weights.values()))
         signal = signal_date_for(self.trade_date)
         last = self.last_rebalance_signal_date
+        if self.initial_build is not None:
+            require(self.initial_build in ("pending", self.trade_date.isoformat()))
+            require(last == month_end_for(self.trade_date))
         if signal.month != self.trade_date.month:
             require(last == signal)
         if last is None:
@@ -137,12 +150,16 @@ def fresh_start(day: date, limits: PilotExecutionLimits) -> SignalState:
         decision.drawdown, decision.within_budget,
     )
     policy = spec.policy
-    regime = evaluate_sma_hysteresis_regime(
-        closes=registration_closes(day, policy.sma_window),
-        config=SmaHysteresisRegimeConfig(sma_window=policy.sma_window, hysteresis_band=policy.hysteresis_band),
+    config = SmaHysteresisRegimeConfig(sma_window=policy.sma_window, hysteresis_band=policy.hysteresis_band)
+    try:
+        monthly, spy, prior = registration_inputs(day, config)
+    except Exception:
+        raise SignalError("PILOT_SIGNAL_HISTORY_UNAVAILABLE") from None
+    target = _portfolio(monthly, spy, prior, spec)
+    return SignalState(
+        day, tier, FlowAdjustedHwmState(nav, nav), scaling, prior, target.bucket_a.regime_risk_on,
+        month_end_for(day), target.target_weights, "pending",
     )
-    require(regime.is_valid)
-    return SignalState(day, tier, FlowAdjustedHwmState(nav, nav), scaling, regime.risk_on, regime.risk_on, None, {})
 
 
 def advance(state: SignalState, candidate: PilotBaseline, *, ending_equity_usd: float) -> SignalState:
@@ -170,7 +187,10 @@ def advance(state: SignalState, candidate: PilotBaseline, *, ending_equity_usd: 
         decision.state, decision.action, decision.nav_s, decision.dd_eff_current,
         decision.drawdown, decision.within_budget,
     )
-    updated = replace(state, trade_date=day, hwm=update.next_state, scaling=scaling)
+    updated = replace(
+        state, trade_date=day, hwm=update.next_state, scaling=scaling,
+        initial_build="pending" if state.initial_build == "pending" else None,
+    )
     if not rebalance:
         return updated
     target = portfolio(day, state.regime_risk_on, spec)

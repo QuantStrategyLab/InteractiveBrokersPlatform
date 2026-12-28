@@ -153,7 +153,7 @@ def _service(monkeypatch, pilot):
     storage.list_blobs.return_value = [_receipt(mode, "f", NOW), _receipt(mode, "1", NOW + timedelta(seconds=1))]
     objects = {
         ns.capital_state: (pilot.risk._store.load()[0], 9), d.lease_state: (None, 0),
-        d.namespace.stop_object: (json.dumps(dict(schema_version="pilot-paper-permit.v1",
+        d.namespace.stop_object: (json.dumps(dict(schema_version=f"pilot-{d.mode}-permit.v1",
                                                  enabled=False, stop_revision=5)), 11),
     }
     monkeypatch.setattr(ops, "GcsPilotCapStateStore", lambda uri: SimpleNamespace(load=lambda: objects[uri]))
@@ -225,10 +225,7 @@ def test_read_then_publish_exact_snapshot(service):
     assert datetime.fromisoformat(values["valid_until"]) < LATER
     assert values["latest_call"]["key"] == f"calls/{NOW.date()}/{'1' * 32}.json"
     assert values["latest_call"]["received_at"] == (NOW + timedelta(seconds=1)).isoformat()
-    if s.d.mode == "paper":
-        assert values["stop"] == dict(enabled=False, stop_revision=5, generation=11)
-    else:
-        assert values["stop"] == dict(halted=False, stop_revision=s.pilot.control["stop_revision"])
+    assert values["stop"] == dict(enabled=False, stop_revision=5, generation=11)
     s.read.assert_called_once_with(s.d.approval_prefix + "pilot-live-cap.v1")
     assert s.connect.call_args.kwargs["readonly"] is True
     s.blob.assert_called_once_with(f"protected/receipts/status/{LATER.date()}/{snapshot['snapshot_id']}.json")
@@ -407,23 +404,12 @@ def test_failed_sources_are_local_and_redacted(monkeypatch, service, source, mis
             assert field["reason"] is None
 
 
-@pytest.mark.parametrize("service", ["live"], indirect=True)
-@pytest.mark.parametrize("stopped", [True, False])
-def test_live_stop_readback(monkeypatch, service, stopped):
-    def read(req, timeout):
-        if not stopped:
-            raise TimeoutError("private")
-        data = json.dumps(dict(ok=False, error="pilot_stop_active", halted=True, stop_revision=42)).encode()
-        raise HTTPError(req.full_url, 409, "private", Message(), BytesIO(data))
-
-    monkeypatch.setattr(service.pilot, "open", read)
-    result = service.post()
-    assert result.status_code == 200 and b"private" not in result.data
-    fields = result.json["fields"]
-    if stopped:
-        assert fields["stop"]["value"] == dict(halted=True, stop_revision=42)
-    else:
-        assert fields["stop"]["value"] is None and fields["stop"]["reason"] == "STOP_UNAVAILABLE"
+def test_stop_refuses_the_permit_of_the_other_service(service):
+    other = "paper" if service.d.mode == "live" else "live"
+    service.objects[service.d.namespace.stop_object] = (json.dumps(dict(
+        schema_version=f"pilot-{other}-permit.v1", enabled=False, stop_revision=5)), 11)
+    fields = service.post().json["fields"]
+    assert fields["stop"]["value"] is None and fields["stop"]["reason"] == "STOP_UNAVAILABLE"
     assert fields["working_orders"]["value"] == 0
 
 

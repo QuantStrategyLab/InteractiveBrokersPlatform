@@ -16,6 +16,7 @@ from .v2_pilot_pricing import limit_price
 
 MAX_CHILDREN = 20
 CANCEL_REQUEST = "pilot_cancel_requested"
+CANCEL_OUTCOME = "pilot_cancel_outcome"
 CHILD_LIMIT = "PILOT_CHILD_LIMIT"
 
 
@@ -82,6 +83,15 @@ def ordinary_child(session, key, item) -> bool:
     return False
 
 
+def sent_cancel(session, settlement, aid):
+    """A LIVE claim alone cannot authorize another order after a stop or crash."""
+    request = settlement._read(aid, CANCEL_REQUEST)
+    if request is not None and session._deployment_identity.service_name != "pilot-paper":
+        if settlement._read(aid, CANCEL_OUTCOME) != {"outcome": "sent"}:
+            return None
+    return request
+
+
 def _child_fills(session, settlement, attempts, intent_id, digest, metadata) -> int | None:
     quantity = metadata["quantity"]
     claimed_intent = metadata.get("intent_id", intent_id)
@@ -98,7 +108,7 @@ def _child_fills(session, settlement, attempts, intent_id, digest, metadata) -> 
         return quantity
     if ("pilot_resolution" in attempt and attempt["certainty"] == "TERMINAL"
             and attempt["observation"]["status"] in ("Cancelled", "ApiCancelled")):
-        request = settlement._read(aid, CANCEL_REQUEST)
+        request = sent_cancel(session, settlement, aid)
         if request is not None and not request.get("end_of_day"):
             return int(attempt["filled_quantity"])
     return None

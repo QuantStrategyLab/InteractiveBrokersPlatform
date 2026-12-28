@@ -4,13 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import localcontext
-import os
 import re
-from urllib import error, request
 
 from google.cloud import storage
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
-from quant_platform_kit.common import runtime_control_client as control
 from quant_platform_kit.common._account_run_lease import _validate_record
 from quant_platform_kit.common._pilot_loss_basis import _LossBasis
 from quant_platform_kit.common._pilot_loss_lock import _DAILY, _unknown
@@ -19,11 +16,14 @@ from quant_platform_kit.common.jsonio import strict_json_loads
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, _parse
 from quant_platform_kit.ibkr.connection import connect_ib
 from quant_platform_kit.risk.pilot_execution_limits import _CONTEXT
-from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED, parse_pilot_cap_record
+from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED, _parse_state, parse_pilot_cap_record
 
 from .broker_reconciliation import load_read_only_open_trades
 from .v2_paper_execute_route import _utc_now
-from .v2_pilot_facts import _ET
+from .v2_pilot_baseline import initialized, load, matches, require
+from .v2_pilot_cash_events import reconcile_cash_events
+from .v2_pilot_facts import _ET, _interval_fills, _read_account
+from .v2_pilot_measurement import stable_book
 from .v2_pilot_order_keys import PilotAttemptUnresolved, order_key_reader, order_readers
 from .v2_pilot_status import _permit
 from .v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object
@@ -41,26 +41,59 @@ def _sample(fields, names, reason, read, *, sampled_at=None):
         fields[name] = dict(value=value, reason=reason if value is None else None, sampled_at=sampled_at)
 
 
-def _pilot_count(d: PilotDeployment, ib, orders, sampled_at: datetime) -> tuple[int | None, str | None]:
+def _pilot_count(d: PilotDeployment, ib, orders, sampled_at: datetime):
     try:
         # Freeze the book before the identity reader can refresh IB's mutable Trade objects.
         identities = [(order.permId, order.clientId, order.orderId) for order in orders]
         keys = order_key_reader(d, ib, _utc_now, status_day=sampled_at.astimezone(_ET).date())()
-        return sum(identity in keys for identity in identities), None
+        return sum(identity in keys for identity in identities), None, keys
     except PilotAttemptUnresolved:
-        return None, "PILOT_ATTEMPT_UNRESOLVED"
+        return None, "PILOT_ATTEMPT_UNRESOLVED", None
     except Exception:
-        return None, "PILOT_ORDER_KEYS_UNAVAILABLE"
+        return None, "PILOT_ORDER_KEYS_UNAVAILABLE", None
 
 
-def _read_book(fields, main, d: PilotDeployment) -> None:
+def _reconciliation(wiring: PilotWiring, state, keys, now: datetime) -> str:
+    """Replay the guard's fills against the pinned opening book without requesting quotes or a lease."""
+    d = wiring.deployment
+    saved, _ = load(d.namespace.baseline_state)
+    if saved is None:
+        raise ValueError
+    require(saved.staged is None and saved.registration_sha256 == d.registration_sha256)
+    b = saved.baseline
+    require(b.account_id == d.namespace.account_id and saved.max_observation_gap == d.max_observation_gap)
+    require(matches(b, state) and state.watermark <= now and state.approval_id == d.approval_id)
+    require(not state.pending and not state.provisional_fills and initialized(d.namespace.capital_state))
+    config = wiring.load_config(now)
+    require(state.initial_nav_usd == config.limits.initial_nav_usd
+            and _parse_state(state.guard).digest == config.limits.cap_record.digest)
+    book, values, stable = _read_account(wiring.broker(), config, b, now, {}, keys, b.observed_at)
+    positions, executions = stable_book(book, values, stable)
+    require(values["NetLiquidation"] > 0 and all(row[4] is not None for row in executions.values()))
+    require({eid: row[0] for eid, row in executions.items()} == {f.execution_id: f for f in state.fills})
+    cash = reconcile_cash_events(
+        values["TotalCashValue"] - b.cash_usd, previous_at=b.observed_at, current_at=now.astimezone(_ET),
+        previous_positions=b.positions, current_positions={s: int(row[0]) for s, row in positions.items()},
+        fills=_interval_fills(executions, b), account_id=b.account_id, report=None,
+    )
+    if cash.reason in ("position_mismatch", "cash_mismatch"):
+        return "mismatch"
+    require(cash.explained)
+    pnl = values["RealizedPnL"] + b.realized_offset_usd + values["UnrealizedPnL"] - b.initial_unrealized_usd
+    difference = abs(values["NetLiquidation"] - config.limits.initial_nav_usd - pnl)
+    # Cash, shares and fills match exactly. NAV and P&L get the tolerance that trading itself uses.
+    return "mismatch" if difference > config.limits.pnl_tolerance_usd else "exact"
+
+
+def _read_book(fields, main, d: PilotDeployment, state) -> None:
+    reconciliation = "unknown"
     sampled_at = None
     try:
         session = connect_broker(
             connect_ib, host=main.get_ib_host(), port=main.IB_PORT, client_id=main.IB_CLIENT_ID,
             timeout=main.IB_CONNECT_TIMEOUT_SECONDS, readonly=True,
         )
-        wiring = PilotWiring(d, broker_session=session)
+        wiring = PilotWiring(d, read_gcs_object, session)
         ib = wiring.broker()
         try:
             wiring.read_identity()
@@ -69,13 +102,20 @@ def _read_book(fields, main, d: PilotDeployment) -> None:
             if any(order.account != d.namespace.account_id for order in orders):
                 raise ValueError
             count = len(orders)
-            matched, reason = _pilot_count(d, ib, orders, sampled_at)
+            matched, reason, keys = _pilot_count(d, ib, orders, sampled_at)
+            if state is not None and keys is not None and not count:
+                try:
+                    reconciliation = _reconciliation(wiring, state, keys, sampled_at)
+                except Exception:
+                    pass  # Preserve independent working-order counts on an incomplete account sample.
         finally:
             ib.disconnect()
     except Exception:
+        reconciliation = "unknown"
         count = matched = None
         reason = "BROKER_BOOK_UNAVAILABLE"
     stamp = (sampled_at or _utc_now()).isoformat()
+    fields["broker_reconciliation"] = dict(value=reconciliation, reason=None, sampled_at=stamp)
     fields["working_orders"] = dict(value=count, reason=reason if count is None else None, sampled_at=stamp)
     fields["pilot_working_orders"] = dict(value=matched, reason=reason, sampled_at=stamp)
 
@@ -130,7 +170,7 @@ def _risk(state, journal: dict) -> dict:
     )
 
 
-def _read_risk(fields, d: PilotDeployment, root: str) -> None:
+def _read_risk(fields, d: PilotDeployment, root: str):
     state = journal = None
 
     def guard():
@@ -149,6 +189,9 @@ def _read_risk(fields, d: PilotDeployment, root: str) -> None:
     names = ("daily_locked", "cumulative_locked", "review_required", "unknown_attempts", "unresolved_attempts")
     _sample(fields, names, "PILOT_RISK_UNAVAILABLE", lambda: _risk(state, journal) if state and journal else {},
             sampled_at=fields["pending_reservations"]["sampled_at"])
+    if fields["review_required"]["value"] is False and fields["unresolved_attempts"]["value"] == 0:
+        return state
+    return None
 
 
 def _lease(d: PilotDeployment, root: str) -> dict:
@@ -162,37 +205,11 @@ def _lease(d: PilotDeployment, root: str) -> dict:
     return {"lease": {"state": "free"}}
 
 
-def _live_stop(d: PilotDeployment) -> dict:
-    # The execution permit API discards the revision on a confirmed 409 stop.
-    query = dict(pilot="1", platform="ibkr", account=d.binding.account_key, target_id=d.target_id)
-    req = control._pilot_request(os.environ, query)
-    client = request.build_opener(control._NoRedirect())
-    try:
-        response = client.open(req, timeout=control.DEFAULT_TIMEOUT_SECONDS)
-    except error.HTTPError as exc:
-        response = exc
-    with response:
-        if response.status == 409:
-            data = strict_json_loads(response.read(65536).decode("utf-8"))
-            if data["ok"] is False and data["error"] == "pilot_stop_active" and control._confirmed_stop(data):
-                return dict(halted=True, stop_revision=data["stop_revision"])
-            raise ValueError
-        data = control._pilot_response(response, req.full_url)
-    ctrl = data["control"]
-    if (data["schema_version"] != "qsl.pilot_runtime_control.v1" or data["ok"] is not True
-            or any(data[k] != query[k] for k in ("platform", "account", "target_id"))
-            or type(ctrl["halted"]) is not bool or not control._valid_revision(ctrl["stop_revision"])):
-        raise ValueError
-    return dict(halted=ctrl["halted"], stop_revision=ctrl["stop_revision"])
-
-
 def _stop(d: PilotDeployment) -> dict:
-    if d.mode == "live":
-        return {"stop": _live_stop(d)}
     text, generation = GcsPilotCapStateStore(d.namespace.stop_object).load()
     if text is None:
         raise ValueError
-    revision, enabled = _permit(text)
+    revision, enabled = _permit(text, d.mode)
     return {"stop": dict(enabled=enabled, stop_revision=revision, generation=generation)}
 
 
@@ -244,11 +261,14 @@ def _latest_call(d: PilotDeployment) -> dict:
 def read_status(main, d: PilotDeployment) -> dict:
     fields: dict = {}
     root = "v1/" + submission_binding_digest({"broker": "ibkr", "account_id": d.namespace.account_id})
-    _read_book(fields, main, d)
-    _read_risk(fields, d, root)
+    _sample(fields, ("valid_until",), "APPROVAL_UNAVAILABLE", lambda: _expiry(d))
+    state = _read_risk(fields, d, root)
+    expiry = fields["valid_until"]["value"]
+    if not expiry or datetime.fromisoformat(expiry) <= _utc_now():
+        state = None
+    _read_book(fields, main, d, state)
     _sample(fields, ("lease",), "LEASE_UNAVAILABLE", lambda: _lease(d, root))
     _sample(fields, ("stop",), "STOP_UNAVAILABLE", lambda: _stop(d))
     _sample(fields, ("approval_digests",), "PINS_UNAVAILABLE", lambda: {"approval_digests": dict(d.document_digests)})
-    _sample(fields, ("valid_until",), "APPROVAL_UNAVAILABLE", lambda: _expiry(d))
     _sample(fields, ("latest_call",), "CALL_RECEIPT_UNAVAILABLE", lambda: _latest_call(d))
     return fields

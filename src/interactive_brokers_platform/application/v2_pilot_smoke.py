@@ -8,7 +8,7 @@ from quant_platform_kit.common.models import OrderIntent
 from quant_platform_kit.common.session_guarded_execution_port import SessionGuardRejected
 
 from .order_settlement import SettlementStore
-from .v2_pilot_children import CANCEL_REQUEST, complete_fill, matching_attempt
+from .v2_pilot_children import complete_fill, matching_attempt, sent_cancel
 from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_storage import claim_opportunity
 
@@ -60,7 +60,7 @@ def _requested_cancel(session, aid, attempt, claim):
             or attempt["filled_quantity"] != 0):
         return False
     settlement = SettlementStore(session.store, account_id=session.account_id, profile=session.profile)
-    request = settlement._read(aid, CANCEL_REQUEST)
+    request = sent_cancel(session, settlement, aid)
     expected = {"symbol": claim["symbol"], "trade_date": claim["trade_date"]}
     return request in (expected, {**expected, "end_of_day": True})
 

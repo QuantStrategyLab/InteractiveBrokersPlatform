@@ -21,7 +21,7 @@ from tests.test_v2_pilot_wiring import B, live_env
 def live(monkeypatch):
     p = Harness(monkeypatch, smoke_complete=True)
     raw = live_env()
-    for name in ("APPROVAL_PREFIX", "FUSE_URI", "HALT_MARKER_URI"):
+    for name in ("APPROVAL_PREFIX", "FUSE_URI", "HALT_MARKER_URI", "STOP_OBJECT"):
         raw[PREFIX + name] = raw[PREFIX + name].replace(B + "live/", B + "protected/")
     raw.update({PREFIX + k: v for k, v in dict(
         ACCOUNT_ID=p.ns.account_id, EXECUTION_MARKER=p.ns.execution_marker, LEASE_STATE=p.runtime.lease_state,

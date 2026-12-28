@@ -23,7 +23,7 @@ from ..application.v2_pilot_route_auth import (
 from ..application.v2_pilot_signal_inputs import signal_date_for
 from ..application.v2_pilot_storage import storage_scope
 from ..application.v2_pilot_wiring import PilotWiring, connect_broker, read_gcs_object, require_client_id
-from ..application.v2_pilot_wiring_config import PREFIX, load_deployment
+from ..application.v2_pilot_wiring_config import PREFIX, load_deployment, valid_permit_uri
 
 
 def _scheduled_at() -> str | None:
@@ -58,6 +58,8 @@ def finish_call(main, received_at: datetime, response, call: dict):
         http_status=status, outcome=outcome, reasons=body.get("reasons", [body["error"]] if "error" in body else []),
         cycle_receipt_key=key,
     )
+    if "settle_only" in call:
+        receipt["settle_only"] = call["settle_only"]
     if "exception" in call:
         receipt["exception"] = call["exception"]
     day = received_at.astimezone(_ET).date()
@@ -71,6 +73,8 @@ def finish_call(main, received_at: datetime, response, call: dict):
 
 def _enabled_mode(main) -> str | None:
     mode = bound_mode(main)
+    if mode == "live" and not valid_permit_uri(os.getenv(PREFIX + "STOP_OBJECT")):
+        return None
     if mode and os.getenv(PREFIX + mode.upper() + "_ENABLED") == "true":
         return mode
     return None
@@ -109,6 +113,9 @@ def _execute(main, mode: str, call: dict):
             key = _publish(deployment.receipts, asdict(receipt))
             call["artifact"] = ("execute-" + mode, deployment.receipts, key)
             summary = public_summary(receipt)
+            decision = receipt.evidence and receipt.evidence.decision
+            if decision and decision.settle_only:
+                summary["settle_only"] = call["settle_only"] = decision.settle_only
             if receipt.status == "unknown":
                 return {**summary, "error": "execute_outcome_unknown"}, 500
             return summary, 200
