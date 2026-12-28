@@ -5,12 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from decimal import Decimal, InvalidOperation
 import math
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
+from quant_platform_kit.risk.whole_share import deviation_pp
 from quant_platform_kit.risk import (
     V2PolicySpec,
     V2PolicySpecError,
@@ -448,7 +448,6 @@ def compute_whole_share_deviation_pp(
     if not isinstance(prices_usd, Mapping):
         raise ValueError("INVALID_PRICES_USD")
 
-    shares: dict[str, int] = {}
     for symbol, weight in target_weights.items():
         if not isinstance(symbol, str) or not symbol:
             raise ValueError("INVALID_TARGET_WEIGHT_SYMBOL")
@@ -457,21 +456,7 @@ def compute_whole_share_deviation_pp(
         price = prices_usd.get(symbol)
         if not _is_positive_finite_number(price):
             raise ValueError(f"INVALID_PRICE_{symbol}")
-        try:
-            shares[symbol] = int(
-                (Decimal(str(equity_usd)) * Decimal(str(weight)))
-                // Decimal(str(price))
-            )
-        except (InvalidOperation, ValueError) as exc:
-            raise ValueError(f"INVALID_WHOLE_SHARE_INPUT_{symbol}") from exc
-
-    invested = sum(shares[symbol] * float(prices_usd[symbol]) for symbol in target_weights)
-    idle_cash_weight = max(0.0, float(equity_usd) - invested) / float(equity_usd)
-    deviation = sum(
-        abs((shares[symbol] * float(prices_usd[symbol])) / float(equity_usd) - float(weight))
-        for symbol, weight in target_weights.items()
-    )
-    return (deviation + idle_cash_weight) * 100.0
+    return deviation_pp(equity_usd, target_weights, prices_usd, legacy=True)
 
 
 def build_v2_simplified_target_weights(

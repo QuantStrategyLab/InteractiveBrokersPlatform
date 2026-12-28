@@ -5,8 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
+from uuid import uuid4
 from decimal import Decimal
 
+from quant_platform_kit.common import _pilot_schedule
+from quant_platform_kit.common._pilot_loss_basis import _LossBasis
 from quant_platform_kit.common.execution_state import AccountSubmissionGrant
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard, PilotRiskFacts
@@ -26,6 +29,64 @@ class FlexCloseFacts(PilotRiskFacts):
     """Freshly read historical statement with a distinct end of coverage."""
 
     covered_until: datetime
+    interval: tuple | None = None
+
+
+def _replay(state, limits, interval, now):
+    old, candidate = interval
+    h = state.history.copy()
+    later = []
+    for sample in h.pop("disputed", []):
+        if sample["day"] > old.trade_date.isoformat():
+            later.append(sample)
+            continue
+        if sample["day"] != old.trade_date.isoformat():
+            raise PilotCapRejected(_REVIEW)
+        raw = sample["values"]
+        pnl = (Decimal(raw["RealizedPnL"]) + old.realized_offset_usd
+               + Decimal(raw["UnrealizedPnL"]) - old.initial_unrealized_usd)
+        nav = Decimal(raw["NetLiquidation"])
+        value = _confirmed_pnl(nav, pnl, limits, old, candidate)
+        basis = _LossBasis(old.day_start_nav_usd, state.first_day, None, None, None, value)
+        state = _pilot_schedule.observe(replace(state, history=h), limits, basis, old.trade_date, now)
+        h = state.history
+    if later:
+        h["disputed"] = later
+    return replace(state, history=h)
+
+
+def _confirmed_pnl(nav, pnl, limits, old, candidate):
+    # Date-only cash has no exchange timestamp. Use the independent component
+    # observation and bound the implied cash change by the final signed rows.
+    rows = [Decimal(row[1]) for key, row in candidate.ledger["entries"].items()
+            if key not in old.ledger["entries"]]
+    low = sum(min(v, 0) for v in rows)
+    high = sum(max(v, 0) for v in rows)
+    if not nav.is_finite():
+        if pnl.is_finite():
+            return pnl
+        raise PilotCapRejected(_REVIEW)
+    delta = nav - limits.initial_nav_usd - old.flow
+    if not pnl.is_finite():
+        return delta - high
+    tolerance = limits.pnl_tolerance_usd
+    if not low - tolerance <= delta - pnl <= high + tolerance:
+        raise PilotCapRejected(_REVIEW)
+    return min(pnl, delta - min(high, max(low, delta - pnl)))
+
+
+def _notices(h, values, limits):
+    notices = dict(h.get("notices", {}))
+    level = "lower_" if h["step"] == 2 else ""
+    ratio = (1 - Decimal(h["index"]) / Decimal(h[level + "peak"])) / Decimal(h[level + "budget"])
+    flags = dict(foreign="foreign" in values, outside="outside" in values,
+                 excess=Decimal(values["NetLiquidation"]) > limits.cap_record.max_capital,
+                 warning=3 * ratio >= 1, severe=3 * ratio >= 2)
+    for name, on in flags.items():
+        prior = notices.get(name, {"active": False, "count": 0})
+        if on != prior["active"]:
+            notices[name] = dict(active=on, count=prior["count"] + int(on))
+    h["notices"] = notices
 
 
 def _verified_gross(executions, quantity: Decimal, average: float) -> Decimal:
@@ -46,6 +107,47 @@ class _BoundGuard(PilotReservationGuard):
     settlement: SettlementStore
     admitting = False
     claim_opportunity: Callable[[], None]
+
+    def resume_sample(self):
+        """Carry a fenced interrupted observation into mandatory replay. No grant or release."""
+        state, version = self._load()
+        marker, = state.pending_observations
+        h = state.history.copy()
+        sample = h.pop("sample")
+        if not sample.get("values") or sample.get("operation") != marker.op_id:
+            raise PilotCapRejected(_REVIEW)
+        h["disputed"] = [*h.get("disputed", []), sample]
+        if not self._save(replace(state, history=h, pending_observations=()), version, confirm=True):
+            raise PilotCapRejected(_REVIEW)
+        return self.read_state()
+
+    def begin_sample(self, day, *, rolling=False):
+        """Leave a durable stop if the writer disappears during the broker request."""
+        if not self._limits.books:
+            return None
+        state, version = self._load()
+        sample = dict(id=uuid4().hex, day=day.isoformat(), lease=self.session._run_lease.run_id,
+                      journal=self.session.read_state()["generation"])
+        history = state.history.copy()
+        if previous := history.get("sample"):
+            if "values" not in previous:
+                raise PilotCapRejected(_REVIEW)
+            history["disputed"] = [*history.get("disputed", []), previous]
+        history["sample"] = sample
+        if not self._save(replace(state, history=history), version):
+            raise PilotCapRejected(_REVIEW)
+
+        def record(values):
+            current, generation = self._load()
+            if current.history.get("sample") != sample:
+                raise PilotCapRejected(_REVIEW)
+            raw = dict(sample, values={tag: str(v) for tag, v in values.items()})
+            updated = dict(current.history, sample=raw)
+            if not self._save(replace(current, history=updated), generation):
+                raise PilotCapRejected(_REVIEW)
+            if rolling:
+                self.trade.hold_lease = False
+        return record
 
     def reserve_order(self, order, *, facts):
         oldest = min(quote.as_of for quote in facts.exposure.quotes.values())
@@ -90,8 +192,30 @@ class _BoundGuard(PilotReservationGuard):
             return super()._commit(facts, **kwargs)
         self.trade.observation_pending = True
         result = super()._commit(facts, **kwargs)
+        if result.state.history and result.state.history.get("sample"):
+            self._finish_sample(facts)
         self.trade.observation_pending = False
         return result
+
+    def _close_history(self, state, facts, recovery, now):
+        if state.history and state.history.get("disputed"):
+            state = _replay(state, self._limits, facts.interval, now)
+        if state.history and facts.interval:
+            ledger = facts.interval[1].ledger
+            state = replace(state, history=dict(state.history, units=ledger.get("units", "1"),
+                                                income=ledger.get("income", "0")))
+        return super()._close_history(state, facts, recovery, now)
+
+    def _finish_sample(self, facts):
+        state, version = self._load()
+        h = state.history.copy()
+        sample = h.pop("sample")
+        if facts.loss.reconciled:
+            _notices(h, sample["values"], self.active_limits(state))
+        else:
+            h["disputed"] = [*h.get("disputed", []), sample]
+        if not self._save(replace(state, history=h), version):
+            raise PilotCapRejected(_REVIEW)
 
     def _missed(self, *args, **kwargs) -> None:
         # QPK returns only after a confirmed stop CAS or journal append. A

@@ -62,7 +62,8 @@ def read_fuse(cycle: _SettlementCycle):
 
     source.gcs_reader = measured
     try:
-        return load_pilot_fuse_readback(source=source, expected_binding=r.binding, trade_date=cycle.day, now=r.now())
+        return load_pilot_fuse_readback(source=source, expected_binding=r.binding, trade_date=cycle.day, now=r.now(),
+                                        allow_reductions=bool(cycle.limits.lower_limits or cycle.limits.books))
     finally:
         source.gcs_reader = reader
 

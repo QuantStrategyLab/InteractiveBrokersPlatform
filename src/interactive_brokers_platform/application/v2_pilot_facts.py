@@ -51,6 +51,11 @@ class PilotBaseline:
     cash_usd: Decimal
     positions: Mapping[str, int]
     execution_ids: frozenset[str]  # this broker day's fills already in cash_usd
+    ledger: dict | None = None
+
+    @property
+    def flow(self):
+        return Decimal(self.ledger["flow"]) if self.ledger else _ZERO
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,11 @@ class PilotSnapshot:
     # Executions still lacking a commission report; the caller may wait and read again before using the facts.
     unreported: tuple[str, ...] = ()
     costs: Mapping[str, Decimal] = field(default_factory=dict)
+
+    sizing_nav: Decimal | None = None
+    outside: bool = False
+    held_cash: Decimal = _ZERO
+    preview_history: dict | None = None
 
     def with_quotes(self, quotes: Mapping[str, PilotQuote]) -> PilotSnapshot:
         exposure = replace(self.risk.exposure, quotes=quotes)
@@ -95,7 +105,7 @@ def _check_observation(row: Any, now: datetime) -> None:
 
 
 def _account_values(
-    ib: Any, account: str, now: datetime, before_sample: Callable[[], None] | None,
+    ib: Any, account: str, now: datetime, before_sample: Callable[[], None] | None, automatic=False, outside=False,
 ) -> tuple[dict[str, Decimal], bool]:
     # Observe the very same bounded account download as the native cash check.
     # ib_insync AccountValue has no timestamp. Never synthesize simultaneity
@@ -107,16 +117,42 @@ def _account_values(
 
     ib.accountValueEvent.connect(observe)
     try:
-        if before_sample is not None:
-            before_sample()
+        record = before_sample() if before_sample is not None else None
         settled = _settled_cash_for_currency(ib, currency="USD", account_ids=(account,))
     finally:
         ib.accountValueEvent.disconnect(observe)
-    _require(settled is not None and settled >= 0)
+    values, consistent = _usd_values(rows, account, now, automatic)
+    if automatic and record:
+        record(dict(values, outside=Decimal(1)) if outside else values)
+    _require(settled is not None and (automatic or settled >= 0))
+    return values, consistent
+
+
+def _skip_currency(row, account, automatic, values, now):
+    if automatic and row.tag in ("NetLiquidationByCurrency", "CashBalance") and row.currency != "BASE":
+        _require(row.account == account and not row.modelCode)
+        _check_observation(row, now)
+        value = _number(row.value)
+        if row.currency == "USD":
+            _require(values.setdefault(row.tag, value) == value)
+        elif value:
+            values["foreign"] = Decimal(1)
+        return True
+    if row.tag not in _TAGS or row.currency == "BASE":
+        return True
+    if automatic and row.currency != "USD":
+        _require(row.account == account and not row.modelCode)
+        if row.tag == "TotalCashValue" and _number(row.value):
+            values["foreign"] = Decimal(1)
+        return True
+    return False
+
+
+def _usd_values(rows, account, now, automatic):
     values = {}
     nav_consistent = True
     for row in rows:
-        if row.tag not in _TAGS or row.currency == "BASE":
+        if _skip_currency(row, account, automatic, values, now):
             continue
         _require(row.account == account and row.currency == "USD" and not row.modelCode)
         _check_observation(row, now)
@@ -133,7 +169,11 @@ def _account_values(
             nav_consistent = False
             amount = min(values[row.tag], amount)
         values[row.tag] = amount
-    _require("TotalCashValue" in values and "SettledCash" in values and values["SettledCash"] >= 0)
+    if "NetLiquidationByCurrency" in values:
+        values["NetLiquidation"] = values.pop("NetLiquidationByCurrency")
+    if "CashBalance" in values:
+        values["TotalCashValue"] = values.pop("CashBalance")
+    _require("TotalCashValue" in values and "SettledCash" in values and (automatic or values["SettledCash"] >= 0))
     for tag in _LOSS_TAGS:
         values.setdefault(tag, _MISSING)
     return values, nav_consistent
@@ -141,7 +181,7 @@ def _account_values(
 
 def _symbol(contract: Any, config: PilotRuntimeConfig) -> str:
     _require(contract.secType == "STK" and contract.currency == "USD")
-    _require(contract.symbol in config.limits.allowed_symbols)
+    _require(contract.symbol in config.limits.allowed_symbols or bool(config.limits.books))
     return contract.symbol
 
 
@@ -216,6 +256,13 @@ def _executions(
         midnight = datetime.combine(now.astimezone(_ET).date(), time.min, _ET)
         rows += tuple(f for f in cached if f.execution.time < midnight)
 
+    if config.limits.books:
+        # A conversion is cash evidence only. Its USD leg must still reconcile
+        # to the statement, and an unbooked credit cannot fund an order.
+        currencies = {r.execution.execId for r in rows if r.contract.secType == "CASH"
+                      and r.execution.acctNumber == config.account_id and not getattr(r.execution, "orderRef", "")}
+        rows = [r for r in rows if r.execution.execId not in currencies]
+        reports = {eid: report for eid, report in reports.items() if eid not in currencies}
     unique = _execution_rows(config, now, keys, start, rows, reports)
     _require((prior is None or prior.execution_ids <= unique.keys()) and reports.keys() <= unique.keys())
     return unique
@@ -262,6 +309,8 @@ def _flows(report: FlexReport, prior: PilotBaseline) -> tuple[Decimal, Decimal, 
     period = flows["period"]
     clean = (ledger.get("account_capabilities") in allowed_capabilities(prior.account_id)
              and period["from"] <= prior.flex_through.isoformat() <= period["to"])
+    if prior.ledger is not None:
+        return _ZERO, prior.flow, clean and period["to"] == prior.flex_through.isoformat()
     day = total = _ZERO
     for entry in flows["records"]:
         effective = date.fromisoformat(entry["effective_date"])
@@ -280,7 +329,7 @@ def _check_window(ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline, 
     day = baseline.trade_date
     _require(tuple(ib.managedAccounts()) == (account,) and baseline.account_id == account)
     _require(baseline.pilot_start <= day and baseline.observed_at <= now and now.utcoffset() is not None)
-    _require(limits.cap_record.signed_at <= now < limits.cap_record.valid_until)
+    _require(limits.cap_record.signed_at <= now and (limits.books or now < limits.cap_record.valid_until))
     day_start = datetime.combine(day - timedelta(days=1), time(20), _ET)
     _require(day_start <= now < day_start + timedelta(days=1))
     return day_start
@@ -324,7 +373,10 @@ def _read_account(
             if before_sample is None:
                 raise
             raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
-        values, nav_consistent = _account_values(ib, config.account_id, now, before_sample)
+        outside = bool(book[0].keys() - config.limits.allowed_symbols)
+        values, nav_consistent = _account_values(
+            ib, config.account_id, now, before_sample, bool(config.limits.books), outside,
+        )
         book, stable = _confirm_book(read_book, book)
     finally:
         ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
@@ -437,15 +489,25 @@ def collect_pilot_facts(
         cash - _number(baseline.cash_usd),
         previous_at=baseline.observed_at, current_at=now.astimezone(baseline.observed_at.tzinfo),
         previous_positions=baseline.positions, current_positions=shares, fills=interval_fills,
-        account_id=account, report=flex_report,
+        account_id=account, report=flex_report, funds=baseline.ledger and baseline.ledger["entries"],
     )
     if events.explained:
         shares.update(events.split_positions)
 
     working = tuple(item[0] for item in orders.values())
+    if limits.books:
+        shares = {s: q for s, q in shares.items() if s in limits.allowed_symbols}
+        # Manual executions belong to the statement cash bridge only. Never
+        # add them to journal turnover, even during a disputed observation.
+        ours = tuple(f for f in fills if not f.order_key.startswith("external/"))
+        clean = clean and len(ours) == len(fills)
+        fills = ours
     holdings, capital = _holdings_capital(shares, positions, quotes)
     costs = {s: positions[s][1] for s in holdings}
     sellable, buys = _sellable_buys(orders, fills, holdings)
+    if limits.books and not events.explained:
+        # Until the statement explains the cash delta, only independent P&L is usable.
+        values["NetLiquidation"] = _MISSING
     risk = _build_risk(
         config, baseline, now, quotes, values, (clean, nav_consistent, events.explained),
         (day_flow, pilot_flow), (fills, working, holdings, capital, buys, sellable),
@@ -453,4 +515,7 @@ def collect_pilot_facts(
     pending_costs = limits.fee_buffer_usd * len(working)
     available = settled - buys - limits.cash_reserve_usd - pending_costs - limits.fee_buffer_usd
     unreported = tuple(eid for eid, row in executions.items() if row[4] is None)
-    return PilotSnapshot(risk, cash, settled, available, events.reason, unreported, costs)
+    if limits.books:
+        available = min(available, cash - buys - limits.cash_reserve_usd - pending_costs - limits.fee_buffer_usd)
+    return PilotSnapshot(risk, cash, settled, available, events.reason, unreported, costs,
+                         outside=bool(positions.keys() - limits.allowed_symbols))

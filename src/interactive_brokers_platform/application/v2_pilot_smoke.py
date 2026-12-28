@@ -30,14 +30,15 @@ def _digest(session, claim, seq):
     return session._order(order)[0]
 
 
-def working_smoke(session: PilotSession, key: str, item) -> bool:
+def working_smoke(session: PilotSession, key: str, item, history=None) -> bool:
     """Before the first fill there is exactly one journal attempt per numbered smoke claim."""
     order = item.order
     if order.side != "buy" or order.quantity != 1:
         return False
     attempts = session.read_state()["attempts"]
-    seq = len(attempts)
-    if not 1 <= seq <= MAX_SMOKE_ATTEMPTS:
+    seq = len(attempts) - (history or {}).get("sales", 0)
+    ceiling = len(attempts) if history else MAX_SMOKE_ATTEMPTS
+    if not 1 <= seq <= ceiling:
         return False
     daily = session.store.read_marker(smoke_key(f"{key}/smoke", seq))
     if daily is None:
@@ -65,7 +66,7 @@ def _requested_cancel(session, aid, attempt, claim):
     return request in (expected, {**expected, "end_of_day": True})
 
 
-def _proof(session, attempts, claim, seq):
+def _proof(session, attempts, claim, seq, day=None):
     digest = _digest(session, claim, seq)
     match = matching_attempt(session, attempts, claim["intent_id"], digest, 1)
     if not match:
@@ -73,24 +74,30 @@ def _proof(session, attempts, claim, seq):
     aid, attempt = match
     if complete_fill(session, aid, attempt, claim["intent_id"], digest, 1):
         return True
+    if day is not None:
+        if day <= date.fromisoformat(claim["trade_date"]):
+            raise SessionGuardRejected(SMOKE_REVIEW)
+        if attempt["certainty"] == "TERMINAL" and not attempt["filled_quantity"] and attempt.get("pilot_resolution"):
+            return False
     if not (not_submitted(attempt) or _requested_cancel(session, aid, attempt, claim)):
         raise SessionGuardRejected(SMOKE_REVIEW)
     return False
 
 
-def smoke_pending(session: PilotSession) -> int | None:
+def smoke_pending(session: PilotSession, day: date | None = None, sales=0) -> int | None:
     """Retry only after proven non-submission or a requested zero-fill cancellation."""
     store = replace(session.store, namespace="smoke")
     try:
         attempts = session.read_state()["attempts"]
-        for seq in range(1, MAX_SMOKE_ATTEMPTS + 1):
+        ceiling = len(attempts) - sales + 1 if day else MAX_SMOKE_ATTEMPTS
+        for seq in range(1, ceiling + 1):
             marker = store.read_marker(smoke_key(session.account_root, seq))
             if marker is None:
                 # No unexplained history is allowed before the first proven smoke fill.
-                if len(attempts) == seq - 1:
+                if len(attempts) - sales == seq - 1:
                     return seq
                 break
-            if _proof(session, attempts, marker["metadata"], seq):
+            if _proof(session, attempts, marker["metadata"], seq, day):
                 return None
     except Exception as exc:
         raise SessionGuardRejected(SMOKE_REVIEW) from exc

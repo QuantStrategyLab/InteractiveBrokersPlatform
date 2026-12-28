@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from datetime import date
+from decimal import Decimal
 import math
 from typing import Any
 
@@ -74,10 +75,15 @@ class SignalState:
     weights: dict[str, float]
     # Pending until the first execution plan, then eligible only on that session.
     initial_build: str | None = None
+    book: dict | None = None
+    funds: dict | None = None
 
     def encode(self) -> dict[str, Any]:
         last = self.last_rebalance_signal_date
         data = asdict(self)
+        for key in ("book", "funds"):
+            if data[key] is None:
+                del data[key]
         if self.initial_build is None:
             del data["initial_build"]
         return {
@@ -97,7 +103,7 @@ class SignalState:
             date.fromisoformat(data["trade_date"]), data["risk_tier"],
             FlowAdjustedHwmState(**data["hwm"]), scaling, data["prior_regime_risk_on"],
             data["regime_risk_on"], None if last is None else date.fromisoformat(last), data["weights"],
-            data.get("initial_build"),
+            data.get("initial_build"), data.get("book"), data.get("funds"),
         )
         require(state.encode() == data)
         state.validate()
@@ -162,7 +168,43 @@ def fresh_start(day: date, limits: PilotExecutionLimits) -> SignalState:
     )
 
 
-def advance(state: SignalState, candidate: PilotBaseline, *, ending_equity_usd: float) -> SignalState:
+def _scheduled(state, candidate, history, limits, spec, rebalance):
+    h = state.hwm
+    nav = float(candidate.day_start_nav_usd)
+    previous = state.funds or {"flow": "0", "held_cash": "0"}
+    change = candidate.flow - Decimal(previous["flow"])
+    index = float(history["index"])
+    require(Decimal(history["flow"]) == candidate.flow)
+    peak = max(h.twr_peak_index, index)
+    high = max(nav, float(candidate.day_start_nav_usd - change), h.governed_hwm_usd)
+    updated = FlowAdjustedHwmState(nav, high, 0., index, peak, index, peak,
+                                   0 if index >= h.twr_peak_index else h.underwater_sessions + 1)
+    prior = state.scaling.state
+    switching = history["step"] != previous.get("step", 1)
+    if switching:
+        require(history["step"] == 2 and rebalance)
+        prior = CapitalScalingState(float(history["lower_peak"]), float(history["lower_budget"]),
+                                    float(history["lower_budget"]), prior.lambda_index, prior.lambda_index is None)
+    deposits = limits.initial_nav_usd + candidate.flow
+    decision = advance_capital_scaling(
+        prior, config=spec.capital_scaling_config(limits.risk_tier), curve=spec.lambda_curve,
+        nav_s=max(1., float(deposits)), twr_index=index, rebalance=rebalance,
+    )
+    if rebalance and decision.state.lambda_index:
+        ceiling = spec.lambda_curve.select(decision.state.dd_act)
+        if switching and prior.lambda_index:
+            ceiling = min(ceiling, prior.lambda_index)
+        capped = min(ceiling, decision.state.lambda_index)
+        decision = replace(decision, state=replace(decision.state, lambda_index=capped))
+    held = max(Decimal(0), Decimal(previous["held_cash"]) + change)
+    if rebalance and decision.action == RiskAction.NORMAL:
+        held = Decimal(0)
+    funds = dict(flow=str(candidate.flow), held_cash=str(held), net_deposits=str(deposits), step=history["step"])
+    return updated, decision, funds
+
+
+def advance(state: SignalState, candidate: PilotBaseline, *, ending_equity_usd: float,
+            history=None, limits=None) -> SignalState:
     """Advance daily risk using the broker equity observed during this roll."""
     day = candidate.trade_date
     signal = signal_date_for(day)
@@ -172,23 +214,18 @@ def advance(state: SignalState, candidate: PilotBaseline, *, ending_equity_usd: 
     cfg = spec.capital_scaling_config(state.risk_tier)
     if spec.lambda_curve is None or spec.spec["capital_scaling"]["smoothing_mode"] != "net_deposits":
         raise ValueError("NAV_S_UNAVAILABLE")
-    update = advance_flow_adjusted_hwm(
-        state.hwm, ending_equity_usd=ending_equity_usd, tier_loss_budget_d=cfg.dd_budget,
-    )
-    require(update.ok)
     rebalance = signal.month != day.month
-    # Pilot reconciliation excludes external flows, so net deposits carry forward.
-    decision = advance_capital_scaling(
-        state.scaling.state, config=cfg, curve=spec.lambda_curve,
-        nav_s=nav_s_from_net_deposits([state.scaling.nav_s]),
-        twr_index=update.next_state.twr_index, rebalance=rebalance,
-    )
+    if history:
+        hwm, decision, funds = _scheduled(state, candidate, history, limits, spec, rebalance)
+        state = replace(state, risk_tier=limits.risk_tier, funds=funds, book=None)
+    else:
+        hwm, decision = _legacy_advance(state, ending_equity_usd, cfg, spec, rebalance)
     scaling = PilotScalingState(
         decision.state, decision.action, decision.nav_s, decision.dd_eff_current,
         decision.drawdown, decision.within_budget,
     )
     updated = replace(
-        state, trade_date=day, hwm=update.next_state, scaling=scaling,
+        state, trade_date=day, hwm=hwm, scaling=scaling,
         initial_build="pending" if state.initial_build == "pending" else None,
     )
     if not rebalance:
@@ -198,6 +235,20 @@ def advance(state: SignalState, candidate: PilotBaseline, *, ending_equity_usd: 
         updated, prior_regime_risk_on=state.regime_risk_on, regime_risk_on=target.bucket_a.regime_risk_on,
         last_rebalance_signal_date=signal, weights=target.target_weights,
     )
+
+
+def _legacy_advance(state, ending_equity_usd, cfg, spec, rebalance):
+    update = advance_flow_adjusted_hwm(
+        state.hwm, ending_equity_usd=ending_equity_usd, tier_loss_budget_d=cfg.dd_budget,
+    )
+    require(update.ok)
+    # Pilot reconciliation excludes external flows, so net deposits carry forward.
+    decision = advance_capital_scaling(
+        state.scaling.state, config=cfg, curve=spec.lambda_curve,
+        nav_s=nav_s_from_net_deposits([state.scaling.nav_s]),
+        twr_index=update.next_state.twr_index, rebalance=rebalance,
+    )
+    return update.next_state, decision
 
 
 def load_signal(uri: str, registration: str, tier: str) -> tuple[SignalState, int]:
@@ -224,9 +275,16 @@ def roll_signal(
     uri: str, registration: str, tier: str, candidate: PilotBaseline, recovered: bool, guard: _BoundGuard,
     *, ending_equity_usd: float,
 ) -> None:
-    state, version = load_signal(uri, registration, tier)
+    risk = guard.read_state()
+    limits = guard.active_limits(risk)
+    try:
+        state, version = load_signal(uri, registration, limits.risk_tier)
+    except ValueError:
+        require(limits.risk_tier != tier)
+        state, version = load_signal(uri, registration, tier)
+        require(state.trade_date == candidate.flex_through)
     if recovered and state.trade_date == candidate.trade_date:
         # The prior holder committed this session's valuation. A retry can observe a different NAV.
         return
-    updated = advance(state, candidate, ending_equity_usd=ending_equity_usd)
+    updated = advance(state, candidate, ending_equity_usd=ending_equity_usd, history=risk.history, limits=limits)
     save_signal(uri, updated, registration, version, guard)

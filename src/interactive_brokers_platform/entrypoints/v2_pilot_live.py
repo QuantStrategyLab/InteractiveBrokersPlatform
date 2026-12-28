@@ -22,8 +22,8 @@ def run_pilot_live(*, signal_date: date, runtime: PilotRuntime, call_id: str | N
 
 def _live(signal_date: date, runtime: PilotRuntime, lease: Lease, trade: TradeEvidence) -> PilotCycleReceipt:
     cycle = build_pilot_cycle(runtime, run_lease=lease, trade=trade)
-    limits = cycle.limits
     result = cycle.execute(signal_date)
+    limits = cycle.limits
     return PilotCycleReceipt(
         result.status, result.reasons, result.evidence, signal_date, limits.approval_id,
         limits.strategy_version, limits.risk_tier, limits.calendar_version, None,

@@ -13,10 +13,12 @@ from quant_platform_kit.common.account_domain import _time
 from quant_platform_kit.common.execution_state import AccountSubmissionError
 from quant_platform_kit.common.jsonio import canonical_json_bytes, strict_json_loads
 from quant_platform_kit.common.pilot_reservations import PilotRiskState, _parse
+from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits
 from quant_platform_kit.risk.pilot_live_cap import PilotCapRecord, _parse_state
 
 from .v2_pilot_baseline import REVIEW, BaselineState, amount, decode, encode, initialized, load, matches, require, save
 from .v2_pilot_bound_guard import _BoundGuard
+from .v2_pilot_baseline import continue_writer, writer
 from .v2_pilot_day_roll import read_renewed_state
 from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_live_factory import _PilotCycle, verified_cycle
@@ -29,13 +31,18 @@ from .v2_pilot_signal_state import SignalState, save_signal
 from .v2_pilot_wiring_config import REGISTRATION
 
 
-def _document(r: PilotRuntime, b: PilotBaseline, measured_nav: Decimal, initial: SignalState) -> str:
+def _document(
+    r: PilotRuntime, b: PilotBaseline, measured_nav: Decimal, initial: SignalState, limits: PilotExecutionLimits,
+) -> str:
     initial.validate()
     require(initial.trade_date == b.trade_date and initial.risk_tier == r.risk_tier)
+    extra = {}
+    if limits.trend is not None:
+        extra = dict(trend=dict(limits.trend), substitution_digest=limits.substitution_digest)
     return canonical_json_bytes(dict(
         schema_version=REGISTRATION, initial_signal=initial.encode(), account_type="cash", approval_id=r.approval_id,
         max_observation_gap_seconds=r.max_observation_gap // timedelta(seconds=1),
-        measured_nav_usd=format(measured_nav, "f"), **encode(b),
+        measured_nav_usd=format(measured_nav, "f"), **encode(b), **extra,
     )).decode()
 
 
@@ -59,9 +66,10 @@ def capture(runtime: PilotRuntime, initial_signal: SignalState) -> str:
     b = PilotBaseline(
         ns.account_id, day, day, cycle.limits.initial_nav_usd, -m.values["RealizedPnL"],
         m.values["UnrealizedPnL"], m.through, m.now, m.values["TotalCashValue"], m.shares, frozenset(),
+        dict(flow="0", entries={}, writer=writer(runtime, cycle.limits), retired=[]) if cycle.limits.books else None,
     )
     m.facts(cycle.config, b)
-    return _document(runtime, b, nav, initial_signal)
+    return _document(runtime, b, nav, initial_signal, cycle.limits)
 
 
 def _approved(cycle: _PilotCycle) -> tuple[BaselineState, SignalState]:
@@ -70,11 +78,15 @@ def _approved(cycle: _PilotCycle) -> tuple[BaselineState, SignalState]:
     digest = sha256(text.encode()).hexdigest()
     require(digest == r.registration_sha256)
     data = strict_json_loads(text)
-    b = decode({k: data[k] for k in PilotBaseline.__dataclass_fields__})
+    b = decode({k: data[k] for k in PilotBaseline.__dataclass_fields__ if k in data})
+    require(bool(cycle.limits.books) == (b.ledger is not None))
+    require(r.now() < cycle.limits.cap_record.valid_until)
+    if b.ledger:
+        require(b.ledger == dict(flow="0", entries={}, writer=writer(r, cycle.limits), retired=[]))
     nav = amount(data["measured_nav_usd"])
     _check_nav(cycle, nav)
     initial = SignalState.decode(data["initial_signal"])
-    require(text == _document(r, b, nav, initial) and b.account_id == cycle.config.account_id)
+    require(text == _document(r, b, nav, initial, cycle.limits) and b.account_id == cycle.config.account_id)
     require(b.trade_date == b.pilot_start == cycle.day and b.observed_at <= r.now())
     require(b.day_start_nav_usd == cycle.limits.initial_nav_usd and not b.execution_ids)
     return BaselineState(b, digest, r.max_observation_gap), initial
@@ -142,12 +154,13 @@ def pending_renewal(cap: PilotCapRecord, uri: str) -> bool:
 
 def _renew_registered(cycle: _PilotCycle) -> None:
     r = cycle.r
-    saved, _ = load(r.namespace.baseline_state)
+    saved, version = load(r.namespace.baseline_state)
     if saved is None or saved.registration_sha256 != r.registration_sha256:
         raise ValueError(REVIEW)
     require(saved.baseline.account_id == cycle.config.account_id and saved.max_observation_gap == r.max_observation_gap)
     require(initialized(r.namespace.capital_state))
     guard = cycle._guard(saved.registration_sha256)
+    continue_writer(r, saved, version, guard)
     state = read_renewed_state(r, cycle.config, guard)
     require(guard._approved(state) and not state.init_incomplete)
 

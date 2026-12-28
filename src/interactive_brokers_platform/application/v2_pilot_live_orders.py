@@ -22,12 +22,13 @@ from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.central_halt import evaluate_central_halt
 from quant_platform_kit.risk.fuse_readback_store import PilotFuseRejected, require_pilot_fuse
 from quant_platform_kit.risk.pilot_execution_limits import (
-    PilotExposureFacts, PilotLimitError, PilotQuote, evaluate_symbol_exposure, order_notional_bound,
+    PilotExposureFacts, PilotLimitError, PilotQuote, evaluate_symbol_exposure, order_notional_bound, permits,
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import track_submission
 from .v2_pilot_children import CANCEL_OUTCOME
+from .v2_pilot_automatic import _cash_sales
 from .v2_pilot_facts import _number, _shares
 from .v2_pilot_live_outcomes import _OPEN, _REVIEW, _identity
 from .v2_pilot_market import PLACEMENT_CLOSED
@@ -90,7 +91,8 @@ def _check_exposure(
     checks.limit_deviation = check(deviation, limit, allowed)
     _require(allowed, "PILOT_LIMIT_DEVIATION")
     symbol = order.symbol
-    target = exposure.nav_usd * cycle.weights.get(symbol, Decimal(0)) // limit_price(quote)
+    nav = cycle.current.sizing_nav if limits.books else exposure.nav_usd
+    target = nav * cycle.weights.get(symbol, Decimal(0)) // limit_price(quote)
     held = exposure.holdings.get(symbol, Decimal(0))
     remaining = target - held if order.side == "buy" else held - target
     # Unfilled orders consume room on their own side. Never assume an opposite fill.
@@ -98,6 +100,8 @@ def _check_exposure(
         if pending.symbol == symbol:
             _require(pending.side == order.side, "PILOT_TARGET_MISMATCH")
             remaining -= pending.quantity
+    if getattr(cycle, "mandatory", False):
+        remaining = _sale_quantity(cycle, order, state, remaining)
     _check_quantity(cycle, order, remaining, quote, bound=bound)
     _check_funding(cycle, order, uncovered, decision.notional_bound)
     if bound:
@@ -105,6 +109,13 @@ def _check_exposure(
         if cycle.smoke_order is not None:
             _check_smoke_binding(cycle, item, cycle.smoke_order)
         _require(decision.notional_bound <= item.order.notional_bound, "PILOT_RESERVATION_EXCEEDED")
+
+
+def _sale_quantity(cycle, order, state, remaining):
+    _require(order.side == "sell" and order.quantity <= remaining, "NOT_A_REDUCTION")
+    if not state.history["ended"] and cycle.current.cash_usd < 0:
+        remaining = min(remaining, _cash_sales(cycle.current, cycle.limits).get(order.symbol, Decimal(0)))
+    return remaining
 
 
 def _check_funding(cycle: _PilotCycle, order: OrderIntent, uncovered, notional: Decimal) -> None:
@@ -117,8 +128,9 @@ def _check_funding(cycle: _PilotCycle, order: OrderIntent, uncovered, notional: 
         checks.settled_cash_usd = check(required, available, allowed)
         _require(allowed, "PILOT_SETTLED_CASH")
     capital = exact_decimal(facts.account.deployed_capital, "capital") + buys
-    allowed = capital <= limits.cap_record.max_capital
-    checks.capital_usd = check(capital, limits.cap_record.max_capital, allowed)
+    ceiling = cycle.current.sizing_nav if limits.books else limits.cap_record.max_capital
+    allowed = capital <= ceiling or bool(limits.books and order.side == "sell")
+    checks.capital_usd = check(capital, ceiling, allowed)
     _require(allowed, "PILOT_CAP_LIMIT")
 
 
@@ -166,7 +178,7 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent) -> None:
     r, facts, checks = cycle.r, cycle.current.risk, cycle.trade.checks
     state = check_order(cycle, order, bound=True)
     scaling = cycle.read_scaling()
-    _require(isinstance(scaling, CapitalScalingDecision) and not scaling.state.hold
+    _require(isinstance(scaling, CapitalScalingDecision) and (not scaling.state.hold or order.side == "sell" and cycle.limits.books)
              and scaling.lambda_eff == cycle.scaling.lambda_eff and scaling.action == cycle.scaling.action
              and scaling.new_money_to_risk == cycle.scaling.new_money_to_risk, "OD12_DECISION_CHANGED")
     cycle.fuse = cycle.read_fuse()
@@ -185,10 +197,12 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent) -> None:
         cycle.session_port.require_open_now()
 
     now = cycle.port.require_final_health(order, require_open_and_authorized)
-    require_pilot_fuse(evidence=cycle.fuse, trade_date=cycle.day, now=now)
+    require_pilot_fuse(evidence=cycle.fuse, trade_date=cycle.day, now=now, reduction=order.side == "sell")
     _require(abs(now - cycle.permit.as_of) <= timedelta(seconds=DEFAULT_TIMEOUT_SECONDS),
              "PILOT_CONTROL_UNAVAILABLE")
-    _require(cycle.limits.cap_record.signed_at <= now < cycle.limits.cap_record.valid_until)
+    _require(permits(cycle.limits, now, reduction=order.side == "sell"))
+    if cycle.limits.books:
+        _require(cycle.risk.active_limits(cycle.risk.read_state()) == cycle.limits, "PILOT_APPROVAL_INVALID")
     age = (now - facts.account.observed_at).total_seconds()
     fresh = 0 <= age <= cycle.limits.max_facts_age_seconds
     checks.facts_age_seconds = check(age, cycle.limits.max_facts_age_seconds, fresh)
@@ -205,6 +219,11 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent) -> None:
     except PilotLimitError as exc:
         raise SessionGuardRejected(exc.code) from exc
     cycle.current = cycle.current.with_quotes(quotes)
+    if cycle.limits.books and cycle.current.outside:
+        exposure = cycle.current.risk.exposure
+        assets = sum(qty * quotes[s].bid for s, qty in exposure.holdings.items())
+        limit = max(Decimal(0), assets + cycle.current.cash_usd - cycle.current.held_cash)
+        cycle.current = replace(cycle.current, sizing_nav=min(cycle.current.sizing_nav, limit))
     _check_exposure(cycle, order, state, cycle.current.risk.exposure, now, bound=True)
     cycle.planning.confirm(order, state)
     cycle.market = replace(cycle.market, quotes=quotes)

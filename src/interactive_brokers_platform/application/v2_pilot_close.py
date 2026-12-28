@@ -22,6 +22,7 @@ from .v2_pilot_cash_events import PilotFill as CashFill, _interval_events, recon
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_measurement import Measurement
+from .v2_pilot_flows import candidates, manual_refs
 
 
 def _positions(statement: Element, account: str, day: date) -> tuple[dict[str, int], Decimal]:
@@ -58,6 +59,9 @@ def closing_baselines(m: Measurement, old: PilotBaseline, config: PilotRuntimeCo
     positions, unrealized = _positions(statement, old.account_id, m.through)
     days = list(m.sessions)
     closes = {d: _nav(statement, old.account_id, d) for d in days[:-1]}
+    if config.limits.books:
+        return candidates(m, statement, old, config.limits, closes, positions, unrealized,
+                          amount(cash["values"]["endingCash"]), _cash_fill)
     # A period-end book can stand for earlier closes only across unchanged
     # cash and positions. Later executions and intervening events are refused.
     end = m.sessions[old.trade_date][1].astimezone(_ET)
@@ -79,6 +83,8 @@ def _flex_fills(m: Measurement, old: PilotBaseline) -> dict[str, Any]:
     for row in executions["records"]:
         if date.fromisoformat(row["trade_date"]) < old.trade_date:
             continue
+        if old.ledger and (row["trade_date"] != old.trade_date.isoformat() or row["asset_category"] == "CASH"):
+            continue
         require(row["trade_date"] == old.trade_date.isoformat())
         require(row["asset_category"] == "STK" and row["currency"] == row["commission_currency"] == "USD")
         require(amount(row["taxes"]) == 0)
@@ -86,7 +92,7 @@ def _flex_fills(m: Measurement, old: PilotBaseline) -> dict[str, Any]:
     # Confirmations have whole-second precision, like the Gateway request.
     since = old.observed_at.replace(microsecond=0)
     for confirmation in m.confirmations:
-        if confirmation.execution_time < since:
+        if confirmation.execution_time < since or (old.ledger and confirmation.trade_date != old.trade_date):
             continue
         ref = _ref(old.account_id, confirmation.execution_id)
         require(ref in result)
@@ -124,11 +130,32 @@ def _ref(account: str, eid: str) -> str:
     return sha256_hex(f"{account}|{eid}".encode())
 
 
+def _system_rows(m, old, state, journal, returned, events, account):
+    returned = {k: row for k, row in returned.items() if old.observed_at <= row[3] <= m.sessions[old.trade_date][1]}
+    statement = _statement(_xml_root(m.report.content, endpoint="GetStatement"), (account,))
+    known = {_ref(account, f.execution_id) for f in state.fills}
+    manual = manual_refs(statement, account, journal["attempts"], known) & events.keys()
+    for ref in manual & returned.keys():
+        row = returned[ref]
+        require(row[0].order_key.startswith("external/") and not row[5][3])
+        require(datetime.fromisoformat(events[ref]["local_time"]).replace(tzinfo=_ET) == row[3])
+        require((row[2] == "BOT") == (events[ref]["side"] == "BUY"))
+        require(row[1] == events[ref]["symbol"] and row[4] == -amount(events[ref]["commission"]))
+        require(row[0].quantity == abs(amount(events[ref]["quantity"])))
+        require(row[0].notional_usd == row[0].quantity * amount(events[ref]["price"]))
+    require(not manual or not state.pending)
+    events = {k: v for k, v in events.items() if k not in manual}
+    returned = {k: v for k, v in returned.items() if k not in manual}
+    return returned, events
+
+
 def _verify_fills(m: Measurement, old: PilotBaseline, state: PilotRiskState, events: dict,
                   journal: dict, profile: str) -> None:
     attempts = {f"{a['intent_id']}/{a['order_sha256']}": a for a in journal["attempts"].values()}
     account = old.account_id
     returned = {_ref(account, eid): row for eid, row in m.executions.items()}
+    if old.ledger:
+        returned, events = _system_rows(m, old, state, journal, returned, events, account)
     require(returned.keys() <= events.keys())
     covered = {ref: row for ref, row in returned.items() if row[3] >= m.coverage_start}
     for ref, row in covered.items():
@@ -179,13 +206,16 @@ def reconcile_close(
     accounted = {_ref(old.account_id, eid) for eid in old.execution_ids}
     require(accounted <= fills.keys())
     result = reconcile_cash_events(
-        candidate.cash_usd - old.cash_usd, previous_at=old.observed_at, current_at=candidate.observed_at,
+        candidate.cash_usd - old.cash_usd - (candidate.flow - old.flow),
+        previous_at=old.observed_at, current_at=candidate.observed_at,
+        funds=candidate.ledger and candidate.ledger["entries"],
         previous_positions=old.positions, current_positions=candidate.positions,
         fills=[_cash_fill(row) for ref, row in fills.items() if ref not in accounted],
         account_id=old.account_id, report=m.report,
     )
     require(result.explained)
-    events = _interval_events(m.report, old.account_id, old.observed_at, candidate.observed_at)
+    events = _interval_events(m.report, old.account_id, old.observed_at, candidate.observed_at,
+                              funds=candidate.ledger and candidate.ledger["entries"])
     if isinstance(events, str):
         raise ValueError("PILOT_FACTS_INCOMPLETE")
     evidence = {ref: {k: v for k, v in row.items() if k != "report_ref"} for ref, row in fills.items()}

@@ -1,7 +1,7 @@
 """Recover each Flex close and observe the current book before publishing the day."""
 
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from quant_platform_kit.common.pilot_reservations import PilotRecovery, PilotRiskFacts, PilotRiskState, blocking
@@ -10,9 +10,10 @@ from quant_platform_kit.risk.pilot_live_cap import _parse_state
 
 from .v2_pilot_baseline import REVIEW, BaselineState, Stage, initialized, load, matches, require, save
 from .v2_pilot_bound_guard import FlexCloseFacts, _BoundGuard
+from .v2_pilot_baseline import continue_writer
 from .v2_pilot_close import closing_baselines, reconcile_close
 from .v2_pilot_config import PilotRuntimeConfig
-from .v2_pilot_facts import PilotBaseline
+from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_measurement import Measurement, measure
 from .v2_pilot_rehearsal import PilotCycleResult, PilotReconciliation
 from .v2_pilot_run_lease import track_writes
@@ -25,8 +26,8 @@ _PROJECTED = {"PILOT_DAILY_LOSS_LIMIT", "PILOT_MAX_LOSS_LIMIT"}
 
 def require_clear_book(state: PilotRiskState, day: date, *, resuming: bool = False) -> None:
     require(not state.pending and not state.provisional_fills and not state.init_incomplete)
-    require(not state.loss_evidence_stopped_at)
-    require(not state.review_required or state.last_gap_at is not None)
+    require(state.history or not state.loss_evidence_stopped_at)
+    require(state.history or not state.review_required or state.last_gap_at is not None)
     require(not state.pending_observations and not state.blocked_days)
     # Only a latch on the stored session strictly before the target can enter day recovery.
     # Resuming publication of today's confirmed baseline preserves today's locks without recovery.
@@ -38,7 +39,7 @@ def require_clear_book(state: PilotRiskState, day: date, *, resuming: bool = Fal
 def _unencumbered(state: PilotRiskState, day: date, *, rolling: bool = False, resuming: bool = False) -> None:
     require_clear_book(state, day, resuming=resuming)
     if not resuming:
-        require(not state.max_loss_latched_at)
+        require(state.history or not state.max_loss_latched_at)
         require(rolling or not state.daily_latched_at)
 
 
@@ -81,7 +82,8 @@ def _recover_day(
     # No release IDs are supplied and QPK also requires an empty pending set.
     require(guard.read_state() == state)
     require(m.market.recheck is not None and m.market.recheck(r.now()) is None)
-    require(not guard.recover(facts=facts, recovery=proof).reasons)
+    reasons = guard.recover(facts=facts, recovery=proof).reasons
+    require(not blocking(reasons, bool(state.history)))
 
 
 def _step(
@@ -110,13 +112,15 @@ def _step(
         version = save(r.namespace.baseline_state, replace(saved, staged=stage), version, guard)
     if not recovered:
         nav = candidate.day_start_nav_usd
-        unrealized = nav - config.limits.initial_nav_usd - candidate.realized_offset_usd
+        unrealized = nav - config.limits.initial_nav_usd - candidate.flow - candidate.realized_offset_usd
         close = FlexCloseFacts(
-            replace(facts.account, unrealized_pnl=unrealized),
+            replace(facts.account, realized_pnl=candidate.realized_offset_usd, unrealized_pnl=unrealized),
             replace(facts.exposure, trade_date=candidate.trade_date, nav_usd=nav),
             replace(facts.loss, nav_usd=nav, day_start_nav_usd=nav, new_costs_usd=Decimal(0),
+                    day_net_flow_usd=Decimal(0), pilot_net_flow_usd=candidate.flow,
+                    realized_pnl_since_start=candidate.realized_offset_usd,
                     unrealized_pnl_since_start=unrealized),
-            (), old.observed_at, covered_until=min(m.now, m.sessions[candidate.trade_date][1]),
+            (), old.observed_at, interval=(old, candidate), covered_until=min(m.now, m.sessions[candidate.trade_date][1]),
         )
         _recover_day(r, guard, m, stage, close)
     _confirmed(guard, stage, resuming=resuming)
@@ -128,12 +132,26 @@ def _step(
         require(set(blocking(result.reasons, True)) <= _PROJECTED)
         if not reauthorizing:
             guard.trade.hold_lease = False
+    if final and config.limits.books:
+        _monthly_open(guard, m, stage.candidate, r.now())
     roll_signal(
         r.namespace.signal_state, saved.registration_sha256, r.risk_tier, stage.candidate, recovered, guard,
         ending_equity_usd=float(m.values["NetLiquidation"]),
     )
     published = replace(saved, baseline=stage.candidate, staged=None)
     return published, save(r.namespace.baseline_state, published, version, guard)
+
+
+def _monthly_open(guard, m, candidate, now):
+    state = guard.read_state()
+    h = state.history
+    day, previous = candidate.trade_date, candidate.flex_through
+    opened, closed = m.sessions[day]
+    cutoff = closed - timedelta(minutes=30)
+    if (day.month != previous.month and "breach" in h and h["step"] == 1 and not h["ended"]
+            and h["breach"]["day"] < day.isoformat() and opened <= now < cutoff
+            and now < guard._limits.cap_record.valid_until):
+        guard.monthly_open(day=day, prior_session=previous, opened=opened, cutoff=cutoff)
 
 
 def roll_journal(guard: _BoundGuard) -> dict:
@@ -147,7 +165,29 @@ def measure_roll(
     r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard, day: date, old: PilotBaseline,
 ) -> Measurement:
     # Hold from the NAV request until _step persists the final day's observation.
-    return measure(r, config, day, old, before_sample=lambda: setattr(guard.trade, "hold_lease", True))
+    def start():
+        guard.trade.hold_lease = True
+        return guard.begin_sample(day, rolling=True) if config.limits.books else None
+
+    return measure(r, config, day, old, before_sample=start)
+
+
+def _closing_pages(m, old, config):
+    if not m.windows:
+        return [(m, b) for b in closing_baselines(m, old, config)]
+    pages = []
+    for through, report, ledger in (*m.windows, (m.through, m.report, m.ledger)):
+        if through < old.trade_date:
+            continue
+        target = next(day for day in m.sessions if day > through)
+        sessions = {d: times for d, times in m.sessions.items() if old.trade_date <= d <= target}
+        page = replace(m, sessions=sessions, through=through, report=report, ledger=ledger)
+        window = closing_baselines(page, old, config)
+        if through < m.through:
+            window[-1] = replace(window[-1], observed_at=sessions[target][0].astimezone(_ET))
+        pages.extend((page, b) for b in window)
+        old = window[-1]
+    return pages
 
 
 def _roll(
@@ -155,18 +195,26 @@ def _roll(
     saved: BaselineState, version: int, *, measurement: Measurement | None = None,
 ) -> None:
     old = saved.baseline
-    journal = roll_journal(guard)
+    pending = config.limits.books and guard.read_state().pending
+    if not pending:
+        journal = roll_journal(guard)
     m = measurement or measure_roll(r, config, guard, day, old)
-    candidates = closing_baselines(m, old, config)
-    facts = m.facts(config, candidates[-1])
+    pages = _closing_pages(m, old, config)
+    facts = m.facts(config, pages[-1][1])
+    if pending:
+        from .v2_pilot_settlement import settle_prior
+
+        settle_prior(r, guard, pages[0][0], old, pages[0][1], facts)
+        journal = roll_journal(guard)
     track_writes()
-    for candidate in candidates:
+    for page, candidate in pages:
         saved, version = _step(
-            r, config, guard, m, saved, version, candidate, facts, journal, reauthorizing=measurement is not None,
+            r, config, guard, page if candidate.ledger else m, saved, version, candidate, facts, journal, reauthorizing=measurement is not None,
         )
         # The first step reconciled every returned execution. None may
         # belong to a subsequent day in this order-free interval.
-        m = replace(m, executions={})
+        if not candidate.ledger:
+            m = replace(m, executions={})
     require(saved.baseline.trade_date == day)
 
 
@@ -183,6 +231,16 @@ def read_renewed_state(r: PilotRuntime, config: PilotRuntimeConfig, guard: _Boun
     return state
 
 
+def _resume(guard, state):
+    if state.history and state.pending_observations:
+        state = guard.resume_sample()
+    if state.pending_observations or state.blocked_days:
+        guard.trade.hold_lease = True
+        raise ValueError(REVIEW)
+    require(guard._approved(state) and not state.init_incomplete)
+    return state
+
+
 def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard, day: date) -> PilotCycleResult | None:
     try:
         saved, version = load(r.namespace.baseline_state)
@@ -192,18 +250,15 @@ def prepare_day(r: PilotRuntime, config: PilotRuntimeConfig, guard: _BoundGuard,
         require(saved.max_observation_gap == r.max_observation_gap)
         b = saved.baseline
         require(b.account_id == config.account_id and b.trade_date <= day)
-        state = read_renewed_state(r, config, guard)
-        if state.pending_observations or state.blocked_days:
-            # Neither a Flex close nor a new sample proves what the missing result contained.
-            guard.trade.hold_lease = True
-            raise ValueError(REVIEW)
-        require(guard._approved(state) and not state.init_incomplete)
+        saved, version = continue_writer(r, saved, version, guard)
+        state = _resume(guard, read_renewed_state(r, config, guard))
+        require(bool(b.ledger) == bool(state.history))
         if b.trade_date == day:
             require(saved.staged is None and matches(b, state))
             return None
-        require(not state.review_required or saved.staged is not None)
-        # Leave the lease available for Owner recovery of a prior cumulative lock.
-        require(not state.max_loss_latched_at or state.trade_date == day)
+        if not state.history:
+            require(not state.review_required or saved.staged is not None)
+            require(not state.max_loss_latched_at or state.trade_date == day)
         _roll(r, config, guard, day, saved, version)
         return PilotCycleResult("completed", (), guard.trade.evidence())
     except SignalError as exc:

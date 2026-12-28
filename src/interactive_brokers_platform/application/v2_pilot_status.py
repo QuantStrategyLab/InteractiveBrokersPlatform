@@ -173,8 +173,8 @@ def verify_permit(r, batch: PilotControlPermit | None, console: PilotControlPerm
 def status_inputs(wiring: PilotWiring, now: Callable[[], datetime], env: Mapping[str, str]) -> PilotStatusInputs:
     """Keyword arguments for PilotRuntime. LIVE control credentials stay with the caller."""
     d, instant = wiring.deployment, now()
-    activity, confirmations = flex_readers(d.namespace.account_id, env)
     limits = wiring.load_config(instant).limits
+    activity, confirmations = flex_readers(d.namespace.account_id, env, bool(limits.books))
     return PilotStatusInputs(
         read_flex=activity, read_trade_confirmations=confirmations,
         read_order_keys=order_key_reader(d, wiring.broker(), now),

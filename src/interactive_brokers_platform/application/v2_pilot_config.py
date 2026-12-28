@@ -62,7 +62,7 @@ def load_pilot_config(
         account = accounts_by_key[binding.account_key]
         document = read_approved_document("pilot-live-cap.v1")
         cap = parse_pilot_cap_record(document)
-        if cap.valid_until - cap.signed_at > timedelta(days=90):
+        if not cap.lower and cap.valid_until - cap.signed_at > timedelta(days=90):
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
         limits = parse_pilot_execution_limits(
             read_approved_document("pilot-execution-limits.v1"),
@@ -74,8 +74,7 @@ def load_pilot_config(
     # The approved full spread is 20 bps. QPK stores the half spread.
     if (
         binding.broker != "ibkr" or not isinstance(account, str)
-        # QPK validates the whole schedule but exposes only the active step.
-        or cap.step != 1 or len(json.loads(document)["steps"]) != 1
+        or cap.step != 1 or len(json.loads(document)["steps"]) != (2 if cap.lower else 1)
         or ib_gateway_mode not in ("paper", "live")
         or not re.fullmatch(r"DU[A-Z]?[0-9]+" if ib_gateway_mode == "paper" else r"[UFI][0-9]+", account)
         or (limits.target_id, limits.risk_tier, limits.approval_id) != (target_id, risk_tier, approval_id)

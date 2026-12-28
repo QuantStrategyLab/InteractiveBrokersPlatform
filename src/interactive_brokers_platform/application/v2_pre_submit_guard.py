@@ -490,6 +490,7 @@ class V2PreSubmitGuardedExecutionPort:
         self._active_context = local()
 
         self._inner_port: ExecutionPort
+        self._strict_pilot = strict_pilot
         if strict_pilot is not None:
             from quant_platform_kit.common.pilot_cap_guarded_execution_port import StrictPilotCapGuardedExecutionPort
             if pilot_wiring is not None:
@@ -938,6 +939,8 @@ class V2PreSubmitGuardedExecutionPort:
         ):
             return ("OD12_NO_NEW_RISK",)
         if decision.action is RiskAction.PAUSE_NEW_MONEY or not decision.new_money_to_risk:
+            if self._strict_pilot and self._strict_pilot.guard._limits.books and decision.within_budget:
+                return ()
             if context.symbol in self._defensive_symbols:
                 return ()
             return ("OD12_PAUSE_NEW_MONEY",)

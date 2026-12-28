@@ -27,6 +27,8 @@ from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError, eval
 
 from . import v2_pilot_baseline as baselines
 from .v2_pilot_day_roll import prepare_day
+from .v2_pilot_automatic import sized
+from .v2_pilot_signal_state import load_signal
 from .v2_pilot_decision import PilotPlanning
 from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_children import CANCEL_OUTCOME, CANCEL_REQUEST, CHILD_LIMIT, MAX_CHILDREN, ordinary_child
@@ -147,11 +149,12 @@ class _SettlementCycle:
             r.commission_reads, r.commission_wait_seconds,
         )
 
-    def _before_sample(self, market: PilotMarketDecision) -> None:
+    def _before_sample(self, market: PilotMarketDecision):
         assert market.sample_check is not None
         if reason := market.sample_check(self.r.now()):
             raise SessionGuardRejected(reason)
         self.trade.observation_pending = True
+        return self.risk.begin_sample(self.day) if self.limits.books else None
 
     def _snapshot_once(self) -> PilotSnapshot:
         r = self.r
@@ -176,6 +179,10 @@ class _SettlementCycle:
             flex_report=self.report, order_keys=self.book.keys, now=r.now(),
             before_sample=lambda: self._before_sample(market),
         )
+        if self.limits.books and snapshot.risk.loss.reconciled:
+            signal, _ = load_signal(r.namespace.signal_state, r.registration_sha256, self.limits.risk_tier)
+            _require(signal.trade_date == self.day, "PILOT_SIGNAL_CHANGED")
+            snapshot = sized(snapshot, self.limits, signal.funds)
         if keys is None:
             return replace(snapshot, risk=replace(snapshot.risk, exposure=replace(snapshot.risk.exposure, reconciled=False)))
         return snapshot
@@ -192,7 +199,7 @@ class _SettlementCycle:
         session.require_writer_authority()
         self.settlement.session = session
         guard = _BoundGuard(
-            session=session, limits=self.limits, load_record=lambda: r.read_document("pilot-live-cap.v1"),
+            session=session, limits=self.config.limits, load_record=lambda: r.read_document("pilot-live-cap.v1"),
             state_store=self.cap, max_observation_gap=r.max_observation_gap, now=r.now,
             initialized_store=PilotStore(r.namespace.capital_state + ".initialized", session),
         )
@@ -228,7 +235,10 @@ class _SettlementCycle:
             self.report = r.read_flex()
         except Exception:
             return self.trade.blocked(("PILOT_FLEX_UNAVAILABLE",))
-        if result := prepare_day(replace(r, read_flex=lambda: self.report), self.config, self.risk, self.day):
+        result = prepare_day(replace(r, read_flex=lambda *span: r.read_flex(*span) if span else self.report), self.config, self.risk, self.day)
+        if self.limits.books:
+            self.limits = self.risk.active_limits(self.risk.read_state())
+        if result:
             return result
         result = None
         try:
@@ -403,16 +413,24 @@ class _PilotCycle(_SettlementCycle):
                 if outcome and outcome.get("outcome") == "not_sent":
                     return self.trade.blocked((_REVIEW,))
             return self._cancel_pending(request)
-        if not self.market.placement_closed(self.r.now()):
+        if not self._cancel_now(order, state):
             ack = self.settlement._read(aid, "pilot_ack")
             if not ack or not ack.get("acknowledged_at"):
                 return None
             if self.r.now() - datetime.fromisoformat(ack["acknowledged_at"]) <= timedelta(seconds=300):
                 return None
         key = f"{self._marker_prefix(signal_date)}/{order.symbol}"
-        if not (ordinary_child(self.risk.session, key, item) or working_smoke(self.risk.session, key, item)):
+        if not (ordinary_child(self.risk.session, key, item) or working_smoke(self.risk.session, key, item, state.history)):
             return None
         return self._cancel_working(item, key)
+
+    def _cancel_now(self, order, state):
+        if self.market.placement_closed(self.r.now()):
+            return True
+        return bool(state.history and order.side == "buy" and (
+            state.daily_latched_at or state.max_loss_latched_at or self.fuse.reductions_only
+            or self.r.now() >= self.limits.cap_record.valid_until
+            or order.symbol == "DBMF" and state.history.get("trend_ended")))
 
     def _cancel_working(self, item, key: str) -> PilotCycleResult | None:
         aid, order = item.attempt_id, item.order
@@ -457,7 +475,7 @@ class _PilotCycle(_SettlementCycle):
 
     def _execute(self, signal_date: date) -> PilotCycleResult:
         filled_intent = self._observe()
-        self.read_fuse()
+        self.fuse = self.read_fuse()
         if self.reconciliation.orders == "open":
             if result := self._cancel_open(signal_date):
                 return result
@@ -465,7 +483,7 @@ class _PilotCycle(_SettlementCycle):
         settled = self.reconciliation.orders == "settled"
         if settled and filled_intent is None:
             return PilotCycleResult("completed", (), self._evidence(()))
-        pending = smoke_pending(self.risk.session) if self.reconciliation.orders == "matched" else None
+        pending = self._smoke_pending() if self.reconciliation.orders == "matched" else None
         self.planning = PilotPlanning(self, signal_date)
         plan = self.planning.plan()
         self.trade.planned = 0
@@ -476,8 +494,8 @@ class _PilotCycle(_SettlementCycle):
 
         live = live_batch(self.limits, plan.orders[0].symbol, self.current.risk.exposure.holdings)
         self.planning.prefetch(plan)
-        if settled:
-            pending = smoke_pending(self.risk.session)
+        if settled and not self.limits.books:
+            pending = self._smoke_pending()
         self._recapture(live)
         self.current = self._snapshot_once()
         self.risk.hold_pilot_observation(facts=self.current.risk)
@@ -490,6 +508,14 @@ class _PilotCycle(_SettlementCycle):
             self.reconciliation = self.trade.reconciliation = replace(self.reconciliation, orders="matched")
         return self._select(signal_date, plan, pending, live)
 
+    def _smoke_pending(self):
+        return None if self.limits.books else smoke_pending(self.risk.session)
+
+    def _buy_smoke(self, plan):
+        if plan.orders and plan.orders[0].side == "buy":
+            return smoke_pending(self.risk.session, self.day, self.risk.read_state().history.get("sales", 0))
+        return None
+
     def _select(
         self, signal_date: date, plan: PilotPlan, pending: int | None, live: tuple[str, ...],
     ) -> PilotCycleResult:
@@ -499,15 +525,18 @@ class _PilotCycle(_SettlementCycle):
         if not plan.rebalance:
             require_zero_order_day(r, plan, self.reconciliation)
             return PilotCycleResult("completed", (), self._evidence(()))
-        _require(self.scaling.lambda_eff is not None, "OD12_NO_NEW_RISK")
+        _require(plan.mandatory or self.scaling.lambda_eff is not None, "OD12_NO_NEW_RISK")
         self.trade.planned = len(plan.orders)
         targets = evaluate_pilot_targets(
             targets=plan.targets, frozen_targets=plan.frozen_targets, is_valid=plan.is_valid,
-            reason_codes=plan.reason_codes, target_id=r.target_id, risk_tier=r.risk_tier,
-            limits=self.limits, now=r.now(),
+            reason_codes=plan.reason_codes, target_id=r.target_id, risk_tier=self.limits.risk_tier,
+            limits=self.limits, now=r.now(), zero_risk=plan.mandatory,
         )
         if not targets.allowed:
             raise PilotCapRejected(*targets.reasons)
+        if self.limits.books:
+            pending = self._buy_smoke(plan)
+        self.mandatory = plan.mandatory
         self._wire(signal_date, plan, smoke=bool(pending and plan.orders))
         # A day-wide claim from a pre-v3 revision means this day already executed under the old rule.
         _require(not self.store.has_marker(prefix), "PILOT_EXECUTION_CLAIM_DENIED")
@@ -517,6 +546,7 @@ class _PilotCycle(_SettlementCycle):
             return PilotCycleResult("completed", (), self._evidence(()))
         order, self.child = selected
         _require(order.symbol in self.limits.allowed_symbols, "PILOT_SYMBOL_NOT_ALLOWED")
+        _require(order.side == "sell" or not self.fuse.reductions_only, "FUSE_LEVEL_BLOCKED")
         _require(order.symbol in live, "PILOT_QUOTE_CHANGED")
         if pending:
             _require(order.side == "buy", SMOKE_REVIEW)

@@ -13,6 +13,7 @@ from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits,
 
 from .v2_paper_service import build_v2_simplified_target_weights, compute_whole_share_deviation_pp
 from .v2_pilot_bound_guard import _BoundGuard
+from .v2_pilot_automatic import mandatory, monthly, select_book
 from .v2_pilot_children import ChildLookup
 from .v2_pilot_facts import PilotSnapshot, _ET
 from .v2_pilot_plan import V2Weights, build_pilot_planner, build_scaling_reader, scaling_decision, signal_prices
@@ -56,6 +57,8 @@ def _weights(
     full = {s: fraction * float(w) for s, w in target.target_weights.items()}
     full[cash] = full.get(cash, 0.0) + (1.0 - fraction)
     full = {s: w for s, w in sorted(full.items()) if w > 0.0}
+    if snapshot.sizing_nav is not None:
+        return V2Weights(full, full, True, ())
     required = set(full) | {spec.policy.core_equity[0][0], spec.bucket_b_symbol, cash}
     prices, reasons = signal_prices(snapshot, table, required)
     if reasons:
@@ -99,9 +102,13 @@ class PilotSignals:
     table: Mapping[str, str]
     now: Callable[[], datetime]
     _bound: _Checkpoint | None = None
+    trend_off: bool = False
+    guard: _BoundGuard | None = None
 
     def bind(self, signal_date: date, guard: _BoundGuard) -> PilotSignals:
         """Pin the first execution session before any opportunity can be claimed."""
+        limits = guard.active_limits(guard.read_state())
+        self = replace(self, risk_tier=limits.risk_tier, guard=guard)
         state, version = self._load()
         if signal_date != signal_date_for(state.trade_date):
             raise PilotLimitError("INVALID_SIGNAL_DATE")
@@ -151,10 +158,39 @@ class PilotSignals:
         except (ValueError, TypeError, ArithmeticError):
             return V2Weights({}, {}, False, ("V2_SIGNAL_EVALUATION_FAILED",))
 
+    def _scheduled(self, day, snapshot, limits, scaling, lookup):
+        risk = self.guard.read_state()
+        state = self._read()
+        if self.guard.active_limits(risk) != limits or state.trade_date != risk.trade_date:
+            raise PilotLimitError("PILOT_APPROVAL_INVALID")
+        if state.funds and (state.funds["step"], state.funds["flow"]) != (risk.history["step"], risk.history["flow"]):
+            raise PilotLimitError("PILOT_SIGNAL_CHANGED")
+        if plan := mandatory(snapshot, limits, risk.history, lookup):
+            return plan
+        if not snapshot.sizing_nav or scaling.lambda_eff is None:
+            return PilotPlan({}, {}, True, (), (), rebalance=False)
+        inputs = self.read_weights(day, scaling, snapshot)
+        if not inputs.is_valid or not inputs.rebalance:
+            return PilotPlan({}, {}, inputs.is_valid, inputs.reason_codes, (), rebalance=inputs.rebalance)
+        simple = build_v2_simplified_target_weights(spec=self._bound.spec, regime_risk_on=state.regime_risk_on,
+                                                   lambda_eff=scaling.lambda_eff)
+        off = self.trend_off or risk.history.get("trend_ended", False)
+        current, version = self._load()
+        if replace(current, book=state.book) != state:
+            raise PilotLimitError("PILOT_SIGNAL_CHANGED")
+        targets, eligible, proof = select_book(inputs.full_target_weights, simple, snapshot, limits, off, current.book)
+        if current.book is None:
+            save_signal(self.uri, replace(current, book=proof), self.registration_sha256, version, self.guard)
+        eligible = eligible and not (risk.daily_latched_at or risk.max_loss_latched_at)
+        return monthly(snapshot, limits, scaling, targets, eligible, lookup)
+
     def plan(
         self, signal_date: date, snapshot: PilotSnapshot, limits: PilotExecutionLimits,
         scaling: CapitalScalingDecision, lookup: ChildLookup | None = None,
     ) -> PilotPlan:
         if self.table != limits.substitution_table or self.risk_tier != limits.risk_tier:
             raise PilotLimitError("PILOT_APPROVAL_INVALID")
-        return build_pilot_planner(self.read_weights)(signal_date, snapshot, limits, scaling, lookup)
+        if limits.books:
+            return self._scheduled(signal_date, snapshot, limits, scaling, lookup)
+        planner = build_pilot_planner(self.read_weights, trend_off=self.trend_off)
+        return planner(signal_date, snapshot, limits, scaling, lookup)

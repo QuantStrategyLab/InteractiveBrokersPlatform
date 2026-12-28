@@ -12,7 +12,7 @@ from .v2_pilot_rehearsal import PaperApproval
 from .v2_pilot_runtime import PilotRuntime
 from .v2_pilot_signals import PilotSignals
 from .v2_pilot_wiring import PilotWiring
-from .v2_pilot_wiring_config import PREFIX
+from .v2_pilot_wiring_config import PREFIX, _read, _SHA256
 from .v2_pre_submit_guard import V2PreSubmitGuardConfig
 
 
@@ -60,7 +60,10 @@ def _assemble(
         namespace=d.namespace, writer_identity=d.writer_identity, lease_state=d.lease_state,
         binding=d.binding, accounts_by_key=wiring.accounts_by_key, target_id=d.target_id,
         approval_id=d.approval_id, risk_tier=d.risk_tier, registration_sha256=d.registration_sha256,
-        release=build_runtime_loaded_receipt(strategy_release=strategy_release, loaded_at=now()),
+        release=build_runtime_loaded_receipt(
+            strategy_release=strategy_release, loaded_at=now(),
+            runtime_image_digest=_read(env, "IMAGE_SHA256", _SHA256) if limits.books else None,
+        ),
         read_document=wiring.read_document, ib=wiring.broker(), read_identity=wiring.read_identity,
         quote_source=source, quote_evidence=evidence, read_halt=wiring.read_halt, read_heartbeats=read_heartbeats,
         build_scaling_reader=signals.build_scaling_reader if signals else _no_execution,

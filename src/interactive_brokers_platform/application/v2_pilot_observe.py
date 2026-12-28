@@ -10,11 +10,14 @@ from decimal import Decimal
 import time
 from typing import Any
 
+from quant_platform_kit.common import _pilot_schedule as schedule
+from quant_platform_kit.common._pilot_loss_basis import _LossBasis
 from quant_platform_kit.common.execution_state import submission_binding_digest
 from quant_platform_kit.common.pilot_reservations import PilotRiskState, _execution_limits, _parse
 from quant_platform_kit.risk.pilot_live_cap import _parse_state
 
 from .ibkr_flex_source import FlexReport
+from .v2_pilot_automatic import mandatory, monthly, select_book, sized
 from .v2_pilot_baseline import BaselineState, initialized, load, matches, require
 from .v2_pilot_close import closing_baselines, reconcile_close
 from .v2_pilot_config import PilotRuntimeConfig
@@ -31,6 +34,9 @@ from .v2_pilot_run_lease import PilotStore
 from .v2_pilot_signal_inputs import signal_date_for
 from .v2_pilot_signal_state import SignalState, advance, load_signal
 from .v2_pilot_signals import checkpoint_weights
+from .v2_paper_service import build_v2_simplified_target_weights
+from quant_platform_kit.risk import load_v2_policy
+from .v2_pilot_runtime import PilotPlan
 from .v2_pilot_wiring import PilotWiring
 from .v2_pilot_wiring_config import PilotWiringError
 
@@ -53,6 +59,7 @@ class ObserveRuntime:
         [PilotBaseline | None, datetime, PilotMarketDecision, OrderKeys, datetime],
         tuple[Any, dict[str, Decimal], bool],
     ]
+    trend_off: bool = False
 
 
 def build_observe_runtime(
@@ -66,7 +73,7 @@ def build_observe_runtime(
     if d.fuse_uri != limits.fuse_source:
         raise PilotWiringError("fuse_binding_mismatch")
     source, = limits.allowed_quote_sources
-    activity, confirmations = flex_readers(config.account_id, environ)
+    activity, confirmations = flex_readers(config.account_id, environ, bool(limits.books))
     keys, journal = order_readers(d, ib, now)
 
     def read_baseline() -> BaselineState | None:
@@ -78,7 +85,10 @@ def build_observe_runtime(
         return saved
 
     def read_signal() -> SignalState:
-        return load_signal(ns.signal_state, d.registration_sha256 or "", d.risk_tier)[0]
+        tier = d.risk_tier
+        if limits.books and read_cap().history["step"] == 2:
+            tier = limits.lower_limits.risk_tier
+        return load_signal(ns.signal_state, d.registration_sha256 or "", tier)[0]
 
     def read_cap() -> PilotRiskState:
         require(initialized(ns.capital_state))
@@ -86,7 +96,8 @@ def build_observe_runtime(
         root = submission_binding_digest({"broker": "ibkr", "account_id": config.account_id})
         require(state.account_root == "v1/" + root and state.account_key == d.binding.account_key)
         require(state.approval_id == limits.approval_id and state.initial_nav_usd == limits.initial_nav_usd)
-        require(state.max_daily_loss_usd == limits.max_daily_loss_usd and not state.init_incomplete)
+        selected = limits.lower_limits if state.history and state.history["step"] == 2 else limits
+        require(state.max_daily_loss_usd == selected.max_daily_loss_usd and not state.init_incomplete)
         require(state.execution_limits == _execution_limits(limits))
         require(_parse_state(state.guard).digest == limits.cap_record.digest)
         return state
@@ -102,7 +113,7 @@ def build_observe_runtime(
         return _read_account(ib, config, old, at, market.quotes, order_keys, cutoff, include_overnight=True)
 
     return ObserveRuntime(config, now, activity, confirmations, read_baseline, read_signal,
-                          read_cap, journal, keys, open_market, read_account)
+                          read_cap, journal, keys, open_market, read_account, d.trend_off)
 
 
 def preview_roll(
@@ -130,23 +141,44 @@ def preview_roll(
         _unencumbered(state, candidate.trade_date)
         candidate = reconcile_close(m, config, old, state, journal, staged, candidate).candidate
         if not (recovered and signal.trade_date == candidate.trade_date):
-            signal = advance(signal, candidate, ending_equity_usd=float(m.values["NetLiquidation"]))
+            if state.history and not recovered:
+                basis = _LossBasis(state.day_start_nav_usd, state.first_day, candidate.flow - old.flow,
+                                   candidate.flow, candidate.day_start_nav_usd, None)
+                state = schedule.observe(state, config.limits, basis, old.trade_date, m.now, close=True)
+                state = replace(state, trade_date=candidate.trade_date, day_start_nav_usd=candidate.day_start_nav_usd)
+            signal = advance(signal, candidate, ending_equity_usd=float(m.values["NetLiquidation"]),
+                             history=state.history, limits=schedule.active(config.limits, state))
         # Only the first step may consume prior fills and a persisted stage.
         old, staged, recovered = candidate, None, False
-        m = replace(m, executions={})
+        if not state.history:
+            m = replace(m, executions={})
         state = replace(state, fills=(), filled_turnover_usd=Decimal(0), watermark=candidate.observed_at)
     require(signal.trade_date == old.trade_date == facts.exposure.trade_date)
+    return candidates, _preview_book(m, config, facts, signal, state), signal
+
+
+def _preview_book(m, config, facts, signal, state):
     settled = m.values["SettledCash"]
     available = settled - config.limits.cash_reserve_usd - config.limits.fee_buffer_usd
-    return candidates, PilotSnapshot(facts, m.values["TotalCashValue"], settled, available, None), signal
+    snapshot = PilotSnapshot(facts, m.values["TotalCashValue"], settled, available, None)
+    if state.history:
+        outside = bool(m.positions.keys() - config.limits.allowed_symbols)
+        h = dict(state.history, locked=bool(state.daily_latched_at or state.max_loss_latched_at))
+        snapshot = sized(replace(snapshot, outside=outside, preview_history=h), schedule.active(config.limits, state), signal.funds)
+    return snapshot
 
 
-def preview_plan(config: PilotRuntimeConfig, snapshot: PilotSnapshot, signal: SignalState) -> dict[str, Any]:
+def preview_plan(
+    config: PilotRuntimeConfig, snapshot: PilotSnapshot, signal: SignalState, *, trend_off: bool = False,
+) -> dict[str, Any]:
     limits = config.limits
     scaling = scaling_decision(signal.scaling)
     day = signal_date_for(signal.trade_date)
     weights = checkpoint_weights(signal, snapshot, scaling, limits.substitution_table)
-    plan = build_pilot_planner(lambda *_: weights)(day, snapshot, limits, scaling)
+    if limits.books:
+        plan = _preview_signed(signal, snapshot, limits, weights, scaling, trend_off)
+    else:
+        plan = build_pilot_planner(lambda *_: weights, trend_off=trend_off)(day, snapshot, limits, scaling)
     return dict(
         signal_date=day.isoformat(), regime_risk_on=signal.regime_risk_on,
         risk_action=scaling.action.value, lambda_eff=scaling.lambda_eff,
@@ -156,3 +188,17 @@ def preview_plan(config: PilotRuntimeConfig, snapshot: PilotSnapshot, signal: Si
         orders=[dict(symbol=o.symbol, side=o.side, quantity=o.quantity, order_type=o.order_type,
                      limit_price=o.limit_price, time_in_force=o.time_in_force) for o in plan.orders],
     )
+
+
+def _preview_signed(signal, snapshot, limits, weights, scaling, trend_off):
+    h = snapshot.preview_history
+    limits = limits.lower_limits if h["step"] == 2 else limits
+    if exit_plan := mandatory(snapshot, limits, h, None):
+        return exit_plan
+    if not (weights.is_valid and weights.rebalance and scaling.lambda_eff and snapshot.sizing_nav):
+        return PilotPlan({}, {}, weights.is_valid, weights.reason_codes, (), rebalance=False)
+    simple = build_v2_simplified_target_weights(spec=load_v2_policy(), regime_risk_on=signal.regime_risk_on,
+                                               lambda_eff=scaling.lambda_eff)
+    off = trend_off or h.get("trend_ended", False)
+    targets, eligible, _ = select_book(weights.full_target_weights, simple, snapshot, limits, off, signal.book)
+    return monthly(snapshot, limits, scaling, targets, eligible and not h["locked"], None)

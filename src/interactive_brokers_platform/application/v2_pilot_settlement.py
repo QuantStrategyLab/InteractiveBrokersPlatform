@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from decimal import Decimal
 
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
 from quant_platform_kit.risk.pilot_live_cap import MAX_LOSS_REACHED
 from quant_platform_kit.common.pilot_reservations import (
-    PilotOrderEvidence, PilotOrderReservation, PilotRecovery, PilotReservationGuard, PilotRiskFacts, PilotUnknownResolution,
+    PilotFill, PilotOrderEvidence, PilotOrderReservation, PilotRecovery, PilotReservationGuard, PilotRiskFacts, PilotUnknownResolution,
     blocking, reducing_sell,
 )
 
+from .ibkr_flex_source import _xml_root
+from .ibkr_flex_ledger import _statement
 from .v2_pilot_children import complete_fill
+from .v2_pilot_bound_guard import FlexCloseFacts
+from .v2_pilot_baseline import require
+from .v2_pilot_close import _flex_fills, _ref
+from .v2_pilot_flows import manual_refs
 from .v2_pilot_day_roll import _PROJECTED
-from .v2_pilot_facts import OrderKeys
+from .v2_pilot_facts import OrderKeys, _ET
 from .v2_pilot_live_outcomes import (
     _OPEN, _REVIEW, _apply_advance, _OrderBook, _scan_pending, _Scan, _WorkingAttempts,
 )
@@ -73,6 +80,12 @@ def _locks(guard: PilotReservationGuard, plan: _Plan) -> tuple[str, ...]:
     """Fresh observation-only write plus a fresh state read: every lock, stop, block or review in force."""
     reasons = guard.hold_pilot_observation(facts=plan.facts).reasons
     state = guard.read_state()
+    if state.history and state.last_gap_at and plan.step and isinstance(plan.facts, FlexCloseFacts):
+        proof = PilotRecovery(state.approval_id, state.trade_date, state.watermark, gap_reconciled=True,
+                              previous_review_version=state.review_version, previous_stop_sequence=state.stop_sequence,
+                              reviewed_at=guard._now())
+        guard.prove_pending_gap(proof, plan.facts)
+        state = guard.read_state()
     # An UNKNOWN attempt or a loss-evidence stop holds the account in review until QPK's own settlement clears
     # it (and refuses while the evidence is still bad). An observation gap is a real review.
     proving = ((plan.step is not None and plan.step.kind == "resolve")
@@ -214,3 +227,63 @@ def _reconcile_pilot_orders(
         trade.settlements.append(PilotSettlement(aid, status, str(quantity)))
         return replace(result, orders="settled"), _filled_intent(guard, item, released_id, facts)
     return (replace(result, orders="open") if guard.read_state().pending else result), None
+
+
+def settle_prior(r, guard, m, old, close, facts):
+    """Use the final cash bridge, executions and independent terminal before day recovery."""
+    state = guard.read_state()
+    keys = dict(r.read_order_keys())
+    book = _OrderBook(r.ib, keys, guard.settlement)
+    events = _flex_fills(m, old)
+    statement = _statement(_xml_root(m.report.content, endpoint="GetStatement"), (old.account_id,))
+    known = {_ref(old.account_id, f.execution_id) for f in state.fills}
+    manual = manual_refs(statement, old.account_id, guard.session.read_state()["attempts"], known, keys)
+    events = {ref: row for ref, row in events.items() if ref not in manual}
+    fills = {f.execution_id: f for f in state.fills}
+    for eid, (fill, symbol, side, when, fee, identity) in m.executions.items():
+        if when > m.sessions[old.trade_date][1]:
+            continue
+        if _ref(old.account_id, eid) in manual:
+            require(fill.order_key.startswith("external/") and not identity[3])
+            continue
+        row = events[_ref(old.account_id, eid)]
+        require(datetime.fromisoformat(row["local_time"]).replace(tzinfo=_ET) == when)
+        require(row["symbol"] == symbol and row["side"] == ("BUY" if side == "BOT" else "SELL"))
+        require(abs(Decimal(row["quantity"])) == fill.quantity and fee == -Decimal(row["commission"]))
+        require(fill.notional_usd == fill.quantity * Decimal(row["price"]))
+        require(fills.setdefault(eid, fill) == fill)
+        book.executions.add((eid, identity, symbol, side))
+    _statement_fills(m, old, state, events, fills, book)
+    require({_ref(old.account_id, eid) for eid in fills} == events.keys())
+    nav = close.day_start_nav_usd
+    realized = close.realized_offset_usd
+    unrealized = nav - state.initial_nav_usd - close.flow - realized
+    loss = replace(facts.loss, day_start_nav_usd=old.day_start_nav_usd, first_day=state.first_day, nav_usd=nav,
+                   pilot_net_flow_usd=close.flow, day_net_flow_usd=close.flow - old.flow,
+                   realized_pnl_since_start=realized, unrealized_pnl_since_start=unrealized)
+    exposure = replace(facts.exposure, trade_date=old.trade_date, nav_usd=nav,
+                       filled_turnover_usd=sum((f.notional_usd for f in fills.values()), Decimal(0)))
+    prior = FlexCloseFacts(replace(facts.account, realized_pnl=realized, unrealized_pnl=unrealized),
+                           exposure, loss, tuple(fills.values()), old.observed_at,
+                           covered_until=m.sessions[old.trade_date][1])
+    _reconcile_pilot_orders(guard, prior, r._working, book, guard.trade)
+    require(not guard.read_state().pending)
+
+
+def _statement_fills(m, old, state, events, fills, book):
+    item, = state.pending
+    statement = _statement(_xml_root(m.report.content, endpoint="GetStatement"), (old.account_id,))
+    for trade in statement.findall("./Trades/Trade"):
+        eid = trade.attrib["ibExecID"]
+        ref = _ref(old.account_id, eid)
+        if eid in fills or ref not in events:
+            continue
+        row = events[ref]
+        identity, = [k for k, v in book.keys.items() if v == item.order.order_key]
+        require(item.attempt_id and trade.get("orderReference") == item.attempt_id)
+        require(trade.get("ibOrderID") == str(identity[2]) and row["symbol"] == item.order.symbol)
+        require(row["side"].lower() == item.order.side and Decimal(row["commission"]).is_finite())
+        qty = abs(Decimal(row["quantity"]))
+        fills[eid] = PilotFill(eid, item.order.order_key, qty, qty * Decimal(row["price"]))
+        side = "BOT" if row["side"] == "BUY" else "SLD"
+        book.executions.add((eid, (*identity, item.attempt_id), row["symbol"], side))

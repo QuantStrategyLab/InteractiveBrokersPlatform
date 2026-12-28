@@ -46,6 +46,7 @@ class PilotPlan:
     reason_codes: tuple[str, ...]
     orders: tuple[OrderIntent, ...]
     rebalance: bool = True
+    mandatory: bool = False
 
 
 @dataclass(frozen=True, repr=False)

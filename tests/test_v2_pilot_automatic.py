@@ -1,0 +1,363 @@
+"""Offline session replay against an independent cash and performance ledger."""
+
+from dataclasses import dataclass, replace
+from datetime import timedelta
+from decimal import Decimal as D
+import json
+import random
+from types import SimpleNamespace
+from xml.etree.ElementTree import fromstring
+
+import pytest
+from quant_platform_kit.common.pilot_reservations import PilotRecovery
+from quant_platform_kit.risk.pilot_execution_limits import permits
+from quant_platform_kit.risk.pilot_live_cap import parse_pilot_cap_record
+
+from interactive_brokers_platform.application.v2_pilot_automatic import mandatory, select_book, sized
+from interactive_brokers_platform.application.v2_pilot_baseline import decode, encode
+from interactive_brokers_platform.application.v2_pilot_cash_events import PilotFill
+from interactive_brokers_platform.application.v2_pilot_flows import booked, movements
+from interactive_brokers_platform.application.v2_pilot_signal_state import _scheduled, PilotScalingState
+from tests.pilot_live_support import initial_signal
+from tests.test_v2_pilot_config import CAP, LIMITS, NOW, SPEC, config
+from tests.test_v2_pilot_facts import ACCOUNT, DAY, PRIOR, FakeIB, collect, make_guard, report
+from tests.test_v2_pilot_trend import _book, _document
+
+
+def _approval(start=NOW, replaces=None):
+    raw = json.loads(CAP)
+    raw["steps"].append(dict(step=2, max_capital="1000", max_loss="40"))
+    if replaces:
+        raw["replaces"] = replaces
+    window = dict(signed_at=start.isoformat(), valid_until=start.replace(year=start.year + 1).isoformat())
+    cap = json.dumps(raw | window | dict(automatic="monthly-step-down-cash-reduce-after-expiry.v1",
+                                         combined_max_loss="90"))
+    data = _document(LIMITS | window | dict(cap_record_digest=parse_pilot_cap_record(cap).digest,
+                                           books=["full", "simplified"]))
+    data["lower_limits"] = data | dict(current_step=2, risk_tier="CAPITAL_PRESERVATION", lambda_ref=.35)
+    return cap, config(cap=cap, data=data, now=start).limits
+
+
+def _fund(day, key, value, code=None, currency="USD"):
+    kind = code or ("DEP" if value > 0 else "WITH")
+    return (f'<StatementOfFundsLine accountId="{ACCOUNT}" date="{day:%Y%m%d}" activityCode="{kind}" '
+            f'amount="{value}" currency="{currency}" transactionID="{key}"/>')
+
+
+def _statement(start, end, rows):
+    return fromstring(f'<FlexStatement fromDate="{start:%Y%m%d}" toDate="{end:%Y%m%d}">'
+                      f'<StmtFunds>{rows}</StmtFunds></FlexStatement>')
+
+
+def test_native_overlap_reversal_and_incomplete_windows():
+    old = replace(PRIOR, ledger=dict(flow="0", entries={}))
+    dep = _fund(DAY, "a", 20)
+    reversal = _fund(DAY, "b", -20).replace("/>", ' reversalOf="a"/>')
+    today = _statement(DAY, DAY, dep * 2 + reversal + _fund(DAY, "c", 40, currency="EUR"))
+    proof = booked(today, old, DAY)
+    assert proof["flow"] == "0" and len(proof["entries"]) == 2
+    next_day = DAY + timedelta(days=1)
+    old = replace(old, ledger=proof, flex_through=DAY, trade_date=next_day)
+    for bad in (_statement(DAY, next_day, dep), _statement(DAY, next_day, dep + _fund(DAY, "a", 10)),
+                _statement(next_day + timedelta(days=1), next_day + timedelta(days=1), "")):
+        with pytest.raises(ValueError):
+            booked(bad, old, next_day)
+    fx = _fund(next_day, "d", 30, "FX")
+    assert booked(_statement(DAY, next_day, dep + reversal + fx), old, next_day)["flow"] == "30"
+
+
+def test_book_after_transfer_frozen_choice_and_debt_sale():
+    _, terms = _approval()
+    book = _book(held=10)
+    exposure = replace(book.risk.exposure, holdings={"SHY": D(3), "DBMF": D(10)})
+    book = replace(book, risk=replace(book.risk, exposure=exposure), cash_usd=D(-22))
+    book = sized(book, terms, dict(held_cash="100"))
+    assert book.sizing_nav == 900
+    sale, = mandatory(book, terms, dict(ended=False), None).orders
+    assert (sale.side, sale.symbol, sale.quantity) == ("sell", "SHY", 2)
+    assert mandatory(book, terms, dict(ended=True), None).orders[0].side == "sell"
+    full = {"SHY": D(".25"), "QLD": D(".75")}
+    simple = {"SHY": 1}
+    targets, eligible, proof = select_book(full, simple, book, terms, False, None)
+    assert eligible and targets["DBMF"] == D(".10")
+    assert proof["choice"] == "full" and set(proof["scores"]) == {"full", "simplified"}
+    changed = replace(book, sizing_nav=D(10))
+    _, eligible, again = select_book(full, simple, changed, terms, False, proof)
+    assert not eligible and again == proof
+
+
+def _sample(base, now, nav, start, pnl, flow):
+    return replace(base, account=replace(base.account, observed_at=now, realized_pnl=D(pnl)),
+                   loss=replace(base.loss, observed_at=now, nav_usd=nav, first_day=False,
+                                day_start_nav_usd=start, realized_pnl_since_start=D(pnl), pilot_net_flow_usd=flow),
+                   exposure=replace(base.exposure, observed_at=now, trade_date=now.date(), nav_usd=nav))
+
+
+def _roll(guard, base, now, nav, pnl, flow):
+    previous = guard.read_state()
+    proof = PilotRecovery(previous.approval_id, previous.trade_date, previous.watermark,
+                          previous_close_nav_usd=nav, daily_loss_recovery=guard._limits.daily_loss_recovery,
+                          day_opened_on=now.date(), day_opened_at=now - timedelta(minutes=15))
+    return guard.recover(facts=_sample(base, now, nav, nav, pnl, flow), recovery=proof).state
+
+
+def _grid_check(prior, decision, session, month):
+    expected = prior.scaling.state.lambda_index
+    if session == 3:
+        valid = [i for i in range(1, 21) if SPEC.lambda_curve.envelope(i) <= decision.state.dd_act]
+        expected = min(expected, max(valid)) if month == 5 else max(valid)
+    assert decision.state.lambda_index == expected
+
+
+def _calendar():
+    # Four synthetic trading sessions per month. The intervening days are closed.
+    rng = random.Random(94)
+    for month in range(24):
+        for session in range(4):
+            i = NOW.month - 1 + month
+            yield month, session, NOW.replace(year=NOW.year + i // 12, month=i % 12 + 1, day=8 + session * 4 + rng.randint(0, 2))
+
+
+def _events(month, session, rng, day):
+    credit = rng.randint(10, 24)
+    debit = -rng.randint(49, 54) if month in (0, 3) else -rng.randint(4, 9)
+    if session == 0:
+        return credit, _fund(day, "dep", credit)
+    if session == 1:
+        return debit, _fund(day, "with", debit) + _fund(day, "eur", 20, currency="EUR")
+    if session == 2:
+        return 5, _fund(day, "fx", 5, "FX")
+    return 0, ""
+
+
+def _bridge(old, now, rows, sells):
+    day = old.trade_date
+    start = old.flex_through + timedelta(days=1)
+    statement = _statement(start, day, rows)
+    entries = statement.find("StmtFunds")
+    for row in entries:
+        row.set("transactionID", day.isoformat() + row.get("transactionID"))
+    ledger = booked(statement, old, day)
+    m = SimpleNamespace(report=report(), sessions={day: (None, old.observed_at + timedelta(hours=3))})
+    fills = [PilotFill("QLD", -1, D(19))] if sells else []
+    positions, cash = movements(m, old, day, fills, ledger)
+    return decode(encode(replace(old, ledger=ledger, trade_date=now.date(), flex_through=day,
+                                 observed_at=now, positions=positions, cash_usd=cash)))
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_two_unattended_years(tmp_path, renew):
+    rng = random.Random(381)
+    raw, limits = _approval()
+    now = NOW
+    guard = make_guard(tmp_path, lambda: now)
+    guard._limits, guard._load_record, guard._gap = limits, lambda: raw, timedelta(days=40)
+    base = collect(FakeIB()).risk
+    guard.initialize(approval_id=limits.approval_id, facts=base)
+    signal = initial_signal()
+    old = replace(PRIOR, ledger=dict(flow="0", entries={}), cash_usd=D(4), positions={"QLD": 20})
+    nav, cash, flow, pnl, index, peak = D(1000), D(4), D(0), D(0), D(1), D(1)
+    days = list(_calendar())
+    changes = {(1, 2): 5, (1, 3): -5, (2, 1): -20, (5, 1): -15, (5, 2): -15}
+    changes.update({(19, i): -10 for i in range(4)})
+    sales = {(m, 0) for m in rng.sample(range(12), 6)}
+    steps, negative = [], []
+    high = nav
+    shares = 20
+    for (month, session, _), (_, _, now) in zip(days, days[1:], strict=False):
+        if renew and month == 11 and session == 3:
+            prior = raw
+            raw, guard._limits = _approval(now, limits.cap_record.digest)
+            guard.renew_cap(predecessor_json=prior)
+        value, rows = _events(month, session, rng, old.trade_date)
+        sell = (month, session) in sales
+        old = _bridge(old, now, rows, sell)
+        cash += value + (19 if sell else 0)
+        shares -= int(sell)
+        assert old.positions == {"QLD": shares}
+        negative.append(cash < 0)
+        flow += value
+        delta = changes.get((month, session), 0)
+        pnl += delta
+        index *= 1 + D(delta) / nav
+        peak = max(index, peak)
+        nav += value + delta
+        high = max(high, nav, nav - value)
+        if delta:
+            next_open = now
+            now = stamp = now.replace(year=old.flex_through.year, month=old.flex_through.month, day=old.flex_through.day) + timedelta(hours=1)
+            sample = _sample(base, stamp, nav - value, nav - value - delta, pnl, flow - value)
+            sample = replace(sample, exposure=replace(sample.exposure, trade_date=old.flex_through))
+            state = guard.observe_pilot_risk(facts=sample).state
+            assert bool(state.daily_latched_at) == (month == 2)
+            now = next_open
+        state = _roll(guard, base, now, nav, pnl, flow)
+        assert state.trade_date == now.date() and not state.daily_latched_at
+        if month == 5 and session == 3:
+            state = guard.monthly_open(day=now.date(), prior_session=old.flex_through,
+                                       opened=now - timedelta(minutes=15), cutoff=now + timedelta(hours=1))
+        terms = guard.active_limits(state)
+        steps.append(state.history["step"])
+        assert old.flow == flow and old.cash_usd == cash and nav - 1000 - flow == pnl
+        assert abs(D(state.history["index"]) - index) < D("1e-24")
+        assert abs(D(state.history["peak"]) - peak) < D("1e-24")
+        assert state.history["ended"] == (pnl <= -90)
+        assert permits(terms, now, reduction=True)
+        assert permits(terms, now, reduction=False) == (renew or now < limits.cap_record.valid_until)
+        old = replace(old, day_start_nav_usd=nav)
+        hwm, d, funds = _scheduled(signal, old, state.history, terms, SPEC, session == 3)
+        assert hwm.twr_index == pytest.approx(float(index)) and d.nav_s == 1000 + flow
+        assert hwm.governed_hwm_usd == high
+        assert hwm.bankroll_twr_peak_index == pytest.approx(float(peak))
+        _grid_check(signal, d, session, month)
+        scaling = PilotScalingState(d.state, d.action, d.nav_s, d.dd_eff_current, d.drawdown, d.within_budget)
+        signal = replace(signal, scaling=scaling, hwm=hwm, risk_tier=terms.risk_tier, funds=funds)
+    assert any(negative) and steps == [1] * 23 + [2] * 72
+
+
+def test_replay_disputed_credit_and_notices(tmp_path):
+    from interactive_brokers_platform.application.v2_pilot_bound_guard import _replay, _notices
+
+    raw, limits = _approval()
+    guard = make_guard(tmp_path, lambda: NOW)
+    guard._limits, guard._load_record = limits, lambda: raw
+    guard.initialize(approval_id=limits.approval_id, facts=collect(FakeIB()).risk)
+    state = guard.read_state()
+    old = replace(PRIOR, ledger=dict(flow="0", entries={}))
+    ledger = booked(_statement(DAY, DAY, _fund(DAY, "dep", 100)), old, DAY)
+    raw = dict(NetLiquidation="1050", RealizedPnL="-50", UnrealizedPnL="0")
+    sample = dict(values=raw, day=DAY.isoformat())
+    state.history["disputed"] = [sample]
+    from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
+
+    with pytest.raises(PilotCapRejected):
+        _replay(state, limits, (old, old), NOW)
+    replayed = _replay(state, limits, (old, replace(old, ledger=ledger)), NOW)
+    assert replayed.max_loss_latched_at and "disputed" not in replayed.history
+    h = replayed.history
+    for amount in (1001, 1001, 1000, 1020):
+        _notices(h, dict(NetLiquidation=str(amount), foreign="1", outside="1"), limits)
+    assert h["notices"]["excess"]["count"] == 2
+    assert h["notices"]["foreign"]["count"] == h["notices"]["outside"]["count"] == 1
+
+
+def test_missing_activity_requests_contiguous_windows():
+    from interactive_brokers_platform.application.v2_pilot_measurement import _windows
+
+    old = replace(PRIOR, ledger=dict(flow="0", entries={}))
+    sessions = {DAY + timedelta(days=i): None for i in range(67)}
+    calls = []
+
+    def read(start, end):
+        calls.append((start, end))
+        page = report(end=end.replace("-", ""))
+        return replace(page, content=page.content.replace(b"20261206", start.replace("-", "").encode()))
+
+    ledger = dict(period={"from": (DAY + timedelta(days=62)).isoformat(),
+                          "to": (DAY + timedelta(days=65)).isoformat()})
+    windows = _windows(SimpleNamespace(read_flex=read), old, ledger, sessions)
+    assert len(windows) == 2 and calls[0][0] == DAY.isoformat()
+    assert calls[1][0] == (DAY + timedelta(days=31)).isoformat()
+    assert windows[1][0] == DAY + timedelta(days=61)
+
+
+def test_signed_fallback_or_skip_and_permanent_sleeve_exit():
+    from quant_platform_kit.common._pilot_schedule import trend
+
+    _, terms = _approval()
+    book = sized(_book(held=10, price=150), terms, None)
+    simple = {"QLD": D(".9"), "SHY": D(".1")}
+    full = {"SHY": D(".7"), "QLD": D(".3")}
+    for allowed, choice in [(terms.books, "simplified"), ({"full"}, "skip")]:
+        _, eligible, proof = select_book(full, simple, book, replace(terms, books=allowed), False, None)
+        assert proof["choice"] == choice and eligible == (choice != "skip")
+    @dataclass
+    class State:
+        trade_date: object
+        history: dict
+
+    state = State(book.risk.exposure.trade_date, {"step": 1})
+    for price in (100, 75, 125):
+        facts = _book(held=1, price=price).risk
+        state = trend(state, facts, terms)
+    assert state.history["trend_ended"]
+    sale = mandatory(_book(held=1), terms, dict(state.history, ended=False), None)
+    assert sale.mandatory and sale.orders and all(o.symbol == "DBMF" and o.side == "sell" for o in sale.orders)
+
+
+def test_scoped_usd_book_ignores_foreign_cash():
+    from interactive_brokers_platform.application.v2_pilot_facts import _usd_values
+
+    rows = list(FakeIB().values.values())
+    for tag, currency, value in [("CashBalance", "EUR", "250"), ("CashBalance", "USD", "-10"),
+                                 ("NetLiquidationByCurrency", "USD", "750")]:
+        rows.append(SimpleNamespace(account=ACCOUNT, modelCode="", currency=currency, tag=tag, value=value))
+    values, stable = _usd_values(rows, ACCOUNT, NOW, True)
+    assert stable and values["TotalCashValue"] == -10 and values["NetLiquidation"] == 750
+    assert values["foreign"] == 1
+
+
+def test_successor_must_name_drained_predecessor_and_same_root(monkeypatch):
+    from interactive_brokers_platform.application import v2_pilot_baseline as baselines
+
+    previous, current = dict(release="first"), dict(release="second")
+    saved = baselines.BaselineState(replace(PRIOR, ledger=dict(writer=previous, retired=[], flow="75")),
+                                    "a" * 64, timedelta(minutes=10))
+    proof = dict(schema_version="pilot-successor.v1", registration_sha256=saved.registration_sha256,
+                 predecessor=previous, successor=current, drained=True, journal="journal", baseline="base",
+                 capital="cap", signal="signal", account_key="test")
+    runtime = SimpleNamespace(binding=SimpleNamespace(account_key="test"), read_document=lambda _: json.dumps(proof),
+                              namespace=SimpleNamespace(execution_marker="journal", baseline_state="base",
+                                                        capital_state="cap", signal_state="signal"))
+    guard = SimpleNamespace(_limits=None)
+    monkeypatch.setattr(baselines, "writer", lambda *_: current)
+    monkeypatch.setattr(baselines, "save", lambda uri, state, version, guard: version + 1)
+    for key, bad in [("drained", False), ("account_key", "other"), ("journal", "other")]:
+        with monkeypatch.context() as scoped:
+            scoped.setitem(proof, key, bad)
+            with pytest.raises(ValueError):
+                baselines.continue_writer(runtime, saved, 1, guard)
+    updated, version = baselines.continue_writer(runtime, saved, 1, guard)
+    assert version == 2 and updated.baseline.flow == 75
+    proof.update(predecessor=current, successor=previous)
+    monkeypatch.setattr(baselines, "writer", lambda *_: previous)
+    with pytest.raises(ValueError):
+        baselines.continue_writer(runtime, updated, version, guard)
+
+
+def test_conversion_confirmation_does_not_become_an_equity_fill():
+    from interactive_brokers_platform.application.v2_pilot_flex import _parse
+    from tests.test_v2_pilot_flex import _xml, START, END, ROW
+
+    conversion = ROW.replace('assetCategory="STK"', 'assetCategory="CASH"').replace("QLD", "EUR.USD")
+    page = replace(report(), content=_xml(conversion).encode())
+    assert not _parse(page, ACCOUNT, START, END, automatic=True).rows
+    with pytest.raises(ValueError):
+        _parse(page, ACCOUNT, START, END)
+
+
+def test_deployment_image_changes_writer_binding(monkeypatch):
+    from interactive_brokers_platform.application.v2_pilot_assembly import build_pilot_runtime
+    from interactive_brokers_platform.application.v2_pilot_baseline import writer
+    from interactive_brokers_platform.application.v2_pilot_wiring_config import PilotWiringError, PREFIX
+    from tests.pilot_live_support import Harness
+    from tests.test_v2_pilot_observe import _wired, SECRETS
+    from tests.test_v2_pilot_settle_only import RELEASE
+
+    p = Harness(monkeypatch, paper=True, streaming=True)
+    wiring, _ = _wired(p, readonly=False)
+    _, limits = _approval()
+    configured = wiring.load_config(p.runtime.now()).limits
+    limits = replace(limits, fuse_source=configured.fuse_source, calendar_version=configured.calendar_version)
+    monkeypatch.setattr(type(wiring), "load_config", lambda self, now: SimpleNamespace(limits=limits))
+    env = dict(SECRETS)
+
+    def load():
+        return build_pilot_runtime(wiring, now=p.runtime.now, strategy_release=RELEASE, environ=env)
+
+    with pytest.raises(PilotWiringError):
+        load()
+    env[PREFIX + "IMAGE_SHA256"] = "a" * 64
+    before = writer(load(), limits)
+    env[PREFIX + "IMAGE_SHA256"] = "b" * 64
+    assert writer(load(), limits)["release"] != before["release"]

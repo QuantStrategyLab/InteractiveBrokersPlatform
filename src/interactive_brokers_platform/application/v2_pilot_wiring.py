@@ -179,7 +179,8 @@ class PilotWiring:
         if not d.registration_sha256:
             raise PilotWiringError("registration_pin_required")
         limits = self.load_config(now()).limits
-        return PilotSignals(d.namespace.signal_state, d.registration_sha256, d.risk_tier, limits.substitution_table, now)
+        return PilotSignals(d.namespace.signal_state, d.registration_sha256, d.risk_tier,
+                            limits.substitution_table, now, trend_off=d.trend_off)
 
     def status_inputs(self, now: Callable[[], datetime], environ: Mapping[str, str] | None = None) -> PilotStatusInputs:
         return status_inputs(self, now, os.environ if environ is None else environ)

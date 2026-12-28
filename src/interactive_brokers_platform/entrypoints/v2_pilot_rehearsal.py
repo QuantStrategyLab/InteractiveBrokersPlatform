@@ -78,6 +78,8 @@ def _rehearse(
             if injected:
                 result = replace(result, evidence=trade.injected_evidence(result))
 
+    if limits.books and not injected:
+        limits = runtime.strict_cycle.limits
     return PilotCycleReceipt(
         result.status, result.reasons, result.evidence, signal_date, limits.approval_id,
         limits.strategy_version, limits.risk_tier, limits.calendar_version, runtime.rehearsal,
