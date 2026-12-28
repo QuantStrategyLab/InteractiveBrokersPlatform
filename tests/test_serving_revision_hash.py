@@ -7,7 +7,6 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from scripts import diagnose_account_facts_identity as diagnostic
-from scripts import prepare_additional_account_facts_recovery as recovery
 
 
 class ServingRevisionEvidenceTest(unittest.TestCase):
@@ -46,8 +45,7 @@ class ServingRevisionEvidenceTest(unittest.TestCase):
         result = self.diagnose()
         self.assertFalse(result["projection_passed"])
         evidence = result["serving_revision_evidence"]
-        self.assertEqual(evidence, {"status": "observed", "serving_revision_sha256": recovery.sha(self.revision)})
-        self.assertEqual(evidence["serving_revision_sha256"], hashlib.sha256(self.revision.encode("utf-8")).hexdigest())
+        self.assertEqual(evidence, {"status": "observed", "serving_revision_sha256": hashlib.sha256(self.revision.encode()).hexdigest()})
         self.assertNotIn(self.revision, str(result))
 
     def test_missing_failed_stale_and_split_are_never_evidence(self):
@@ -78,7 +76,7 @@ class ServingRevisionEvidenceTest(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(code, 1)
         self.assertEqual(result["reason"], "runtime_target_mismatch")
-        self.assertEqual(result["serving_revision_evidence"]["serving_revision_sha256"], recovery.sha(self.revision))
+        self.assertEqual(result["serving_revision_evidence"]["serving_revision_sha256"], hashlib.sha256(self.revision.encode()).hexdigest())
         self.assertNotIn(self.revision, output.getvalue())
 
 

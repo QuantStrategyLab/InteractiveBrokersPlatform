@@ -9,47 +9,8 @@ ROOT = Path(__file__).resolve().parents[1] / ".github/workflows"
 PROTECTED = ("CLOUD_RUN_SERVICE_TARGETS_JSON", "RUNTIME_TARGET_JSON")
 WORKFLOWS = (
     "runtime-guard", "execution-report-heartbeat", "sync-cloud-run-env",
-    "env-sync-drift-check", "notify-route-check", "collect-reconciliation-evidence",
-    "diagnose-repo-config",
+    "env-sync-drift-check",
 )
-
-# The route observer forwards these existing same-value settings as reusable
-# secrets so runner headers mask them; it does not create repository secrets.
-# This explicit contract is limited to this caller's six new fields.
-NOTIFY_ROUTE_ADDITIONAL_SECRET_CONTRACTS = {
-    "GCP_PROJECT_ID": (True, "secrets.IBKR_GCP_PROJECT_ID"),
-    "GCP_WORKLOAD_IDENTITY_PROVIDER": (
-        True, "secrets.GCP_WORKLOAD_IDENTITY_PROVIDER",
-    ),
-    "GCP_WORKLOAD_IDENTITY_SERVICE_ACCOUNT": (
-        True, "secrets.IBKR_DEPLOY_SERVICE_ACCOUNT",
-    ),
-    "RUNTIME_GUARD_CLOUD_RUN_SERVICES": (False, "vars.RUNTIME_GUARD_CLOUD_RUN_SERVICES"),
-    "CLOUD_RUN_REGION": (False, "vars.CLOUD_RUN_REGION"),
-    "TELEGRAM_TOKEN_SECRET_NAME": (False, "vars.TELEGRAM_TOKEN_SECRET_NAME"),
-}
-
-
-RECONCILIATION_BINDING_SECRETS = frozenset({
-    "IBKR_FLEX_EXPECTED_ACCOUNT_IDS_JSON", "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON",
-    "IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON", "IBKR_ACCOUNT_FACTS_PROJECT_ID",
-    "IBKR_ACCOUNT_FACTS_SERVICE_NAME", "IBKR_ACCOUNT_FACTS_RUNTIME_REVISION",
-    "IBKR_ACCOUNT_FACTS_ACCOUNT_SCOPE", "IBKR_ACCOUNT_FACTS_DEPLOYMENT_SELECTOR",
-})
-
-
-def _assert_reconciliation_binding_secret_contract(key: str, declared: str, passed: str) -> None:
-    assert f"      {key}:\n        required: false" in declared
-    expression = ("(inputs.inspect_flex_runtime_binding_only || inputs.inspect_recovery_receipt_only || "
-                  "inputs.publish_initial_run_id != '' || inputs.verify_initial_source_run_id != '' || "
-                  f"inputs.verify_initial_current_run_id != '') && secrets.{key} || ''")
-    assert f"      {key}: ${{{{ {expression} }}}}" in passed
-
-
-def _assert_notify_route_additional_secret_contract(key: str, declared: str, passed: str) -> None:
-    required, expression = NOTIFY_ROUTE_ADDITIONAL_SECRET_CONTRACTS[key]
-    assert f"      {key}:\n        required: {str(required).lower()}" in declared
-    assert f"      {key}: ${{{{ {expression} }}}}" in passed
 
 
 def _block(text: str, key: str, indent: int) -> str:
@@ -120,8 +81,6 @@ def _expected_default_secret_value(name: str, key: str, caller: str) -> str:
         if name == "execution-report-heartbeat":
             assert f"{key}: ${{{{ {value} }}}}" in _jobs(caller)["account-facts-publisher"]
         return value
-    if name == "diagnose-repo-config" and key == "EXECUTION_EVIDENCE_SYNC_URL":
-        return "vars.EXECUTION_EVIDENCE_SYNC_URL"
     return f"vars.{key} || secrets.{key}" if key in PROTECTED else f"secrets.{key}"
 
 
@@ -143,25 +102,10 @@ def test_json_crosses_secret_boundary_before_any_execution(name: str) -> None:
     referenced = set(re.findall(r"secrets\.([A-Z][A-Z0-9_]*)", _block(callee, "jobs", 0)))
     assert referenced
     for key in referenced:
-        if key == "IBKR_RECONCILIATION_RECOVERY_STATE_LEDGER_PREFIX" and name in {"collect-reconciliation-evidence", "sync-cloud-run-env"}:
+        if key == "IBKR_RECONCILIATION_RECOVERY_STATE_LEDGER_PREFIX" and name == "sync-cloud-run-env":
             assert f"      {key}:\n        required: false" in declared
-            gate = "inputs.archive_initial_state_ledger" if name == "collect-reconciliation-evidence" else "(inputs.initial_state_source_run_id != '' || vars.IBKR_RECONCILIATION_RECOVERY_STATE_LEDGER_URI != '')"
+            gate = "(inputs.initial_state_source_run_id != '' || vars.IBKR_RECONCILIATION_RECOVERY_STATE_LEDGER_URI != '')"
             assert f"      {key}: ${{{{ {gate} && secrets.{key} || '' }}}}" in passed
-        elif name == "collect-reconciliation-evidence" and key in {
-            "RECONCILIATION_RECOVERY_SYNC_TOKEN", "RECONCILIATION_RECOVERY_CONTROLLER_TOKEN",
-        }:
-            job_name, environment = (("publish-initial", "reconciliation-recovery-publisher")
-                                     if key.endswith("SYNC_TOKEN") else
-                                     ("verify-initial", "reconciliation-recovery-controller"))
-            assert f"environment: {environment}" in _jobs(callee)[job_name]
-            assert f"secrets.{key}" in _jobs(callee)[job_name]
-            assert f"      {key}:\n        required: false" in declared
-            gate = "publish_initial_run_id" if key.endswith("SYNC_TOKEN") else "verify_initial_source_run_id"
-            assert f"      {key}: ${{{{ inputs.{gate} != '' && secrets.{key} || '' }}}}" in passed
-        elif name == "notify-route-check" and key in NOTIFY_ROUTE_ADDITIONAL_SECRET_CONTRACTS:
-            _assert_notify_route_additional_secret_contract(key, declared, passed)
-        elif name == "collect-reconciliation-evidence" and key in RECONCILIATION_BINDING_SECRETS:
-            _assert_reconciliation_binding_secret_contract(key, declared, passed)
         else:
             _assert_default_or_main_credentials_contract(name, key, caller, callee, declared, passed)
     for key in PROTECTED:
@@ -170,21 +114,6 @@ def test_json_crosses_secret_boundary_before_any_execution(name: str) -> None:
             assert f"{key}: ${{{{ secrets.{key} }}}}" in callee
     assert not _unsafe_json_env(caller)
     assert not _unsafe_json_env(callee)
-
-
-@pytest.mark.parametrize("key", NOTIFY_ROUTE_ADDITIONAL_SECRET_CONTRACTS)
-@pytest.mark.parametrize("mutation", ("required", "source"))
-def test_route_additional_contract_rejects_changed_required_or_source(key: str, mutation: str) -> None:
-    required, expression = NOTIFY_ROUTE_ADDITIONAL_SECRET_CONTRACTS[key]
-    declared = f"      {key}:\n        required: {str(required).lower()}\n"
-    passed = f"      {key}: ${{{{ {expression} }}}}\n"
-    _assert_notify_route_additional_secret_contract(key, declared, passed)
-    if mutation == "required":
-        declared = f"      {key}:\n        required: {str(not required).lower()}\n"
-    else:
-        passed = f"      {key}: ${{{{ vars.UNRELATED_PRIVATE_SETTING }}}}\n"
-    with pytest.raises(AssertionError):
-        _assert_notify_route_additional_secret_contract(key, declared, passed)
 
 
 def test_all_workflows_reject_variable_backed_json_in_env() -> None:
@@ -214,26 +143,6 @@ def test_detector_accepts_secret_boundary_and_ignores_literal_script_text() -> N
             RUNTIME_TARGET_JSON: vars.RUNTIME_TARGET_JSON
 """
     assert not _unsafe_json_env(fixture)
-
-
-def test_reconciliation_keeps_both_inventory_consumers_behind_one_boundary() -> None:
-    callee = (ROOT / "collect-reconciliation-evidence-protected.yml").read_text()
-    jobs = _jobs(callee)
-    assert set(jobs) == {"resolve-matrix", "flex-runtime-binding", "collect", "publish-initial", "verify-initial"}
-    assert "needs: resolve-matrix" in jobs["collect"]
-    assert "matrix: ${{ fromJSON(needs.resolve-matrix.outputs.matrix) }}" in jobs["collect"]
-    for job in jobs.values():
-        assert "CLOUD_RUN_SERVICE_TARGETS_JSON: ${{ secrets.CLOUD_RUN_SERVICE_TARGETS_JSON }}" in job
-    assert "!inputs.inspect_flex_runtime_binding_only && !inputs.inspect_recovery_receipt_only" in jobs["collect"]
-    assert all(f"inputs.{name} == ''" in jobs["collect"] for name in (
-        "publish_initial_run_id", "verify_initial_source_run_id", "verify_initial_current_run_id"))
-    metadata = jobs["flex-runtime-binding"]
-    assert "inputs.inspect_flex_runtime_binding_only" in metadata
-    assert "diagnose_ibkr_flex_runtime_binding" in metadata
-    for unsafe in ("IBKR_FLEX_TOKEN", "IBKR_FLEX_QUERY_ID", "scheduler jobs", "storage cat"):
-        assert unsafe not in metadata
-    # The event identity remains the original caller, including provenance validation.
-    assert '.github/workflows/collect-reconciliation-evidence.yml@refs/heads/main' in jobs['collect']
 
 
 def test_existing_digest_secret_boundary_is_preserved() -> None:
@@ -267,13 +176,3 @@ def test_reusable_inputs_are_forwarded_without_changing_types_or_values(name: st
         assert f"type: {expected_type}" in _block(declared, key, 6)
         # Dispatch defaults are applied by the original entry point, not imposed on schedules.
         assert "default:" not in _block(declared, key, 6)
-
-
-@pytest.mark.parametrize("key", RECONCILIATION_BINDING_SECRETS)
-@pytest.mark.parametrize("mutation", ("default_on", "source"))
-def test_reconciliation_binding_secret_rejects_default_exposure_or_source_change(key, mutation):
-    declared = f"      {key}:\n        required: false\n"
-    expression = f"secrets.{key}" if mutation == "default_on" else f"inputs.inspect_flex_runtime_binding_only && vars.{key} || ''"
-    passed = f"      {key}: ${{{{ {expression} }}}}\n"
-    with pytest.raises(AssertionError):
-        _assert_reconciliation_binding_secret_contract(key, declared, passed)

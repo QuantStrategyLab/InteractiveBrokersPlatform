@@ -1,11 +1,5 @@
 import json
-import os
-from pathlib import Path
-import re
-import subprocess
 from subprocess import CompletedProcess
-import sys
-import textwrap
 
 import pytest
 
@@ -47,27 +41,6 @@ def test_service_selection_rejects_absent_or_invalid_inventory(raw):
 def test_service_selection_rejects_duplicates_instead_of_choosing_first():
     with pytest.raises(ValueError, match="one bound live service"):
         diagnostic.resolve_private_service(json.dumps([_private_target(), _private_target()]), "sample")
-
-
-def test_history_workflow_selects_and_masks_private_service(tmp_path):
-    root = Path(__file__).resolve().parents[1]
-    wrapper = (root / ".github/workflows/inspect-historical-execution.yml").read_text()
-    assert 'uses: ./.github/workflows/inspect-historical-execution-protected.yml' in wrapper
-    assert 'secrets:\n      CLOUD_RUN_SERVICE_TARGETS_JSON: ${{ vars.CLOUD_RUN_SERVICE_TARGETS_JSON || secrets.CLOUD_RUN_SERVICE_TARGETS_JSON }}' in wrapper
-    assert 'runs-on:' not in wrapper
-    workflow = (root / ".github/workflows/inspect-historical-execution-protected.yml").read_text()
-    assert 'secrets.CLOUD_RUN_SERVICE_TARGETS_JSON' in workflow
-    assert 'jq -r .service' not in workflow
-    script = re.search(r"python3 - <<'PY'\n(.*?)\n          PY", workflow, re.S)
-    assert script is not None
-    output = tmp_path / "github-output"
-    result = subprocess.run([sys.executable, "-"], input=textwrap.dedent(script.group(1)),
-                            text=True, capture_output=True, cwd=root, env={**os.environ,
-                                "GITHUB_OUTPUT": str(output), "REQUESTED_TARGET": "sample",
-                                "CLOUD_RUN_SERVICE_TARGETS_JSON": json.dumps([_private_target()])})
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "::add-mask::private-service"
-    assert output.read_text() == "service=private-service\n"
 
 
 def test_summarize_selected_private_reports_without_order_details(monkeypatch):

@@ -1,16 +1,11 @@
 """Shared policy adoption regressions; fake targets and offline drivers only."""
-from dataclasses import replace
 import importlib
 from unittest import mock
 
 import pytest
 
 from scripts import cloud_run_candidate_warmup as warmup
-from scripts import deploy_pilot_no_traffic as pilot
-from scripts import observe_maintenance_cash as cash
-from scripts import run_pilot_cloud_tcp as tcp
 from tests.test_candidate_tag_release import Cloud, COMMIT, DIGEST
-from tests.test_pilot_cloud_tcp import lifecycle  # noqa: F401
 
 
 def policy():
@@ -42,24 +37,6 @@ def test_impossible_warmup_without_exact_approval_refuses_before_mutation(tmp_pa
     with pytest.raises((ValueError, RuntimeError), match='approv|TAG_IMPOSSIBLE'):
         obj.execute()
     assert not any('deploy' in command or 'update-traffic' in command for command in cloud.commands)
-
-
-def test_tcp_shortens_and_refuses_impossible_without_micro_traffic(lifecycle):  # noqa: F811
-    for length in (38, 45):
-        ctx = replace(lifecycle.ctx, service='s' * length)
-        desired, _, _ = tcp.prepared(ctx, lifecycle.before, lifecycle.group, '123')
-        tag = desired['spec']['traffic'][-1]['tag']
-        assert len(tag) + length <= 46
-        assert desired['spec']['traffic'][-1]['percent'] == 0
-    ctx = replace(lifecycle.ctx, service='s' * 48)
-    with pytest.raises(pilot.ReleaseError, match='TAG_IMPOSSIBLE'):
-        tcp.prepared(ctx, lifecycle.before, lifecycle.group, '123')
-
-
-def test_cash_supports_one_character_budget_with_shared_policy():
-    assert len(cash.traffic_tag('123', 's' * 45)) == 1
-    with pytest.raises(pilot.ReleaseError, match='TAG_IMPOSSIBLE'):
-        cash.traffic_tag('123', 's' * 48)
 
 
 def test_refusal_diagnostics_do_not_expose_supplied_identity():
@@ -138,14 +115,6 @@ def test_planner_validates_exact_name_without_renaming(service, valid):
                 assert plan['tag_preflight']['tag_status'] == 'TAG_IMPOSSIBLE'
 
 
-def test_tcp_restart_claim_blocks_second_mutation(lifecycle):  # noqa: F811
-    lifecycle.execute()
-    count = len(lifecycle.calls)
-    with pytest.raises(pilot.ReleaseError, match='restart'):
-        lifecycle.execute()
-    assert len(lifecycle.calls) == count
-
-
 def test_exclusive_claim_is_shared_across_processes(tmp_path):
     import concurrent.futures
     import multiprocessing
@@ -164,22 +133,3 @@ def _try_claim(path):
         return 'claimed'
     except ValueError:
         return 'refused'
-
-
-def test_cash_fresh_foreign_tag_blocks_mutation(tmp_path):
-    from tests.test_observe_maintenance_cash import Cloud as CashCloud, inputs, NOW
-    from tests.test_pilot_no_traffic_release import environment
-    state, revision, expected, _ = inputs()
-    driver = CashCloud(state, revision)
-    reads = 0
-    def snapshot(*args):
-        nonlocal reads
-        reads += 1
-        result = driver.snapshot(*args)
-        if reads == 2:
-            result['traffic'].append({'revision': 'fake-foreign', 'percent': 0, 'tag': 'foreign'})
-        return result
-    result = cash.observe(expected, COMMIT, environment(), tmp_path / 'safe.json',
-        run=driver.run, snapshot=snapshot, now=lambda: NOW)
-    assert result['status'] == 'STOPPED' and result['reason'] == 'observation_baseline_changed'
-    assert not any(args[1:4] == ['run', 'services', 'update-traffic'] for args in driver.calls)

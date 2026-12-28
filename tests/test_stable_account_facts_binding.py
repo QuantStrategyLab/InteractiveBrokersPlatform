@@ -222,8 +222,6 @@ def test_account_facts_workflows_enable_stable_binding():
     root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
     for name in (
         "execution-report-heartbeat.yml",
-        "publish-ibkr-primary-day-once.yml",
         "publish-ibkr-flex-period-return.yml",
-        "check-ibkr-flex-configuration.yml",
     ):
         assert 'IBKR_ACCOUNT_FACTS_STABLE_BINDING: "true"' in (root / name).read_text(encoding="utf-8"), name

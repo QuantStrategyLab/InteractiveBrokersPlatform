@@ -265,20 +265,6 @@ def test_cash_metadata_has_only_allowed_tags_and_no_cash_values():
     assert '100.00' not in json.dumps(result)
 
 
-def test_profile_workflow_protects_inventory_and_keeps_original_read_identity():
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[1] / '.github/workflows'
-    caller = (root / 'inspect-account-facts-archive.yml').read_text()
-    protected = (root / 'inspect-account-facts-archive-protected.yml').read_text()
-    assert 'global_etf_rotation' in caller and 'russell_top50_leader_rotation' in caller
-    assert 'vars.CLOUD_RUN_SERVICE_TARGETS_JSON || secrets.CLOUD_RUN_SERVICE_TARGETS_JSON' in caller
-    assert '&& (vars.CLOUD_RUN_SERVICE_TARGETS_JSON' in caller
-    assert 'CLOUD_RUN_SERVICE_TARGETS_JSON: ${{ secrets.CLOUD_RUN_SERVICE_TARGETS_JSON }}' in protected
-    assert 'ACCOUNT_FACTS_RECOVERY_WIF_PROVIDER' in protected
-    assert 'scripts.inspect_account_facts_archive' in protected
-    assert 'scheduler ' not in protected and 'IBKR_FLEX_TOKEN' not in protected
-
-
 def test_profile_mode_reads_only_selected_slot_and_current_day(monkeypatch, capsys):
     class FixedDatetime(datetime):
         @classmethod

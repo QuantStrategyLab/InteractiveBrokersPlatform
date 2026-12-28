@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 from scripts import ai_review_evidence, retain_native_scan
+from tests.test_ai_review_evidence import fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -251,11 +252,12 @@ class WorkflowPrivacyTests(unittest.TestCase):
         self.assertIn("github.event.pull_request.head.sha", self.workflow)
 
 
-class RecordedReviewTests(unittest.TestCase):
+class IncompleteReviewTests(unittest.TestCase):
     def setUp(self):
-        self.document = json.loads((ROOT / "docs/evidence/offline-governance-review-v1.json").read_text())
+        self.document = fixture()
+        self.document.update(required_checks=[], checks=[])
 
-    def test_historical_review_document_is_consistent_and_remains_blocked(self):
+    def test_incomplete_review_document_is_consistent_and_remains_blocked(self):
         result = ai_review_evidence.validate_evidence(self.document)
         self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(result["structural_status"], "CONSISTENT")
@@ -266,9 +268,9 @@ class RecordedReviewTests(unittest.TestCase):
         self.assertEqual(self.document["checks"], [])
         self.assertIn("required_checks_missing", result["reason_codes"])
 
-    def test_historical_document_cannot_describe_another_head(self):
+    def test_incomplete_document_cannot_describe_another_head(self):
         result = ai_review_evidence.validate_evidence(
-            self.document, expected_base=self.document["base_sha"], expected_head=HEAD)
+            self.document, expected_base=self.document["base_sha"], expected_head="c" * 40)
         self.assertEqual(result["status"], "FAIL")
         self.assertIn("expected_revision_mismatch", result["reason_codes"])
 

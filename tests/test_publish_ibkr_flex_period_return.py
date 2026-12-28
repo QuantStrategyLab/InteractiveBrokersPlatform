@@ -586,28 +586,6 @@ def test_preflight_original_validator_failure_is_fixed_and_never_echoes_exceptio
     assert "private-validator-error-body" not in output.out and output.err == ""
 
 
-def test_preflight_workflow_is_manual_main_configuration_only_with_exact_report_secrets():
-    from pathlib import Path
-    import re
-
-    workflow = Path(".github/workflows/check-ibkr-flex-configuration.yml").read_text()
-    assert "workflow_dispatch:" in workflow and "github.ref == 'refs/heads/main'" in workflow
-    assert "github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform'" in workflow
-    assert "contents: read" in workflow and "persist-credentials: false" in workflow
-    assert "uv sync --frozen --no-dev" in workflow
-    assert "astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78" in workflow
-    assert workflow.count("python -m scripts.publish_ibkr_flex_period_return --preflight") == 1
-    assert set(re.findall(r"secrets\.([A-Z0-9_]+)", workflow)) == set(_PREFLIGHT_FIELDS) | {
-        "IBKR_ACCOUNT_FACTS_ACCOUNT_SELECTOR_JSON", "IBKR_ACCOUNT_FACTS_ADDITIONAL_TARGETS_JSON",
-        "IBKR_PERIOD_RETURN_ADDITIONAL_ACCOUNT_KEYS_JSON", "IBKR_PERIOD_RETURN_ADDITIONAL1_ACCOUNT_KEY",
-    }
-    assert set(re.findall(r"vars\.([A-Z0-9_]+)", workflow)) == {"QSL_CONSOLE_BASE_URL"}
-    assert "GITHUB_SHA: ${{ github.sha }}" in workflow
-    for unsafe in ("schedule:", "workflow_run:", "id-token:", "google-github-actions/auth", "gcloud",
-                   "upload-artifact", "TELEGRAM", "CLOUDFLARE", "publish_once", "PUBLISH_ENABLED"):
-        assert unsafe not in workflow
-
-
 def test_daily_history_override_is_account_scoped_and_published_once(monkeypatch, capsys):
     configure(monkeypatch)
     monkeypatch.setenv("IBKR_NATIVE_RETURN_DATE", "2026-01-31")

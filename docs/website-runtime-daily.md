@@ -1,52 +1,38 @@
-# IBKR website runtime daily projection
+# Account facts and daily runtime reports
 
-`scripts/project_ibkr_runtime_daily.py` provides an offline, pure projection of
-at most 20 already-read `runtime_report.v1` objects for one trusted account target
-and one New York business date. It reuses the account-facts report deployment
-and single-account identity checks without requiring balance values. The caller
-must supply the trusted target and ensure each report was read from the correct
-protected source. Run dates use the original start time, including runs that
-finish on the next day.
+[The execution report heartbeat](../.github/workflows/execution-report-heartbeat.yml)
+accepts a timer dispatch with `as_schedule` or an explicit account-facts
+target. Older services still supply daily balances and positions while their
+strategy schedules are paused.
 
-The projection validates execution receipts against the report and time window;
-missing or invalid receipts stay unknown. Missing or contradictory report
-identity, invalid times and duplicate run identities are retained as exclusions,
-unmatched records or conflicts. The output contains opaque run hashes, no raw
-report paths, account identifiers, order details or balances. An absent error
-list is not treated as an empty error list.
+## Account facts
 
-All outputs remain `incomplete` with `coverage_unconfirmed`: this function does
-not enumerate the archive or establish that the supplied reports cover the day.
-It does not establish schedule or market-closure facts, infer that no run occurred,
-or publish to the website. A future producer must implement bounded protected
-source authorization and a receiver that validates a separately authorized
-caller and its server-side account binding. Existing account-facts and
-execution-evidence tokens do not grant IBKR daily write access.
+[The publisher](../scripts/publish_account_facts_from_report.py) checks the
+protected report prefix, target, account, deployment and release evidence.
+Freshness uses the broker observation time. A newer wrapper cannot make an
+old snapshot fresh. An empty market-closed report can be skipped only after
+validation. A named report cannot fall back to another file.
 
-`project_ibkr_runtime_daily_from_archive` reuses the existing protected archive
-listing and report reader for the business date and following UTC date, with at
-most 20 report reads; exceeding the cap is reported as truncated. The caller
-supplies the trusted account configuration and runs this only in an approved
-protected environment. Listing, limit and read failures remain explicit and do
-not expose report paths or contents. The existing `gcloud storage ls` handles
-listing internally; page-by-page completeness is not verified. The existing
-reader checks the 8 MiB report size only after the subprocess has read it into
-memory, not before transfer. Filename dates are only a bounded search window:
-late reports, listing races and day coverage are not established. Output always
-remains incomplete and no publishing or broker request occurs.
+Scheduled and unnamed selections use the single revision serving all traffic.
+The publisher checks it again before sending. Split traffic, identity drift
+or a changed revision blocks publication. Named reports use the configured
+revision. Stable source identity still requires a matching report.
 
-`scripts/publish_ibkr_runtime_daily.py` is a separate single-attempt publisher.
-It requires the existing protected account-facts target configuration, an
-explicit business date, account key, target key, console origin and dedicated
-IBKR daily token in its environment. It derives the source-binding header from
-the same trusted source configuration, never prints these values, and validates
-the receiver's account, target, date and observation in the acknowledgement.
-An error or an unverifiable acknowledgement is `unconfirmed`; no retry is made.
-The script does not provision credentials, register a target or schedule itself.
+The receiver is `POST /api/account-facts/sync` on the configured console
+origin. The account observation can include stock positions. Cash fields
+are reported observations and grant no spending authority.
 
-The primary account-facts workflow has an isolated configuration comparison
-mode. It computes a nonce-bound digest from the primary and existing
-period-return settings without reading a report or publishing. The matching
-console-side digest verifies only the compared configuration, not freshness,
-authority, or delivery. The nonce is public and the digest is not confidential;
-keep comparison output in the existing private workflow logs.
+## Runtime activity
+
+On the first scheduled dispatch attempt on main,
+[publish_primary_day_once.py](../scripts/publish_primary_day_once.py)
+resolves the selected target's daily keys. It skips closed NYSE days.
+[The archive projection](../scripts/project_ibkr_runtime_daily.py) reads up
+to 20 reports, assigns runs by their New York start date and checks receipts.
+It records conflicts, exclusions and read failures. Coverage stays
+`incomplete` even if every supplied report passes.
+
+[The daily publisher](../scripts/publish_ibkr_runtime_daily.py) sends the
+projection to `POST /api/runtime-daily/sync` using a dedicated token. It
+checks the acknowledged account, target, date and observation. An ambiguous
+response stays unconfirmed. Never infer that no run occurred from a gap.
