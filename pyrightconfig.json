@@ -66,8 +66,7 @@
   "extraPaths": [
     "src",
     "external/QuantPlatformKit/src",
-    "external/UsEquityStrategies/src",
-    "external/HkEquityStrategies/src"
+    "external/UsEquityStrategies/src"
   ],
   "pythonVersion": "3.11",
   "venvPath": ".",

@@ -4,7 +4,7 @@
 
 Runtime configuration is split across two layers:
 
-1. **Cloud Run / GitHub service variables**: non-secret identity and runtime overrides (`ACCOUNT_GROUP`, `IB_ACCOUNT_GROUP_CONFIG_SECRET_NAME`, `RUNTIME_TARGET_JSON`, `TELEGRAM_TOKEN_SECRET_NAME`, `GLOBAL_TELEGRAM_CHAT_ID`). Strategy defaults stay in `UsEquityStrategies` / `HkEquityStrategies`.
+1. **Cloud Run / GitHub service variables**: non-secret identity and runtime overrides (`ACCOUNT_GROUP`, `IB_ACCOUNT_GROUP_CONFIG_SECRET_NAME`, `RUNTIME_TARGET_JSON`, `TELEGRAM_TOKEN_SECRET_NAME`, `GLOBAL_TELEGRAM_CHAT_ID`). Strategy defaults stay in `UsEquityStrategies`.
 2. **Secret Manager (`ibkr-account-groups`)**: broker execution identity per account group (`execution_backend="gateway"`, `ib_gateway_instance_name`, `ib_gateway_mode`, `ib_gateway_port`, `ib_gateway_zone`, `ib_gateway_ip_mode`, `ib_client_id`, `service_name`, `account_ids`, and optional cross-project `ib_gateway_project_id`). Never commit real account IDs, credentials, or tokens to Git.
 
 ## Least-privilege runtime IAM

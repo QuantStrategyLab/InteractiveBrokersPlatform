@@ -180,12 +180,7 @@ def fetch_portfolio_snapshot(
     currency: str = "USD",
     cash_only_execution: bool = True,
 ) -> PortfolioSnapshot:
-    """Fetch stock positions and account values for the configured trading currency.
-
-    QuantPlatformKit's default IBKR helper is USD-oriented.  Keeping this small
-    adapter local lets the platform run US and HK services without changing the
-    shared package release line.
-    """
+    """Fetch stock positions and account values for the configured trading currency."""
 
     selected_account_ids = _normalize_account_ids(account_ids)
     market_currency = str(currency or "USD").strip().upper()

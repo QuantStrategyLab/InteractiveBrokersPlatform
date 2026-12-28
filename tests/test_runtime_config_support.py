@@ -9,8 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 QPK_SRC = ROOT.parent / "QuantPlatformKit" / "src"
 UES_SRC = ROOT.parent / "UsEquityStrategies" / "src"
-HES_SRC = ROOT.parent / "HkEquityStrategies" / "src"
-for candidate in (ROOT, QPK_SRC, UES_SRC, HES_SRC):
+for candidate in (ROOT, QPK_SRC, UES_SRC):
     if candidate.exists() and str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
@@ -43,7 +42,6 @@ from interactive_brokers_platform.runtime_config_support import (
     resolve_optional_ratio_env,
 )
 from interactive_brokers_platform.strategy_registry import (
-    HK_EQUITY_DOMAIN,
     IBKR_PLATFORM,
     US_EQUITY_DOMAIN,
     get_eligible_profiles_for_platform,
@@ -57,10 +55,6 @@ MINIMAL_GROUP_JSON = (
     '{"groups":{"paper":{"ib_gateway_instance_name":"ib-gateway",'
     '"ib_gateway_mode":"paper","ib_client_id":1}}}'
 )
-MINIMAL_HK_GROUP_JSON = (
-    '{"groups":{"hk-live":{"ib_gateway_instance_name":"ib-gateway",'
-    '"ib_gateway_mode":"live","ib_client_id":1}}}'
-)
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "print_strategy_profile_status.py"
 SWITCH_PLAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "print_strategy_switch_env_plan.py"
 SYNC_PLAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "build_cloud_run_env_sync_plan.py"
@@ -73,15 +67,6 @@ EXPECTED_IBKR_ENABLED_PROFILES = frozenset(
         "russell_top50_leader_rotation",
         "soxl_soxx_trend_income",
         "tqqq_growth_income",
-    }
-)
-HK_DISABLED_PROFILES = frozenset(
-    {
-        "hk_global_etf_tactical_rotation",
-        "hk_low_vol_dividend_quality_snapshot",
-        "hk_blue_chip_leader_rotation",
-        "hk_index_mean_reversion",
-        "hk_etf_regime_rotation",
     }
 )
 EXPECTED_IBKR_PROFILES = EXPECTED_IBKR_ENABLED_PROFILES
@@ -731,15 +716,12 @@ def test_load_platform_runtime_settings_rejects_unknown_strategy_profile(monkeyp
 def test_platform_supported_profiles_are_filtered_by_registry():
     supported_profiles = get_supported_profiles_for_platform(IBKR_PLATFORM)
     assert supported_profiles == EXPECTED_IBKR_ENABLED_PROFILES
-    for profile in HK_DISABLED_PROFILES:
-        assert profile not in supported_profiles
 
 
-def test_platform_policy_accepts_future_hk_equity_domain():
+def test_platform_policy_supports_us_equities_only():
     from interactive_brokers_platform.strategy_registry import PLATFORM_SUPPORTED_DOMAINS
 
-    assert HK_EQUITY_DOMAIN in PLATFORM_SUPPORTED_DOMAINS[IBKR_PLATFORM]
-    assert US_EQUITY_DOMAIN in PLATFORM_SUPPORTED_DOMAINS[IBKR_PLATFORM]
+    assert PLATFORM_SUPPORTED_DOMAINS[IBKR_PLATFORM] == {US_EQUITY_DOMAIN}
 
 
 def test_platform_eligible_profiles_are_exposed_by_capability_matrix():
@@ -755,27 +737,6 @@ def test_load_platform_runtime_settings_rejects_research_only_tech_communication
     monkeypatch.setenv("IB_ACCOUNT_GROUP_CONFIG_JSON", MINIMAL_GROUP_JSON)
     monkeypatch.setenv("IBKR_FEATURE_SNAPSHOT_PATH", "/tmp/tech.csv")
     monkeypatch.setenv("IBKR_FEATURE_SNAPSHOT_MANIFEST_PATH", "/tmp/tech.csv.manifest.json")
-
-    with pytest.raises(ValueError, match="Unsupported STRATEGY_PROFILE"):
-        load_platform_runtime_settings(project_id_resolver=lambda: "project-1")
-
-
-@pytest.mark.parametrize("profile", sorted(HK_DISABLED_PROFILES))
-def test_load_platform_runtime_settings_rejects_disabled_hk_profiles(monkeypatch, profile):
-    monkeypatch.setenv("RUNTIME_TARGET_JSON", runtime_target_json(profile))
-    monkeypatch.setenv("ACCOUNT_GROUP", "hk-live")
-    monkeypatch.setenv("IB_ACCOUNT_GROUP_CONFIG_JSON", MINIMAL_HK_GROUP_JSON)
-    monkeypatch.setenv("IBKR_FEATURE_SNAPSHOT_PATH", "gs://bucket/hk.csv")
-    monkeypatch.setenv("IBKR_FEATURE_SNAPSHOT_MANIFEST_PATH", "gs://bucket/hk.csv.manifest.json")
-
-    with pytest.raises(ValueError, match="Unsupported STRATEGY_PROFILE"):
-        load_platform_runtime_settings(project_id_resolver=lambda: "project-1")
-
-
-def test_load_platform_runtime_settings_rejects_retired_hk_global_etf_rotation(monkeypatch):
-    monkeypatch.setenv("RUNTIME_TARGET_JSON", runtime_target_json("hk_global_etf_tactical_rotation"))
-    monkeypatch.setenv("ACCOUNT_GROUP", "hk-live")
-    monkeypatch.setenv("IB_ACCOUNT_GROUP_CONFIG_JSON", MINIMAL_HK_GROUP_JSON)
 
     with pytest.raises(ValueError, match="Unsupported STRATEGY_PROFILE"):
         load_platform_runtime_settings(project_id_resolver=lambda: "project-1")
@@ -873,8 +834,6 @@ def test_platform_profile_status_matrix_matches_current_ibkr_rollout():
     assert "ibit_smart_dca" in by_profile
     for profile in ("us_equity_combo", "us_equity_combo_core", "us_equity_combo_leveraged"):
         assert profile not in by_profile
-    for profile in HK_DISABLED_PROFILES:
-        assert profile not in by_profile
 
 
 def test_print_strategy_profile_status_json_matches_registry():
@@ -918,10 +877,6 @@ def test_print_strategy_profile_status_json_matches_registry():
     assert by_profile["russell_top50_leader_rotation"]["input_mode"] == "feature_snapshot"
     assert by_profile["russell_top50_leader_rotation"]["requires_snapshot_artifacts"] is True
     assert by_profile["russell_top50_leader_rotation"]["requires_strategy_config_path"] is False
-    for profile in ("hk_blue_chip_leader_rotation", "hk_index_mean_reversion", "hk_etf_regime_rotation"):
-        assert profile not in by_profile
-    for profile in HK_DISABLED_PROFILES:
-        assert profile not in by_profile
 
 
 def test_print_strategy_profile_status_table_contains_expected_headers():
@@ -939,15 +894,10 @@ def test_print_strategy_profile_status_table_contains_expected_headers():
     assert "input_mode" in result.stdout
     assert "requires_snapshot_artifacts" in result.stdout
     assert "global_etf_rotation" in result.stdout
-    assert "hk_global_etf_tactical_rotation" not in result.stdout
     assert "Russell Top50 Leader Rotation" in result.stdout
     assert "罗素Top50领涨" in result.stdout
     assert "Tech/Communication Pullback Enhancement" not in result.stdout
-    assert "HK Global ETF Tactical Rotation" not in result.stdout
     assert "TQQQ Growth Income" in result.stdout
-    assert "hk_blue_chip_leader_rotation" not in result.stdout
-    assert "hk_index_mean_reversion" not in result.stdout
-    assert "hk_etf_regime_rotation" not in result.stdout
 
 
 def test_print_strategy_switch_env_plan_for_tqqq_growth_income():
@@ -1013,16 +963,6 @@ def test_print_strategy_switch_env_plan_rejects_leveraged_combo_shadow():
     assert "Unsupported STRATEGY_PROFILE='us_equity_combo_leveraged'" in result.stderr
 
 
-def test_print_strategy_switch_env_plan_rejects_retired_hk_global_etf_dry_run():
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile",
-         "hk_global_etf_tactical_rotation", "--dry-run-only", "--json"],
-        check=False, capture_output=True, text=True,
-    )
-    assert result.returncode != 0
-    assert "Unsupported STRATEGY_PROFILE" in result.stderr
-
-
 def test_build_cloud_run_env_sync_plan_supports_per_service_targets():
     payload = {
         "defaults": {
@@ -1031,12 +971,12 @@ def test_build_cloud_run_env_sync_plan_supports_per_service_targets():
             "IB_ACCOUNT_GROUP_CONFIG_SECRET_NAME": "ibkr-account-groups",
             "IB_GATEWAY_ZONE": "us-central1-c",
             "IB_GATEWAY_IP_MODE": "internal",
-            "IBKR_MARKET": "HK",
-            "IBKR_MARKET_CALENDAR": "XHKG",
-            "IBKR_MARKET_CURRENCY": "HKD",
-            "IBKR_MARKET_DATA_SYMBOL_SUFFIX": ".HK",
-            "IBKR_MARKET_EXCHANGE": "SEHK",
-            "IBKR_MARKET_TIMEZONE": "Asia/Hong_Kong",
+            "IBKR_MARKET": "US",
+            "IBKR_MARKET_CALENDAR": "NYSE",
+            "IBKR_MARKET_CURRENCY": "USD",
+            "IBKR_MARKET_DATA_SYMBOL_SUFFIX": ".US",
+            "IBKR_MARKET_EXCHANGE": "SMART",
+            "IBKR_MARKET_TIMEZONE": "America/New_York",
             "cloud_scheduler_probe_time": "40 9,15",
             "EXECUTION_REPORT_GCS_URI": "gs://runtime/execution-reports",
         },
@@ -1081,9 +1021,9 @@ def test_build_cloud_run_env_sync_plan_supports_per_service_targets():
                     ),
                     "scheduler": {
                         "timezone": "America/New_York",
-                        "main_time": "45 15 1-7 * *",
-                        "probe_time": "35 9,15 1-7 * *",
-                        "precheck_time": "45 9 1-7 * *",
+                        "main_time": "45 15 * * 1-5",
+                        "probe_time": "35 9,15 * * 1-5",
+                        "precheck_time": "45 9 * * 1-5",
                     },
                 },
                 "ibkr_feature_snapshot_path": "gs://runtime/mega/snapshot.csv",
@@ -1118,13 +1058,13 @@ def test_build_cloud_run_env_sync_plan_supports_per_service_targets():
 
     assert slot_a["env"]["ACCOUNT_GROUP"] == "live-slot-a"
     assert slot_a["env"]["STRATEGY_PROFILE"] == "tqqq_growth_income"
-    assert slot_a["env"]["IBKR_MARKET"] == "HK"
-    assert slot_a["env"]["IBKR_MARKET_CURRENCY"] == "HKD"
-    assert slot_a["env"]["IBKR_MARKET_EXCHANGE"] == "SEHK"
+    assert slot_a["env"]["IBKR_MARKET"] == "US"
+    assert slot_a["env"]["IBKR_MARKET_CURRENCY"] == "USD"
+    assert slot_a["env"]["IBKR_MARKET_EXCHANGE"] == "SMART"
     assert slot_a["scheduler"] == {
-        "timezone": "Asia/Hong_Kong",
-        "main_time": "10 16",
-        "probe_time": "40 9,15",
+        "timezone": "America/New_York",
+        "main_time": "10 16 * * 1-5",
+        "probe_time": "40 9,15 * * 1-5",
         "precheck_time": "45 9 * * 1-5",
         "attempt_deadline": "330s",
     }
@@ -1139,9 +1079,9 @@ def test_build_cloud_run_env_sync_plan_supports_per_service_targets():
     assert u7654_mega["env"]["STRATEGY_PROFILE"] == "russell_top50_leader_rotation"
     assert u7654_mega["scheduler"] == {
         "timezone": "America/New_York",
-        "main_time": "45 15 1-7 * *",
-        "probe_time": "35 9,15 1-7 * *",
-        "precheck_time": "45 9 1-7 * *",
+        "main_time": "45 15 * * 1-5",
+        "probe_time": "35 9,15 * * 1-5",
+        "precheck_time": "45 9 * * 1-5",
         "attempt_deadline": "330s",
     }
     assert u7654_mega["env"]["IBKR_FEATURE_SNAPSHOT_PATH"] == "gs://runtime/mega/snapshot.csv"
@@ -1472,24 +1412,6 @@ def test_build_cloud_run_env_sync_plan_rejects_weekend_schedule_for_live_account
     assert f"US live account scheduler {schedule_key} must be Mon-Fri cron" in result.stderr
 
 
-def test_build_cloud_run_env_sync_plan_uses_deployed_market_precedence() -> None:
-    payload = _four_gateway_warmup_payload("43 9,15 * * 1-5")
-    target = payload["targets"][0]
-    target["IBKR_MARKET"] = "US"
-    target["runtime_target"]["market"] = "HK"
-    target["runtime_target"]["scheduler"]["main_time"] = "45 15 * * *"
-
-    result = subprocess.run(
-        [sys.executable, str(SYNC_PLAN_SCRIPT_PATH), "--json"],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "CLOUD_RUN_SERVICE_TARGETS_JSON": json.dumps(payload)},
-    )
-
-    assert result.returncode != 0
-    assert "US live account scheduler main_time must be Mon-Fri cron" in result.stderr
-
-
 @pytest.mark.parametrize("market", (None, "NYSE", "NASDAQ", "USA"))
 def test_build_cloud_run_env_sync_plan_normalizes_us_market_aliases(
     market: str | None,
@@ -1561,7 +1483,7 @@ def test_build_cloud_run_env_sync_plan_rejects_non_us_timezone_for_live_us_targe
     payload = _four_gateway_warmup_payload("43 9,15 * * 1-5")
     target = payload["targets"][0]
     target["runtime_target"]["market"] = "US"
-    target["runtime_target"]["scheduler"]["timezone"] = "Asia/Hong_Kong"
+    target["runtime_target"]["scheduler"]["timezone"] = "Etc/UTC"
 
     result = subprocess.run(
         [sys.executable, str(SYNC_PLAN_SCRIPT_PATH), "--json"],
@@ -1682,10 +1604,9 @@ def test_build_cloud_run_env_sync_plan_honors_global_dedup_env() -> None:
 def test_build_cloud_run_env_sync_plan_accepts_strategy_defined_gateway_schedule() -> None:
     payload = _four_gateway_warmup_payload("35 9,15 * * 1-5")
     first_target = payload["targets"][0]
-    first_target["runtime_target"]["market"] = "HK"
     first_target["runtime_target"]["scheduler"] = {
-        "timezone": "Asia/Hong_Kong",
-        "main_time": "45 15 * * 1-5",
+        "timezone": "America/New_York",
+        "main_time": "40 15 * * 1-5",
         "probe_time": "35 9,15 * * 1-5",
         "precheck_time": "45 9 * * 1-5",
     }
@@ -1704,8 +1625,8 @@ def test_build_cloud_run_env_sync_plan_accepts_strategy_defined_gateway_schedule
         if target["service_name"] == "interactive-brokers-quant-live-u00000001-service"
     )
     assert first_plan["scheduler"] == {
-        "timezone": "Asia/Hong_Kong",
-        "main_time": "45 15 * * 1-5",
+        "timezone": "America/New_York",
+        "main_time": "40 15 * * 1-5",
         "probe_time": "35 9,15 * * 1-5",
         "precheck_time": "45 9 * * 1-5",
         "attempt_deadline": "330s",
@@ -1831,28 +1752,6 @@ def test_print_strategy_switch_env_plan_for_mega_cap_top50_balanced_profile():
     assert plan["set_env"]["IBKR_FEATURE_SNAPSHOT_PATH"] == "<required>"
     assert plan["set_env"]["IBKR_FEATURE_SNAPSHOT_MANIFEST_PATH"] == "<required>"
     assert plan["hints"]["feature_snapshot_filename"] == "russell_top50_leader_rotation_feature_snapshot_latest.csv"
-
-
-def test_print_strategy_switch_env_plan_rejects_retired_hk_low_vol_dividend_quality_snapshot_profile():
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile",
-         "hk_low_vol_dividend_quality_snapshot", "--dry-run-only", "--json"],
-        check=False, capture_output=True, text=True,
-    )
-    assert result.returncode != 0
-    assert "Unsupported STRATEGY_PROFILE" in result.stderr
-
-
-@pytest.mark.parametrize("profile", sorted(HK_DISABLED_PROFILES))
-def test_print_strategy_switch_env_plan_rejects_hk_disabled_profiles(profile):
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile", profile, "--json"],
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode != 0
-    assert "Unsupported STRATEGY_PROFILE" in result.stderr
 
 
 def test_print_strategy_switch_env_plan_for_feature_snapshot_profile():

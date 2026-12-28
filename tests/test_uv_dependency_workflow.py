@@ -19,7 +19,6 @@ def test_pyproject_declares_runtime_and_test_dependencies() -> None:
     assert "dependencies = [" in pyproject
     assert "quant-platform-kit @ git+https://github.com/QuantStrategyLab/" in pyproject
     assert "us-equity-strategies @ git+https://github.com/QuantStrategyLab/" in pyproject
-    assert "hk-equity-strategies @ git+https://github.com/QuantStrategyLab/" in pyproject
     assert "[project.optional-dependencies]" in pyproject
     assert "test = [" in pyproject
 
@@ -96,7 +95,6 @@ def test_ci_uses_declared_immutable_internal_dependency_revisions() -> None:
             revisions[match.group(1)] = match.group(2)
 
     assert set(revisions) == {
-        "HkEquityStrategies",
         "QuantPlatformKit",
         "UsEquityStrategies",
     }

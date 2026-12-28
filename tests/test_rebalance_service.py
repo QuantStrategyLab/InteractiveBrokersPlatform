@@ -1562,10 +1562,6 @@ def test_brake_order_details_unavailable_do_not_report_zero(
     if dry_run:
         assert summary["orders_previewed_count"] is None
         assert summary["dry_run_order_preview_available"] is None
-        assert platform._build_notification_delivery_log_for_report(
-            platform="ibkr", strategy_profile="synthetic", run_id="synthetic", dry_run=True,
-            orders_previewed_count=None, delivery_events=[{"delivery_status": "sent"}],
-        ) == {}
 
 
 @pytest.mark.parametrize("status,orders", [("no_position", []), (None, []), (None, [{"status": "Submitted"}])])

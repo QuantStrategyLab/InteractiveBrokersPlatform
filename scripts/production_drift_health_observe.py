@@ -48,8 +48,6 @@ def _domain(target: Mapping[str, Any], environ: Mapping[str, str]) -> str:
     market = _text(target.get("market")).upper()
     if market in {"US", "USA"}:
         return "us_equity"
-    if market in {"HK", "HKG"}:
-        return "hk_equity"
     if market in {"SG", "SGP"}:
         return "sg_equity"
     return "us_equity"

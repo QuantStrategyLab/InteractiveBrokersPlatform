@@ -127,6 +127,7 @@ def test_configured_service_rejects_unmatched_duplicate_or_noninventory(tmp_path
         {"selector": " service-b"},
         {"selector": "service-b\nOTHER=value"},
         {"mode": "legacy"},
+        {"target": "unsupported"},
     )):
         case_path = tmp_path / str(index)
         case_path.mkdir()
@@ -137,9 +138,7 @@ def test_configured_service_rejects_unmatched_duplicate_or_noninventory(tmp_path
         assert "service-b" not in result.stderr
 
 
-def test_empty_selector_rejected_for_configured_and_hk_verify_preserves_targets(tmp_path, monkeypatch) -> None:
-    import json
-
+def test_empty_selector_rejected_for_configured(tmp_path, monkeypatch) -> None:
     empty_path = tmp_path / "empty"
     empty_path.mkdir()
     empty = _resolve_sync_plan(empty_path, monkeypatch, selector="")
@@ -147,14 +146,6 @@ def test_empty_selector_rejected_for_configured_and_hk_verify_preserves_targets(
     assert "configured target requires exact configured_service" in empty[0].stderr
     assert empty[1] == ""
     assert empty[2] == ""
-
-    hk_path = tmp_path / "hk"
-    hk_path.mkdir()
-    result, output, github_env, original = _resolve_sync_plan(hk_path, monkeypatch, target="hk-verify")
-    assert result.returncode == 0, result.stderr
-    plan_path = github_env.split("IBKR_INITIAL_SYNC_PLAN_PATH=", 1)[1].splitlines()[0]
-    assert json.loads(Path(plan_path).read_text()) == original
-    assert github_env == f"IBKR_INITIAL_SYNC_PLAN_PATH={plan_path}\n"
 
 
 def test_single_target_sync_protects_artifacts_before_other_service_mutation() -> None:
@@ -178,7 +169,7 @@ def test_single_target_sync_protects_artifacts_before_other_service_mutation() -
     cleanup = workflow.split("          reconcile_args=(", 1)[1].split('          for update in "${scheduler_updates[@]}";', 1)[0]
     assert 'if [ "${WORKFLOW_TARGET:-configured}" != "configured" ] || [ -z "${INPUT_CONFIGURED_SERVICE:-}" ]; then' in cleanup
     script = 'python3() { return 83; }\n' + textwrap.dedent("          reconcile_args=(" + cleanup)
-    for target, selector, expected in (("configured", "service-b", 0), ("configured", "", 83), ("hk-verify", "service-b", 83)):
+    for target, selector, expected in (("configured", "service-b", 0), ("configured", "", 83), ("unsupported", "service-b", 83)):
         result = subprocess.run(["/bin/bash", "-c", script], env={"WORKFLOW_TARGET": target, "INPUT_CONFIGURED_SERVICE": selector}, capture_output=True)
         assert result.returncode == expected
     assert workflow.index("Resolve admissible Cloud Run targets") < workflow.index("Verify deployed runtime target admission before traffic shift")

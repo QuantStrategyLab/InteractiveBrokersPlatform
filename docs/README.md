@@ -8,7 +8,6 @@
 - [IBKR DIGEST_CANDIDATES Producer](digest-candidates-producer.md)
 - [Configurable display names](display-names.md)
 - [Daily Flex collection](flex-cloud-daily.md)
-- [IBKR HK Equity Runtime Integration](hk-equity-runtime.md)
 - [IBKR Activity Flex Local Ledger Parsing](ibkr-flex-ledger.md)
 - [IBKR order settlement observations](ibkr-order-settlement.md)
 - [IBKR PAPER execution admission](ibkr-paper-execution-admission.md)

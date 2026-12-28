@@ -125,7 +125,7 @@ def test_workflow_scopes_revision_minimum_and_bounded_deploy():
     # Inspect the deploy block rather than unrelated scheduler loops.
     block = workflow[workflow.index('          candidate_warmup_args=()'):]
     block = block.split("      - name:", 1)[0]
-    assert '"${WORKFLOW_TARGET:-configured}" == "configured"' in block
+    assert '"${WORKFLOW_TARGET:-configured}" != "configured"' in block
     assert '"${#target_services[@]}" -ne 1' in block
     assert '"${target_services[0]}" != "${INPUT_CONFIGURED_SERVICE:-}"' in block
     assert 'python -m scripts.cloud_run_candidate_warmup' in block
@@ -226,7 +226,7 @@ def test_restart_rechecks_health_of_already_serving_candidate_without_writes(hea
     ("configured", ["unit-service"], "unit-service", True, True),
     ("configured", ["unit-service"], "different", False, False),
     ("configured", ["unit-service", "unit-other"], "unit-service", False, False),
-    ("hk-verify", ["unit-service"], "unit-service", True, False)])
+    ("unsupported", ["unit-service"], "unit-service", False, False)])
 def test_workflow_executes_minimum_only_for_exact_selected_target(target, services, selector, success, minimum):
     import os
     import shlex

@@ -35,7 +35,7 @@ def admitted_env() -> dict[str, str]:
 @pytest.mark.parametrize("key,value", [
     ("GITHUB_REF", "refs/heads/candidate"), ("GITHUB_EVENT_NAME", "push"),
     ("GITHUB_RUN_ATTEMPT", "2"), ("ENABLE_GITHUB_CLOUD_RUN_DEPLOY", "false"),
-    ("INPUT_SOURCE_COMMIT", "b" * 40), ("INPUT_TARGET", "hk-verify"),
+    ("INPUT_SOURCE_COMMIT", "b" * 40), ("INPUT_TARGET", "unsupported"),
     ("INPUT_CONFIGURED_SERVICE", "another-service"), ("INPUT_DEPLOY_IMAGE", "true"),
     ("INPUT_SYNC_ENV", "true"), ("INPUT_APPROVE_TRAFFIC_SHIFT", "true"),
     ("INPUT_APPROVE_SCHEDULER_SYNC", "true"), ("GCP_PROJECT_ID", "different"),

@@ -157,34 +157,6 @@ def _portfolio_weight_map_from_snapshot(
     return weights or None
 
 
-def _get_direct_market_history_profiles() -> frozenset[str]:
-    try:
-        from hk_equity_strategies import get_direct_market_history_profiles
-    except (ImportError, AttributeError):  # pragma: no cover - compatibility fallback
-        return frozenset()
-    return frozenset(
-        str(profile).strip().lower()
-        for profile in get_direct_market_history_profiles()
-    )
-
-
-def _requires_materialized_market_history(strategy_profile: str) -> bool:
-    return str(strategy_profile or "").strip().lower() in _get_direct_market_history_profiles()
-
-
-def _loaded_history_to_rows(history):
-    if (
-        hasattr(history, "items")
-        and not hasattr(history, "columns")
-        and not isinstance(history, Mapping)
-    ):
-        return [
-            {"date": date_value, "close": close_value}
-            for date_value, close_value in history.items()
-        ]
-    return history
-
-
 def required_trend_ma_window(config: Mapping[str, Any]) -> int:
     """Return the manifest/merged ``trend_ma_window``; never guess a default.
 
@@ -288,27 +260,6 @@ def _attach_strategy_plugin_metadata(
     if portfolio_snapshot is None or not strategy_plugin_signals:
         return portfolio_snapshot
     return attach_strategy_plugin_metadata(portfolio_snapshot, tuple(strategy_plugin_signals or ()))
-
-
-def _market_history_symbols(
-    merged_runtime_config: Mapping[str, Any],
-    manifest_default_config: Mapping[str, Any] | None,
-) -> tuple[str, ...]:
-    raw_symbols = (
-        merged_runtime_config.get("universe_symbols")
-        or dict(manifest_default_config or {}).get("universe_symbols")
-        or merged_runtime_config.get("managed_symbols")
-        or ()
-    )
-    if isinstance(raw_symbols, str):
-        raw_symbols = raw_symbols.replace(";", ",").split(",")
-    return tuple(
-        dict.fromkeys(
-            str(symbol).strip()
-            for symbol in raw_symbols
-            if str(symbol).strip()
-        )
-    )
 
 
 def _configured_strategy_symbols(

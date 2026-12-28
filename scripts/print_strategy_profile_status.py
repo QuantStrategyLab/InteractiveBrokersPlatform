@@ -8,7 +8,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 QPK_SRC = ROOT.parent / "QuantPlatformKit" / "src"
 UES_SRC = ROOT.parent / "UsEquityStrategies" / "src"
-HES_SRC = ROOT.parent / "HkEquityStrategies" / "src"
 
 
 def _has_catalog_marker(candidate: Path, package_name: str, marker: str) -> bool:
@@ -27,16 +26,10 @@ def _should_add_local_src(candidate: Path) -> bool:
             "us_equity_strategies",
             "russell_top50_leader_rotation",
         )
-    if candidate == HES_SRC:
-        return _has_catalog_marker(
-            candidate,
-            "hk_equity_strategies",
-            "hk_global_etf_tactical_rotation",
-        )
     return True
 
 
-for candidate in (ROOT, ROOT / "src", QPK_SRC, UES_SRC, HES_SRC):
+for candidate in (ROOT, ROOT / "src", QPK_SRC, UES_SRC):
     if not _should_add_local_src(candidate):
         continue
     candidate_str = str(candidate)
