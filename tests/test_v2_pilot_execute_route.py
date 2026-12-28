@@ -412,6 +412,15 @@ def test_public_reason_code_boundaries(monkeypatch, service):
     check_call(service.blob, response, "execute-paper", "blocked", artifact="paper/receipts/")
 
 
+def test_duplicate_client_refusal_never_reaches_lease(service):
+    service.connect.side_effect = ConnectionRefusedError("326")
+    response = service.client.post(PAPER, headers=HEADERS, json={})
+    assert response.status_code == 500
+    service.connect.assert_called_once()
+    service.run.assert_not_called()
+    service.storage.assert_not_called()
+
+
 @pytest.mark.parametrize("failure", ["connect", "assembly", "run", "disconnect", "upload"])
 def test_broker_uncertainty_never_retries_or_reports_zero(monkeypatch, service, failure):
     error = TimeoutError("private " + ACCOUNT)

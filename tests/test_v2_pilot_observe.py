@@ -13,7 +13,7 @@ from ib_insync import TickAttribBidAsk
 import pytest
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
 from quant_platform_kit.common._account_run_lease import AccountRunLease
-from quant_platform_kit.common.execution_state import ExecutionMarkerStore
+from quant_platform_kit.common.execution_state import ExecutionMarkerStore, submission_binding_digest
 from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
 from quant_platform_kit.common.strategy_release import StrategyReleaseIdentity
 from quant_platform_kit.risk.broker_heartbeat import evaluate_broker_heartbeat
@@ -68,6 +68,9 @@ def test_runtime_from_protected_inputs(monkeypatch, paper):
     runtime = build_pilot_runtime(wiring, now=p.runtime.now, strategy_release=release, environ=env)
     _require_pilot_wiring(runtime, runtime.namespace, runtime.guard)
     _require_pilot_mode(runtime, runtime.namespace, runtime.guard, runtime.approved())
+    assert runtime.connection_digest == submission_binding_digest(
+        dict(host="synthetic", port=4002 if paper else 4001, client_id=1)
+    )
     assert runtime.release["strategy_release"] == release.to_dict()
     assert runtime.release["attestation_state"] == "self_attested"
     assert runtime.control_env == (None if paper else env)

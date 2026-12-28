@@ -76,6 +76,7 @@ class PilotRuntime:
     fuse: PilotFuseSource
     max_observation_gap: timedelta
     now: Callable[[], datetime]
+    connection_digest: str = ""
     approval_pins: tuple[tuple[str, str], ...] = ()
     read_trade_confirmations: Callable[[datetime, datetime], TradeConfirmations] | None = None
     # Attests to uninterrupted, account-wide execution delivery on this connection.
