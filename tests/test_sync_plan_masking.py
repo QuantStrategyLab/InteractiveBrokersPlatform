@@ -111,7 +111,7 @@ def _lifecycle_step(name):
 
 def _inventory(*profiles):
     return json.dumps({'targets': [{
-        'service': f'fake-live-u0000000{index}-service', 'include_reconciliation': True,
+        'service': f'fake-live-u0000000{index}-service',
         'runtime_target': {'strategy_profile': profile, 'execution_mode': 'live',
                            'service_name': f'fake-live-u0000000{index}-service',
                            'account_scope': f'live-u0000000{index}'}}
