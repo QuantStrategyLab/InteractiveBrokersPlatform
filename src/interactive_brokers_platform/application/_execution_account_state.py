@@ -2,15 +2,21 @@
 from __future__ import annotations
 
 import math
-import re
-import string
 import time
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timezone
-from decimal import Decimal
+from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
+from interactive_brokers_platform.application._execution_settled_cash import (
+    _CASH_CAP_TAGS,
+    _SETTLED_TAGS,
+    _coerce_float,
+    _invalid_cash_update,
+    _matches_account,
+    _settled_amount,
+    _settled_cash_from_rows,
+)
 from interactive_brokers_platform.application.broker_reconciliation import (
     IBKRReconciliationReadError,
     load_read_only_open_trades,
@@ -177,12 +183,6 @@ def _normalize_account_ids(account_ids=None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(normalized))
 
 
-def _matches_account(account_id: str | None, selected_account_ids: tuple[str, ...]) -> bool:
-    if not selected_account_ids:
-        return True
-    return str(account_id or "").strip() in selected_account_ids
-
-
 def _resolve_order_account_id(account_ids=None) -> str | None:
     normalized = _normalize_account_ids(account_ids)
     if len(normalized) > 1:
@@ -200,13 +200,6 @@ MARKET_CURRENCY_CASH_TAG_PRIORITY = (
     "TotalCashBalance",
     "SettledCash",
 )
-
-
-def _coerce_float(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _cash_value_for_currency(account_values, *, currency: str, account_ids=None) -> float | None:
@@ -241,36 +234,6 @@ def _cash_value_for_currency(account_values, *, currency: str, account_ids=None)
 
 SETTLED_CASH_MAX_AGE_SECONDS = 30.0
 SETTLED_CASH_REFRESH_TIMEOUT_SECONDS = 10.0
-_SETTLED_TAGS = {"SettledCash", "SettledCashByDate"}
-_CASH_CAP_TAGS = {"TotalCashValue", "CashBalance"}
-_DATED_CASH = re.compile(
-    r"([0-9]{8}):([+-]?[0-9]+(?:\.[0-9]+)?)"
-    rf"(?:\Z|[{re.escape(string.punctuation)}\s]+(?=[0-9]{{8}}:))"
-)
-
-
-def _settled_amount(tag, value) -> Decimal | None:
-    """Use the lowest reported balance across all settlement dates."""
-    try:
-        if tag == "SettledCash" and _coerce_float(value) is not None:
-            amount = Decimal(str(value))
-        elif tag == "SettledCashByDate" and isinstance(value, str):
-            value = value.strip()
-            amounts = []
-            pos = 0
-            while pos < len(value):
-                match = _DATED_CASH.match(value, pos)
-                if not match:
-                    return None
-                date.fromisoformat(match[1])
-                amounts.append(Decimal(match[2]))
-                pos = match.end()
-            amount = min(amounts)
-        else:
-            return None
-        return amount if amount.is_finite() and math.isfinite(float(amount)) else None
-    except (ArithmeticError, ValueError):
-        return None
 
 
 def _floor_order_quantity(quantity, *, quantity_step):
@@ -324,15 +287,7 @@ class _SettledCashDeadlineIB:
         else:
             return
         now = _facade_attr('datetime', datetime).now(timezone.utc)
-        invalid = value is None or not math.isfinite(value) or value <= 0 or bool(getattr(row, "modelCode", ""))
-        invalid = invalid or bool(getattr(row, "stale", False))
-        for field in ("as_of", "observed_at"):
-            stamp = getattr(row, field, None)
-            if stamp is not None and (
-                not isinstance(stamp, datetime) or stamp.tzinfo is None
-                or not 0 <= (now - stamp).total_seconds() <= SETTLED_CASH_MAX_AGE_SECONDS
-            ):
-                invalid = True
+        invalid = _invalid_cash_update(row, value, now=now, max_age=SETTLED_CASH_MAX_AGE_SECONDS)
         self._invalid = self._invalid or invalid
         if not invalid:
             # Increases never replenish this cycle's shared remaining budget.
@@ -455,47 +410,15 @@ def _settled_cash_for_currency(ib, *, currency, account_ids=None, sources=None) 
         if not 0 <= completed - started <= SETTLED_CASH_MAX_AGE_SECONDS:
             return None
         now = _facade_attr('datetime', datetime).now(timezone.utc)
-        amounts = {}
-        cash_caps = []
-        for row, received in rows:
-            if str(getattr(row, "currency", "")).strip().upper() != currency.upper():
-                continue
-            account = str(getattr(row, "account", "") or "").strip() or None
-            if not _matches_account(account, selected):
-                continue
-            tag = str(getattr(row, "tag", "")).strip().removeprefix("$LEDGER-")
-            if tag in _CASH_CAP_TAGS:
-                cash_caps.append(getattr(row, "value", None))
-            if tag not in _SETTLED_TAGS:
-                continue
-            if getattr(row, "modelCode", ""):
-                return None
-            if not 0 <= completed - received <= SETTLED_CASH_MAX_AGE_SECONDS:
-                return None
-            if getattr(row, "stale", False):
-                return None
-            for field in ("as_of", "observed_at"):
-                stamp = getattr(row, field, None)
-                if stamp is not None and (
-                    not isinstance(stamp, datetime) or stamp.tzinfo is None
-                    or not 0 <= (now - stamp).total_seconds() <= SETTLED_CASH_MAX_AGE_SECONDS
-                ):
-                    return None
-            value = _settled_amount(tag, getattr(row, "value", None))
-            if value is None or amounts.setdefault(tag, value) != value:
-                return None
-        if not amounts:
-            return None
-        settled = float(min(amounts.values()))
-        if "SettledCashByDate" in amounts:
-            for raw in cash_caps:
-                cash = _coerce_float(raw)
-                if cash is None or not math.isfinite(cash):
-                    return None
-                settled = min(settled, cash)
-        if sources is not None:
-            sources.update(amounts)
-        return settled
+        return _settled_cash_from_rows(
+            rows,
+            currency=currency,
+            selected=selected,
+            completed=completed,
+            now=now,
+            max_age=SETTLED_CASH_MAX_AGE_SECONDS,
+            sources=sources,
+        )
     except Exception:
         # Missing API, incomplete refresh and broker read errors stay unknown.
         return None
