@@ -12,6 +12,8 @@ import time as clock
 from typing import Any
 from xml.etree.ElementTree import Element
 
+import pandas_market_calendars as mcal
+
 from . import ibkr_flex_source as flex
 from .ibkr_flex_executions import _correction, _day, _local_time, _number, _text
 from .v2_pilot_baseline import REVIEW, require
@@ -139,6 +141,15 @@ def require_final_activity(report: flex.FlexReport) -> None:
         require(not {"partial", "pending", "provisional", "truncated", "errorCode"} & node.attrib.keys())
 
 
+def _holiday_span(report: flex.FlexReport) -> tuple[str, str] | None:
+    """IBKR also closes a statement on a weekday holiday. Its book is compared with exchange sessions, so
+    return the same period up to the last session. The next report then brings what the holiday booked."""
+    statement, = flex._xml_root(report.content, endpoint="GetStatement").iter("FlexStatement")
+    first, last = (_date(statement.attrib[k]) for k in ("fromDate", "toDate"))
+    session = [day.date() for day in mcal.get_calendar("NYSE").valid_days(last - timedelta(days=10), last)][-1]
+    return None if session == last else (min(first, session).isoformat(), session.isoformat())
+
+
 def _log_failure(name: str, exc: Exception) -> None:
     """The diagnostic is a closed set of codes and counts. Exception text can hold private values, so leave it out."""
     detail = dict(getattr(exc, "safe_diagnostic", {}))
@@ -187,11 +198,16 @@ def flex_readers(
                 raise
         return call
 
-    def read_flex(start=None, end=None) -> flex.FlexReport:
+    def read_period(start, end) -> flex.FlexReport:
         report = download(activity, from_date=start, to_date=end)
         flex.verify_report_accounts(report, expected_account_ids=(account,))
         require_final_activity(report)
         return report
+
+    def read_flex(start=None, end=None) -> flex.FlexReport:
+        report = read_period(start, end)
+        span = _holiday_span(report) if end is None else None
+        return read_period(*span) if span else report
 
     def read_trade_confirmations(start: datetime, end: datetime) -> TradeConfirmations:
         require(start.utcoffset() is not None and end.utcoffset() is not None and start < end)
