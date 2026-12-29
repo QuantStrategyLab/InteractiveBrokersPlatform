@@ -48,7 +48,7 @@ class FakeIB(SyntheticAccountRefresh):
 
     def __init__(self):
         self.accounts = [ACCOUNT]
-        self.values = {
+        self.values: dict = {
             tag: Row(account=ACCOUNT, currency="USD", tag=tag, value=value, modelCode="")
             for tag, value in dict(NetLiquidation="1000", RealizedPnL="0", UnrealizedPnL="0",
                                    TotalCashValue="1000", SettledCash="990").items()

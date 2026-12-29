@@ -164,7 +164,8 @@ def _skip_currency(row, tag, account, automatic, values, now):
 def _merge(values, tag, value, automatic) -> bool:
     try:
         amount = _settled_amount(tag, value) if tag in _SETTLED_TAGS else _number(value)
-        _require(amount is not None)
+        if amount is None:
+            raise ValueError("PILOT_FACTS_INCOMPLETE")
     except (ArithmeticError, ValueError):
         if tag not in _LOSS_TAGS:
             raise
