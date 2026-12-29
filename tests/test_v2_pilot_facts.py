@@ -15,7 +15,9 @@ from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
 from quant_platform_kit.risk.pilot_execution_limits import PilotQuote
 
 from interactive_brokers_platform.application.ibkr_flex_source import FlexReport
-from interactive_brokers_platform.application.v2_pilot_facts import PilotBaseline, collect_pilot_facts
+from interactive_brokers_platform.application.v2_pilot_facts import (
+    PilotBaseline, _account_values, _usd_values, collect_pilot_facts,
+)
 from tests.synthetic_account_refresh import SyntheticAccountRefresh
 from tests.test_v2_pilot_config import ACCOUNT, BINDING, CAP, NOW, config
 
@@ -46,7 +48,7 @@ class FakeIB(SyntheticAccountRefresh):
 
     def __init__(self):
         self.accounts = [ACCOUNT]
-        self.values = {
+        self.values: dict = {
             tag: Row(account=ACCOUNT, currency="USD", tag=tag, value=value, modelCode="")
             for tag, value in dict(NetLiquidation="1000", RealizedPnL="0", UnrealizedPnL="0",
                                    TotalCashValue="1000", SettledCash="990").items()
@@ -67,6 +69,19 @@ class FakeIB(SyntheticAccountRefresh):
     def accountValues(self):
         self.refreshes += 1
         return list(self.values.values())
+
+    def paper_ledger(self):
+        del self.values["SettledCash"], self.values["RealizedPnL"], self.values["UnrealizedPnL"]
+
+        def add(tag, value, currency="USD"):
+            self.values[tag, currency] = Row(account=self.accounts[0], currency=currency, tag=tag,
+                                             value=value, modelCode="")
+
+        add("SettledCashByDate", "20261208:1000.00420000")
+        for currency in ("USD", "BASE"):
+            for tag, value in (("CashBalance", "1000"), ("NetLiquidationByCurrency", "1000"),
+                               ("RealizedPnL", "0"), ("UnrealizedPnL", "0")):
+                add("$LEDGER-" + tag, value, currency)
 
     def dual_updates(self, tag, first, second):
         self.values[tag].value = first
@@ -131,6 +146,80 @@ def test_one_refresh_for_both_views_with_pilot_pnl_offsets():
     assert facts.loss.realized_pnl_since_start == facts.account.realized_pnl == -3
     assert facts.loss.unrealized_pnl_since_start == facts.account.unrealized_pnl == 1
     assert snapshot.settled_cash_usd == 990 and snapshot.available_settled_cash_usd == 987
+
+
+def test_paper_ledger_caps_settlement_in_both_views():
+    ib = FakeIB()
+    ib.paper_ledger()
+    snapshot = collect(ib)
+    assert snapshot.settled_cash_usd == snapshot.cash_usd == 1000
+    assert snapshot.available_settled_cash_usd == 997
+    ib.values["TotalCashValue"].value = "999.99"
+    values, stable = _account_values(ib, ACCOUNT, NOW, None, automatic=True)
+    assert stable and values["SettledCash"] == D("999.99")
+    del ib.values["TotalCashValue"], ib.values["NetLiquidation"]
+    values, stable = _account_values(ib, ACCOUNT, NOW, None, automatic=True)
+    assert stable and values["SettledCash"] == values["TotalCashValue"] == values["NetLiquidation"] == 1000
+    assert values["RealizedPnL"] == values["UnrealizedPnL"] == 0
+
+
+@pytest.mark.parametrize("plain,expected", [("900", 900), ("990", 950)])
+def test_pilot_uses_lower_settlement_across_tags_and_equal_repeats(plain, expected):
+    ib = FakeIB()
+    ib.values["SettledCash"].value = plain
+    dated = Row(account=ACCOUNT, currency="USD", modelCode="", tag="SettledCashByDate",
+                value="20261208:960|20261209:950")
+    ib.values["first"] = ib.values["second"] = dated
+    assert collect(ib).settled_cash_usd == expected
+    dated.value = "20261208:960 trailing"
+    with pytest.raises(ValueError):
+        collect(ib)
+
+
+@pytest.mark.parametrize("tag", ["$LEDGER-CashBalance", "$LEDGER-NetLiquidationByCurrency", "SettledCashByDate"])
+def test_paper_ledger_rejects_mixed_scope_and_conflicts(tag):
+    ib = FakeIB()
+    ib.paper_ledger()
+    rows = ib.accountValues()
+    original = ib.values[tag, "USD"]
+    for change in (dict(account="other"), dict(modelCode="subset"),
+                   dict(value="20261208:900" if tag == "SettledCashByDate" else "900")):
+        with pytest.raises(ValueError):
+            _usd_values([*rows, Row(**(vars(original) | change))], ACCOUNT, NOW, True)
+    foreign = Row(**(vars(ib.values["$LEDGER-CashBalance", "USD"]) | dict(currency="EUR")))
+    values, _ = _usd_values([*rows, *rows, foreign], ACCOUNT, NOW, True)
+    assert values["foreign"] and values["TotalCashValue"] == 1000
+
+
+def test_prefixed_loss_reaches_guard(tmp_path):
+    ib = FakeIB()
+    ib.paper_ledger()
+    clock = NOW
+    guard = make_guard(tmp_path, lambda: clock)
+    assert not guard.initialize(approval_id=config().limits.approval_id, facts=collect(ib).risk).reasons
+    clock += timedelta(seconds=1)
+    ib.values["$LEDGER-RealizedPnL", "USD"].value = "-60"
+    facts = collect(ib, now=clock).risk
+    assert facts.loss.realized_pnl_since_start == -60
+    assert "MAX_LOSS_REACHED" in guard.observe_pilot_risk(facts=facts).reasons
+
+
+@pytest.mark.parametrize("balance", ["1000", "50"])
+def test_paper_schedule_limits_approved_buy(monkeypatch, balance):
+    from interactive_brokers_platform.entrypoints.v2_pilot_rehearsal import run_pilot_rehearsal
+    from tests.pilot_live_support import Harness
+
+    pilot = Harness(monkeypatch, paper=True, smoke_complete=True)
+    pilot.ib.paper_ledger()
+    pilot.initialize()
+    pilot.ib.on_qualify = lambda: setattr(pilot.ib.values["$LEDGER-CashBalance", "USD"], "value", balance)
+    receipt = run_pilot_rehearsal(runtime=pilot.runtime, signal_date=DAY)
+    if balance == "50":
+        assert "PILOT_SETTLED_CASH" in receipt.reasons and not pilot.ib.writes
+        return
+    assert receipt.status == "completed", receipt.reasons
+    [(_, order)] = pilot.ib.writes
+    assert (order.account, order.action, order.totalQuantity, order.lmtPrice) == (ACCOUNT, "BUY", 2, 50)
 
 
 @pytest.mark.parametrize("accounts", [[], ["other"], [ACCOUNT, "other"]])

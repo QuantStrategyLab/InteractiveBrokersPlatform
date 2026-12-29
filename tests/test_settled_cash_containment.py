@@ -262,6 +262,53 @@ def test_duplicate_settled_rows_do_not_double_budget(native):
     assert [(o["side"], o["quantity"]) for o in ib.orders] == [("buy", 3)]
 
 
+@pytest.mark.parametrize("schedule,plain,expected", [
+    ("20261208:500.00420000", None, 500),
+    ("20261208:95.50 ; 20261209:500", None, 95.5),
+    ("20261208:500.00420000:20261209:75.25", None, 75.25),
+    ("20261208:500 20261209:-20", None, -20),
+    ("20261208:500|20261209:100.25", "200", 100.25),
+    ("20261208:500", "75", 75),
+    ("20261208:500", "5__00", None),
+    ("20260229:500", "100", None),
+    ("20261208:500 junk 20261209:10", None, None),
+    ("20261208:500,20", None, None),
+    ("20261208:500;20261209:NaN", None, None),
+    ("20261208:500.1.2", None, None),
+    ("", None, None),
+])
+def test_settlement_schedule_refresh(schedule, plain, expected):
+    ib = FakeIB(cash=500)
+    rows = [NS(account=ACCOUNT, currency="USD", tag="TotalCashValue", value="500"),
+            NS(account=ACCOUNT, currency="USD", tag="SettledCashByDate", value=schedule)]
+    if plain is not None:
+        rows.append(NS(account=ACCOUNT, currency="USD", tag="SettledCash", value=plain))
+    ib.accountValues = lambda: rows
+    assert service._settled_cash_for_currency(ib, currency="USD", account_ids=(ACCOUNT,)) == expected
+
+
+@pytest.mark.parametrize("suffix", ["-C", "-S", "-P"])
+def test_segment_schedule_cannot_authorize_buys(suffix):
+    ib = FakeIB()
+    ib.accountValues = lambda: [NS(account=ACCOUNT, currency="USD", tag="SettledCashByDate" + suffix,
+                                   value="20261208:500")]
+    assert service._settled_cash_for_currency(ib, currency="USD", account_ids=(ACCOUNT,)) is None
+
+
+def test_fresh_subscription_required_for_each_scheduled_buy(native):
+    ib = FakeIB(cash=500)
+    ib.accountValues = lambda: [
+        NS(account=ACCOUNT, currency="USD", tag="$LEDGER-CashBalance", value="500"),
+        NS(account=ACCOUNT, currency="USD", tag="SettledCashByDate", value="20261208:500,20261209:100"),
+    ]
+    received = []
+    ib.accountValueEvent.connect(received.append)
+    ib.reqAccountUpdates(ACCOUNT)
+    assert not received
+    native({"SOXL": 400.}, cash=500.).run(ib, prices={"SOXL": 25.})
+    assert [(o["side"], o["quantity"]) for o in ib.orders] == [("buy", 3)]
+
+
 @pytest.mark.parametrize("settled,expected", [(0., 0), (100., 3)])
 def test_dry_run_sale_does_not_supply_settled_cash(native, settled, expected):
     plan = native({"TQQQ": 0., "SOXL": 400.}, cash=500.)
@@ -456,8 +503,11 @@ def test_pinned_sdk_account_refresh_requires_updated_settlement_and_completion(m
     ib.RequestTimeout = .01
     ib.RaiseRequestErrors = False
     ib.wrapper.updateAccountValue('SettledCash', '500', 'USD', ACCOUNT)
+    requests = []
     def request(subscribe, account):
-        assert subscribe is True
+        requests.append((subscribe, account))
+        if not subscribe:
+            return
         assert account == ACCOUNT
         assert ib.RequestTimeout == .01
         assert ib.RaiseRequestErrors is True
@@ -471,6 +521,7 @@ def test_pinned_sdk_account_refresh_requires_updated_settlement_and_completion(m
         getLoop().call_soon(callbacks)
     monkeypatch.setattr(ib.client, 'reqAccountUpdates', request)
     result = service._settled_cash_for_currency(ib, currency='USD', account_ids=(ACCOUNT,))
+    assert requests == [(False, ACCOUNT), (True, ACCOUNT)]
     assert result == (100. if mode == 'complete' else None)
     assert ib.RequestTimeout == .01
     assert ib.RaiseRequestErrors is False

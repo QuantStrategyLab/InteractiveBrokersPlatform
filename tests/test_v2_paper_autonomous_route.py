@@ -23,6 +23,7 @@ NOW = datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc)
 class PaperIB(_FakeIB):
     def __init__(self):
         super().__init__()
+        self.client = Mock()
         self.observers = []
         self.accountValueEvent = SimpleNamespace(connect=self.observers.append, disconnect=self.observers.remove)
         self.cash = 50000
@@ -30,9 +31,9 @@ class PaperIB(_FakeIB):
     def reqAccountUpdates(self, account):
         self.update_cash(self.cash)
 
-    def update_cash(self, amount, **kwargs):
+    def update_cash(self, amount, tag="SettledCash", **kwargs):
         for callback in self.observers:
-            callback(SimpleNamespace(account=PAPER_ACCOUNT, currency="USD", tag="SettledCash", value=amount, **kwargs))
+            callback(SimpleNamespace(account=PAPER_ACCOUNT, currency="USD", tag=tag, value=amount, **kwargs))
 
     def reqPositions(self):
         assert self.RaiseRequestErrors and 0 < self.RequestTimeout <= 10
@@ -260,17 +261,22 @@ def test_refresh_failure_prevents_planning(setup, monkeypatch, failure):
     assert not ib.placed and not store.saved and claims.claim is None and not ib.observers
 
 
-@pytest.mark.parametrize("phase", ["refresh", "qualify", "expiry"])
+@pytest.mark.parametrize("phase", ["refresh", "qualify", "dated", "expiry"])
 def test_cash_drop_or_expiry_stops_claimed_order(setup, monkeypatch, phase):
     module, ib, store, claims = setup()
     if phase == "refresh":
         values = iter([50000, 1])
         ib.reqAccountUpdates = lambda _: ib.update_cash(next(values))
     else:
+        if phase == "dated":
+            ib.reqAccountUpdates = lambda _: ib.update_cash("20261201:50000", tag="SettledCashByDate")
+
         def qualify(contract):
             if phase == "qualify":
                 ib.update_cash(1)
                 ib.update_cash(50000)
+            elif phase == "dated":
+                ib.update_cash(1, tag="$LEDGER-CashBalance")
             else:
                 from interactive_brokers_platform.application import _execution_account_state as state
                 monkeypatch.setattr(state, "SETTLED_CASH_MAX_AGE_SECONDS", 0)

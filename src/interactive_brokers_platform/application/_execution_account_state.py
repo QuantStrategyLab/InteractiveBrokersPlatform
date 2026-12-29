@@ -8,6 +8,15 @@ from datetime import datetime, timezone
 from typing import Any
 
 import pandas as pd
+from interactive_brokers_platform.application._execution_settled_cash import (
+    _CASH_CAP_TAGS,
+    _SETTLED_TAGS,
+    _coerce_float,
+    _invalid_cash_update,
+    _matches_account,
+    _settled_amount,
+    _settled_cash_from_rows,
+)
 from interactive_brokers_platform.application.broker_reconciliation import (
     IBKRReconciliationReadError,
     load_read_only_open_trades,
@@ -174,12 +183,6 @@ def _normalize_account_ids(account_ids=None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(normalized))
 
 
-def _matches_account(account_id: str | None, selected_account_ids: tuple[str, ...]) -> bool:
-    if not selected_account_ids:
-        return True
-    return str(account_id or "").strip() in selected_account_ids
-
-
 def _resolve_order_account_id(account_ids=None) -> str | None:
     normalized = _normalize_account_ids(account_ids)
     if len(normalized) > 1:
@@ -197,13 +200,6 @@ MARKET_CURRENCY_CASH_TAG_PRIORITY = (
     "TotalCashBalance",
     "SettledCash",
 )
-
-
-def _coerce_float(value):
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _cash_value_for_currency(account_values, *, currency: str, account_ids=None) -> float | None:
@@ -254,11 +250,12 @@ class _SettledCashDeadlineIB:
     """Keep settlement restrictions through preparation and the final write."""
 
     def __init__(self, ib, *, refresh_started, account_id, currency,
-                 buying_power, reserved, quantity_step, minimum_order_notional):
+                 buying_power, reserved, quantity_step, minimum_order_notional, dated=False):
         self._ib = ib
         self._refresh_started = refresh_started
         self._account_id = account_id
         self._currency = currency.upper()
+        self._dated = dated
         self.remaining_buying_power = buying_power
         self._reserved = reserved
         self._quantity_step = quantity_step
@@ -275,24 +272,22 @@ class _SettledCashDeadlineIB:
         self._ib.accountValueEvent.disconnect(self._observe)
 
     def _observe(self, row):
+        tag = str(getattr(row, "tag", "")).strip().removeprefix("$LEDGER-")
         if (
             str(getattr(row, "account", "") or "").strip() != self._account_id
             or str(getattr(row, "currency", "") or "").strip().upper() != self._currency
-            or str(getattr(row, "tag", "") or "").strip() != "SettledCash"
         ):
             return
         # Copy the restriction now: SDK/cache objects can be replaced or mutated.
-        value = _coerce_float(getattr(row, "value", None))
+        if tag in _SETTLED_TAGS:
+            self._dated |= tag == "SettledCashByDate"
+            value = _settled_amount(tag, getattr(row, "value", None))
+        elif self._dated and tag in _CASH_CAP_TAGS:
+            value = _coerce_float(getattr(row, "value", None))
+        else:
+            return
         now = _facade_attr('datetime', datetime).now(timezone.utc)
-        invalid = value is None or not math.isfinite(value) or value <= 0
-        invalid = invalid or bool(getattr(row, "stale", False))
-        for field in ("as_of", "observed_at"):
-            stamp = getattr(row, field, None)
-            if stamp is not None and (
-                not isinstance(stamp, datetime) or stamp.tzinfo is None
-                or not 0 <= (now - stamp).total_seconds() <= SETTLED_CASH_MAX_AGE_SECONDS
-            ):
-                invalid = True
+        invalid = _invalid_cash_update(row, value, now=now, max_age=SETTLED_CASH_MAX_AGE_SECONDS)
         self._invalid = self._invalid or invalid
         if not invalid:
             # Increases never replenish this cycle's shared remaining budget.
@@ -366,11 +361,11 @@ class _SettledCashDeadlineIB:
         return self._ib.placeOrder(contract, order)
 
 
-def _settled_cash_for_currency(ib, *, currency, account_ids=None) -> float | None:
+def _settled_cash_for_currency(ib, *, currency, account_ids=None, sources=None) -> float | None:
     """Require settlement updates received during a completed, bounded refresh.
 
     accountValues() is only a cache. Its contents, and a refresh completion
-    without a matching SettledCash update, cannot establish spending authority.
+    without a matching settlement update, cannot establish spending authority.
     """
     selected = _normalize_account_ids(account_ids)
     event = getattr(ib, "accountValueEvent", None)
@@ -405,6 +400,8 @@ def _settled_cash_for_currency(ib, *, currency, account_ids=None) -> float | Non
             else SETTLED_CASH_REFRESH_TIMEOUT_SECONDS
         )
         ib.RaiseRequestErrors = True
+        # Connecting already subscribed. A repeated subscription can stay silent.
+        ib.client.reqAccountUpdates(False, selected[0])
         event.connect(observe)
         started = time.monotonic()
         # Pinned ib_insync blocks until accountDownloadEnd or raises on timeout.
@@ -413,38 +410,15 @@ def _settled_cash_for_currency(ib, *, currency, account_ids=None) -> float | Non
         if not 0 <= completed - started <= SETTLED_CASH_MAX_AGE_SECONDS:
             return None
         now = _facade_attr('datetime', datetime).now(timezone.utc)
-        amounts = {}
-        for row, received in rows:
-            if str(getattr(row, "currency", "")).strip().upper() != currency.upper():
-                continue
-            account = str(getattr(row, "account", "") or "").strip() or None
-            if not _matches_account(account, selected):
-                continue
-            if str(getattr(row, "tag", "")).strip() != "SettledCash":
-                continue
-            if account is None or (selected and account not in selected):
-                return None
-            if not 0 <= completed - received <= SETTLED_CASH_MAX_AGE_SECONDS:
-                return None
-            if getattr(row, "stale", False):
-                return None
-            for field in ("as_of", "observed_at"):
-                stamp = getattr(row, field, None)
-                if stamp is not None and (
-                    not isinstance(stamp, datetime) or stamp.tzinfo is None
-                    or not 0 <= (now - stamp).total_seconds() <= SETTLED_CASH_MAX_AGE_SECONDS
-                ):
-                    return None
-            value = _coerce_float(getattr(row, "value", None))
-            if value is None or not math.isfinite(value):
-                return None
-            if account in amounts and amounts[account] != value:
-                return None
-            amounts[account] = value
-        if not amounts or (selected and set(amounts) != set(selected)):
-            return None
-        total = sum(amounts.values())
-        return total if math.isfinite(total) else None
+        return _settled_cash_from_rows(
+            rows,
+            currency=currency,
+            selected=selected,
+            completed=completed,
+            now=now,
+            max_age=SETTLED_CASH_MAX_AGE_SECONDS,
+            sources=sources,
+        )
     except Exception:
         # Missing API, incomplete refresh and broker read errors stay unknown.
         return None

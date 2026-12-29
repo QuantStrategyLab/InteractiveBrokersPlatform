@@ -412,6 +412,21 @@ def _resolve_buy_block_reason(
     return None
 
 
+def _settled_cash_for_buy(
+    ib,
+    options: RebalanceExecutionOptions,
+    allocation_plan: _RebalanceAllocationPlan,
+) -> tuple[float | None, bool]:
+    sources = set()
+    observed = _settled_cash_for_currency(
+        ib,
+        currency=options.market_currency,
+        account_ids=allocation_plan.normalized_account_ids,
+        sources=sources,
+    )
+    return observed, "SettledCashByDate" in sources
+
+
 def _execute_buy_orders(
     ib,
     *,
@@ -446,11 +461,7 @@ def _execute_buy_orders(
             refresh_started = time.monotonic()
             # A previous order may take longer than the freshness bound.
             # Refresh each candidate without resetting the shared budget.
-            observed = _settled_cash_for_currency(
-                ib,
-                currency=options.market_currency,
-                account_ids=allocation_plan.normalized_account_ids,
-            )
+            observed, dated = _settled_cash_for_buy(ib, options, allocation_plan)
             investable_buying_power = min(
                 investable_buying_power,
                 _investable_buying_power(max(0.0, observed or 0.0), allocation_plan.reserved),
@@ -545,6 +556,7 @@ def _execute_buy_orders(
         if options.cash_only_execution:
             with _SettledCashDeadlineIB(
                 ib,
+                dated=dated,
                 refresh_started=refresh_started,
                 account_id=allocation_plan.order_account_id,
                 currency=options.market_currency,

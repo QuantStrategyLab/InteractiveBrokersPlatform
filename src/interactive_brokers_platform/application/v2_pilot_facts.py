@@ -17,7 +17,7 @@ from quant_platform_kit.risk.pilot_execution_limits import (
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
-from ._execution_account_state import _settled_cash_for_currency
+from ._execution_account_state import _CASH_CAP_TAGS, _SETTLED_TAGS, _settled_amount, _settled_cash_for_currency
 from .broker_reconciliation import _load_recent_executions, load_read_only_open_trades
 from .ibkr_flex_ledger import build_flex_ledger
 from .ibkr_flex_source import FlexReport
@@ -138,40 +138,45 @@ def _account_values(
     return values, consistent
 
 
-def _skip_currency(row, account, automatic, values, now):
-    if automatic and row.tag in ("NetLiquidationByCurrency", "CashBalance") and row.currency != "BASE":
+def _skip_currency(row, tag, account, automatic, values, now):
+    if row.currency == "BASE":
+        return True
+    if tag == "CashBalance" or automatic and tag == "NetLiquidationByCurrency":
         _require(row.account == account and not row.modelCode)
         _check_observation(row, now)
         value = _number(row.value)
         if row.currency == "USD":
-            _require(values.setdefault(row.tag, value) == value)
+            _require(values.setdefault(tag, value) == value)
         elif value:
+            _require(automatic)
             values["foreign"] = Decimal(1)
         return True
-    if row.tag not in _TAGS or row.currency == "BASE":
+    if tag not in _TAGS | _SETTLED_TAGS:
         return True
     if automatic and row.currency != "USD":
         _require(row.account == account and not row.modelCode)
-        if row.tag == "TotalCashValue" and _number(row.value):
+        if tag == "TotalCashValue" and _number(row.value):
             values["foreign"] = Decimal(1)
         return True
     return False
 
 
-def _merge(values, row, automatic) -> bool:
+def _merge(values, tag, value, automatic) -> bool:
     try:
-        amount = _number(row.value)
+        amount = _settled_amount(tag, value) if tag in _SETTLED_TAGS else _number(value)
+        if amount is None:
+            raise ValueError("PILOT_FACTS_INCOMPLETE")
     except (ArithmeticError, ValueError):
-        if row.tag not in _LOSS_TAGS:
+        if tag not in _LOSS_TAGS:
             raise
         # Either subscription can supply the valid value before the refresh ends.
         return True
-    if values.setdefault(row.tag, amount) == amount:
+    if values.setdefault(tag, amount) == amount:
         return True
-    _require(row.tag == "NetLiquidation" or automatic and row.tag in _LOSS_TAGS)
+    _require(tag == "NetLiquidation" or automatic and tag in _LOSS_TAGS)
     # Keep the largest observable loss for QPK even on a disputed refresh.
     # A disputed result is unknown: the equity of the same sample is settled later.
-    values[row.tag] = min(values[row.tag], amount) if row.tag == "NetLiquidation" else _MISSING
+    values[tag] = min(values[tag], amount) if tag == "NetLiquidation" else _MISSING
     return False
 
 
@@ -179,15 +184,22 @@ def _usd_values(rows, account, now, automatic):
     values = {}
     nav_consistent = True
     for row in rows:
-        if _skip_currency(row, account, automatic, values, now):
+        tag = row.tag.removeprefix("$LEDGER-")
+        if _skip_currency(row, tag, account, automatic, values, now):
             continue
         _require(row.account == account and row.currency == "USD" and not row.modelCode)
         _check_observation(row, now)
-        nav_consistent &= _merge(values, row, automatic)
+        nav_consistent &= _merge(values, tag, row.value, automatic)
+    if "SettledCashByDate" in values:
+        # The schedule can exceed the cash ledger by a fraction of a cent.
+        caps = _SETTLED_TAGS | _CASH_CAP_TAGS
+        values["SettledCash"] = min(values[tag] for tag in caps if tag in values)
+        del values["SettledCashByDate"]
     if "NetLiquidationByCurrency" in values:
         values["NetLiquidation"] = values.pop("NetLiquidationByCurrency")
-    if "CashBalance" in values:
-        values["TotalCashValue"] = values.pop("CashBalance")
+    balance = values.pop("CashBalance", None)
+    if automatic and balance is not None:
+        values["TotalCashValue"] = balance
     if not automatic:
         _require("TotalCashValue" in values and "SettledCash" in values and values["SettledCash"] >= 0)
     for tag in _TAGS:
