@@ -34,13 +34,13 @@ def test_dependency_pin_guard_rejects_internal_qsl_git_ref_drift(tmp_path, monke
     new_strategy_ref = "2" * 40
     (tmp_path / "requirements.txt").write_text(
         "quant-platform-kit @ git+https://github.com/QuantStrategyLab/QuantPlatformKit.git@" + qpk_ref + "\n"
-        "us-equity-strategies @ git+https://github.com/QuantStrategyLab/UsEquityStrategies.git@"
+        "quant-strategies @ git+https://github.com/QuantStrategyLab/QuantStrategies.git@"
         + old_strategy_ref
         + "\n",
         encoding="utf-8",
     )
     (tmp_path / "constraints.txt").write_text(
-        "us-equity-strategies @ git+https://github.com/QuantStrategyLab/UsEquityStrategies.git@"
+        "quant-strategies @ git+https://github.com/QuantStrategyLab/QuantStrategies.git@"
         + new_strategy_ref
         + "\n",
         encoding="utf-8",
@@ -52,7 +52,7 @@ def test_dependency_pin_guard_rejects_internal_qsl_git_ref_drift(tmp_path, monke
 
     assert module.main() == 1
     output = capsys.readouterr().out
-    assert "inconsistent QuantStrategyLab dependency pin for UsEquityStrategies" in output
+    assert "inconsistent QuantStrategyLab dependency pin for QuantStrategies" in output
 
 
 def test_dependency_pin_guard_prefers_explicit_qpk_pin(monkeypatch) -> None:

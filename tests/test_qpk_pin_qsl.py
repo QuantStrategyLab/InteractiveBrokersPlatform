@@ -35,7 +35,7 @@ class QslPinCheckTest(unittest.TestCase):
     def write_qsl(self, pin):
         (self.root / "qsl.toml").write_text(
             f'[qsl.requires]\nquant_platform_kit = "{pin}"\n'
-            f'us_equity_strategies = "{OLD}"\n'
+            f'quant_strategies = "{OLD}"\n'
         )
 
     def test_matching_pin_passes_and_preserves_historical_pin(self):
@@ -50,7 +50,7 @@ class QslPinCheckTest(unittest.TestCase):
         self.assertIn("qsl.toml", result.stdout)
         self.run_check("--fix")
         self.assertEqual(self.run_check().returncode, 0)
-        self.assertIn(f'us_equity_strategies = "{OLD}"', (self.root / "qsl.toml").read_text())
+        self.assertIn(f'quant_strategies = "{OLD}"', (self.root / "qsl.toml").read_text())
         self.assertIn(OLD, self.workflow.read_text())
 
     def test_malformed_qsl_fails_closed(self):

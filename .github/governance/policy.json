@@ -35,7 +35,6 @@
     "config/cloud_run_sync_secret_names.json",
     "config/cloud-run-scheduled-dispatch.yaml",
     "scripts/build_cloud_run_env_sync_plan.py",
-    "scripts/deploy_pilot_no_traffic.py",
     "scripts/deploy_notification_only.py"
   ]
 }

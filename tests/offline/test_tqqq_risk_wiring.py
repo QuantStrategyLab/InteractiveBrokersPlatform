@@ -20,10 +20,10 @@ from test_portfolio_settings_preview import request_fixture
 from quant_platform_kit.common.models import PortfolioSnapshot, Position
 from quant_platform_kit.common.runtime_target import build_runtime_target
 from quant_platform_kit.common.strategy_contracts import StrategyRuntimeAdapter
-from us_equity_strategies.research.auto_portfolio_account import digest
-from us_equity_strategies.research.auto_portfolio_preview import _hash
-from us_equity_strategies.research.portfolio_event_journal import PortfolioEventJournal
-from us_equity_strategies.research.portfolio_risk_events_preview import _portfolio_id
+from quant_strategies.research.auto_portfolio_account import digest
+from quant_strategies.research.auto_portfolio_preview import _hash
+from quant_strategies.research.portfolio_event_journal import PortfolioEventJournal
+from quant_strategies.research.portfolio_risk_events_preview import _portfolio_id
 
 from interactive_brokers_platform.application.account_facts import build_ibkr_account_facts
 from interactive_brokers_platform.application.tqqq_offline_risk import UES_REVISION, run_tqqq_offline_risk
@@ -152,7 +152,7 @@ def test_order_components_persist_and_preflight_through_original_consumers(tmp_p
 
 def attach_relative_comparison(args, request):
     from tests.offline.test_dynamic_relative_risk import inputs, policy
-    from us_equity_strategies.research.portfolio_intraday_state_io import HEADER
+    from quant_strategies.research.portfolio_intraday_state_io import HEADER
 
     _runtime, snapshot, packet, context, _binding, _proof = args
     source = inputs()
@@ -617,7 +617,7 @@ def test_replay_read_and_preflight_do_not_generate_candidates_or_write(tmp_path,
     assert saved["artifact_readback_verified"]
     def forbidden(*args, **kwargs):
         raise AssertionError("replay/reader must not regenerate or write")
-    monkeypatch.setattr("us_equity_strategies.research.auto_portfolio_preview.generate_joint_candidate", forbidden)
+    monkeypatch.setattr("quant_strategies.research.auto_portfolio_preview.generate_joint_candidate", forbidden)
     monkeypatch.setattr(PortfolioEventJournal, "append", forbidden)
     replay = call(tmp_path, args, event_id="allocation-1")
     assert replay["readback_verified"] and replay["draft_settings"] is None

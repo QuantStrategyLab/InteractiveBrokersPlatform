@@ -13,7 +13,7 @@ from quant_platform_kit.common.execution_translation import (
     translate_decision_to_target_mode,
 )
 from interactive_brokers_platform.strategy_registry import IBKR_PLATFORM, resolve_strategy_definition
-from us_equity_strategies.cash_only_equity import resolve_strategy_equity_for_targets
+from quant_strategies.cash_only_equity import resolve_strategy_equity_for_targets
 
 
 _EMERGENCY_FLAGS = frozenset({"emergency", "hard_defense"})

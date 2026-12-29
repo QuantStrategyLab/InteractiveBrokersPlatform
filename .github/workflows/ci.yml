@@ -90,7 +90,7 @@ jobs:
           set -euo pipefail
           uv run --no-sync python - <<'PY'
           from quant_platform_kit.common.port_adapters import CallableNotificationPort, CallablePortfolioPort
-          from us_equity_strategies import resolve_canonical_profile
+          from quant_strategies import resolve_canonical_profile
 
           assert CallableNotificationPort
           assert CallablePortfolioPort
@@ -169,7 +169,7 @@ jobs:
     env:
       IBKR_REQUIRE_TQQQ_OFFLINE: "1"
       IBKR_OFFLINE_UES_SOURCE: ${{ github.workspace }}/.offline-ues
-      UES_OFFLINE_SHA: 8f2f1717cdcfb6c7736037708a4a61c6da9d74ed
+      UES_OFFLINE_SHA: 67ff52e6886a3a08260499212c1c2b38aab3e6e8
       QPK_OFFLINE_SHA: 3ea9f47d67914c4e39143ed4348c7bc248b759ce
     steps:
       - name: Checkout
@@ -177,7 +177,7 @@ jobs:
       - name: Checkout frozen artificial contracts
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: QuantStrategyLab/UsEquityStrategies
+          repository: QuantStrategyLab/QuantStrategies
           ref: ${{ env.UES_OFFLINE_SHA }}
           path: .offline-ues
           persist-credentials: false
@@ -191,7 +191,7 @@ jobs:
           python -m pip install uv
           uv sync --frozen --extra test
           uv --no-config pip install --python .venv/bin/python --no-deps \
-            "us-equity-strategies @ git+https://github.com/QuantStrategyLab/UsEquityStrategies.git@${UES_OFFLINE_SHA}" \
+            "quant-strategies @ git+https://github.com/QuantStrategyLab/QuantStrategies.git@${UES_OFFLINE_SHA}" \
             "quant-platform-kit @ git+https://github.com/QuantStrategyLab/QuantPlatformKit.git@${QPK_OFFLINE_SHA}"
           uv --no-config pip install --python .venv/bin/python jsonschema
       - name: Verify exact isolated package revisions
@@ -199,7 +199,7 @@ jobs:
           .venv/bin/python - <<'PY'
           import json, os
           from importlib.metadata import distribution
-          for name, key in (("us-equity-strategies", "UES_OFFLINE_SHA"), ("quant-platform-kit", "QPK_OFFLINE_SHA")):
+          for name, key in (("quant-strategies", "UES_OFFLINE_SHA"), ("quant-platform-kit", "QPK_OFFLINE_SHA")):
               value = json.loads(distribution(name).read_text("direct_url.json"))
               assert value["vcs_info"]["commit_id"] == os.environ[key]
           PY

@@ -21,6 +21,6 @@ def test_invalid_rejected(raw):
 
 
 def test_live_soxl_manifest_has_window():
-    from us_equity_strategies.manifests import soxl_soxx_trend_income_manifest
+    from quant_strategies.manifests import soxl_soxx_trend_income_manifest
 
     assert required_trend_ma_window(dict(soxl_soxx_trend_income_manifest.default_config)) == 140

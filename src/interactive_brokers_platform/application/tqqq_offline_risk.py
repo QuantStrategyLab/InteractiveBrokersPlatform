@@ -18,7 +18,7 @@ import math
 from interactive_brokers_platform.application.account_facts import build_ibkr_account_facts
 
 PROFILE = "tqqq_growth_income"
-UES_REVISION = "8f2f1717cdcfb6c7736037708a4a61c6da9d74ed"
+UES_REVISION = "67ff52e6886a3a08260499212c1c2b38aab3e6e8"
 QPK_REVISION = "3ea9f47d67914c4e39143ed4348c7bc248b759ce"
 WEB_LEDGER_SETTLED_FIELD = "IBKR_WEB_API_PORTFOLIO_LEDGER.settledcash"
 
@@ -55,8 +55,8 @@ def _cash_policy_packet(runtime, snapshot, packet, evidence):
     RESERVE cannot be guessed to overlap it. Native balances and obligations
     remain untouched. Both settings modes consume this same frozen packet.
     """
-    from us_equity_strategies.research.auto_portfolio_account import adapt_ibkr_account_input, digest
-    from us_equity_strategies.research.funded_portfolio_preview import _amount, _bound, adapt_cash_evidence
+    from quant_strategies.research.auto_portfolio_account import adapt_ibkr_account_input, digest
+    from quant_strategies.research.funded_portfolio_preview import _amount, _bound, adapt_cash_evidence
 
     contract = packet["account_contract"]
     _require(contract.get("synthetic") is True and runtime.runtime_settings.dry_run_only is True
@@ -124,7 +124,7 @@ def _cash_policy_packet(runtime, snapshot, packet, evidence):
 
 def _research_dependencies():
     """Check the actual isolated distributions; no fallback to weaker contracts."""
-    for name, revision in (("us-equity-strategies", UES_REVISION), ("quant-platform-kit", QPK_REVISION)):
+    for name, revision in (("quant-strategies", UES_REVISION), ("quant-platform-kit", QPK_REVISION)):
         direct = json.loads(distribution(name).read_text("direct_url.json") or "{}")
         _require(direct.get("vcs_info", {}).get("commit_id") == revision,
             "TQQQ_ISOLATED_RESEARCH_REVISION_REQUIRED")
@@ -132,8 +132,8 @@ def _research_dependencies():
 
 def _web_ledger_settled_cash(evidence, contract, facts):
     """Validate one explicitly artificial Web API response, without broker I/O."""
-    from us_equity_strategies.research.auto_portfolio_account import digest, utc
-    from us_equity_strategies.research.funded_portfolio_preview import _amount, _bound
+    from quant_strategies.research.auto_portfolio_account import digest, utc
+    from quant_strategies.research.funded_portfolio_preview import _amount, _bound
 
     try:
         _bound(evidence, contract)
@@ -164,7 +164,7 @@ def _native_cash(snapshot, evidence, *, contract=None, facts=None):
     SettledCash is the frozen UES adapter's internal key. A mapped row retains
     its Web source field and full evidence, never claiming a TWS callback.
     """
-    from us_equity_strategies.research.funded_portfolio_preview import _amount
+    from quant_strategies.research.funded_portfolio_preview import _amount
 
     web_settled = None
     if "web_api_ledger" in evidence:
@@ -223,8 +223,8 @@ def build_tqqq_offline_account_facts(snapshot, *, account_contract, inventory_ev
     omitted field alone is never enough. This separate research projection uses
     the existing scoped/time-bound evidence contract and never publishes facts.
     """
-    from us_equity_strategies.research.auto_portfolio_account import digest
-    from us_equity_strategies.research.funded_portfolio_preview import _bound
+    from quant_strategies.research.auto_portfolio_account import digest
+    from quant_strategies.research.funded_portfolio_preview import _bound
 
     facts = build_ibkr_account_facts(snapshot)
     if inventory_evidence is None:
@@ -248,15 +248,15 @@ def build_tqqq_offline_account_facts(snapshot, *, account_contract, inventory_ev
 
 
 def _admit(runtime, snapshot, packet, context, inventory_evidence):
-    from us_equity_strategies.research.auto_portfolio_account import digest
-    from us_equity_strategies.research.auto_portfolio_preview import _hash
-    from us_equity_strategies.research.funded_portfolio_preview import (
+    from quant_strategies.research.auto_portfolio_account import digest
+    from quant_strategies.research.auto_portfolio_preview import _hash
+    from quant_strategies.research.funded_portfolio_preview import (
         _bound, _execution_rules, adapt_cash_evidence,
     )
-    from us_equity_strategies.research.auto_portfolio_account import adapt_ibkr_account_input
-    from us_equity_strategies.research.capital_adaptive_risk import preview_capital_adaptive_target
-    from us_equity_strategies.research.cvar_exposure_constraint import Action, DecisionBook
-    from us_equity_strategies.research.portfolio_risk_events_preview import BASES, LEVELS, _limits
+    from quant_strategies.research.auto_portfolio_account import adapt_ibkr_account_input
+    from quant_strategies.research.capital_adaptive_risk import preview_capital_adaptive_target
+    from quant_strategies.research.cvar_exposure_constraint import Action, DecisionBook
+    from quant_strategies.research.portfolio_risk_events_preview import BASES, LEVELS, _limits
 
     settings = runtime.runtime_settings
     target = settings.runtime_target
@@ -354,10 +354,10 @@ def _relative_comparison(context, packet, request, nav):
     import pandas as pd
 
     from quant_platform_kit.strategy_lifecycle.benchmark_catalog import StrategyBenchmarkBinding
-    from us_equity_strategies.research.auto_portfolio_account import digest, utc
-    from us_equity_strategies.research.funded_portfolio_preview import _bound
-    from us_equity_strategies.research.portfolio_intraday_state_io import HEADER
-    from us_equity_strategies.research.portfolio_risk_events_preview import _portfolio_id
+    from quant_strategies.research.auto_portfolio_account import digest, utc
+    from quant_strategies.research.funded_portfolio_preview import _bound
+    from quant_strategies.research.portfolio_intraday_state_io import HEADER
+    from quant_strategies.research.portfolio_risk_events_preview import _portfolio_id
     from interactive_brokers_platform.application.relative_risk_preview import preview_relative_risk
 
     try:
@@ -427,10 +427,10 @@ def run_tqqq_offline_risk(request, *, runtime, portfolio_snapshot, packet, event
     try:
         _require(action in {"initialize", "read", "persist", "preflight"}, "TQQQ_ACTION_UNSUPPORTED")
         _research_dependencies()
-        from us_equity_strategies.research.portfolio_intraday_state_io import (
+        from quant_strategies.research.portfolio_intraday_state_io import (
             initialize_portfolio_event_state, read_portfolio_event_state,
         )
-        from us_equity_strategies.research.portfolio_settings_draft_io import (
+        from quant_strategies.research.portfolio_settings_draft_io import (
             persist_portfolio_settings_draft, preflight_portfolio_settings_draft,
         )
 
@@ -438,8 +438,8 @@ def run_tqqq_offline_risk(request, *, runtime, portfolio_snapshot, packet, event
             # A historical read needs trusted identity and checkpoint integrity,
             # not current allocation inputs or permission to use the policy.
             from quant_platform_kit.common.strategy_risk_state import StrategyRiskStateIdentity
-            from us_equity_strategies.research.auto_portfolio_account import digest
-            from us_equity_strategies.research.portfolio_risk_events_preview import _portfolio_id
+            from quant_strategies.research.auto_portfolio_account import digest
+            from quant_strategies.research.portfolio_risk_events_preview import _portfolio_id
 
             settings = runtime.runtime_settings
             target = settings.runtime_target
@@ -467,7 +467,7 @@ def run_tqqq_offline_risk(request, *, runtime, portfolio_snapshot, packet, event
             return out
 
         if "web_api_ledger" in packet["cash_evidence"]:
-            from us_equity_strategies.research.funded_portfolio_preview import adapt_cash_evidence
+            from quant_strategies.research.funded_portfolio_preview import adapt_cash_evidence
 
             cash = _native_cash(portfolio_snapshot, packet["cash_evidence"],
                 contract=packet["account_contract"], facts=packet["facts"])
@@ -504,11 +504,11 @@ def run_tqqq_offline_risk(request, *, runtime, portfolio_snapshot, packet, event
             out["gaps"] = gaps
             return out
         if action == "preflight" and inventory_evidence is not None:
-            from us_equity_strategies.research.funded_portfolio_preview import _bound
+            from quant_strategies.research.funded_portfolio_preview import _bound
             _bound(inventory_evidence, dict(packet["account_contract"], cutoff_utc=consumption_cutoff_utc))
         from quant_platform_kit.common.strategy_risk_state import StrategyRiskStateIdentity
-        from us_equity_strategies.research.auto_portfolio_account import digest
-        from us_equity_strategies.research.portfolio_risk_events_preview import _portfolio_id
+        from quant_strategies.research.auto_portfolio_account import digest
+        from quant_strategies.research.portfolio_risk_events_preview import _portfolio_id
         expected = StrategyRiskStateIdentity("portfolio_risk_events", packet["account_contract"]["scope_ref"],
             _portfolio_id(packet), digest(event_context["policy"])).to_dict()
         _require(binding.get("identity") == expected, "TQQQ_JOURNAL_POLICY_OR_PORTFOLIO_MISMATCH")

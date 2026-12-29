@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from us_equity_strategies import (
+from quant_strategies import (
     get_platform_runtime_adapter,
     get_runtime_enabled_profiles,
     get_strategy_catalog,
 )
-from us_equity_strategies.runtime_adapters import describe_platform_runtime_requirements
+from quant_strategies.runtime_adapters import describe_platform_runtime_requirements
 
 from quant_platform_kit.common.strategies import (
     PlatformCapabilityMatrix,

@@ -18,7 +18,7 @@ def test_pyproject_declares_runtime_and_test_dependencies() -> None:
 
     assert "dependencies = [" in pyproject
     assert "quant-platform-kit @ git+https://github.com/QuantStrategyLab/" in pyproject
-    assert "us-equity-strategies @ git+https://github.com/QuantStrategyLab/" in pyproject
+    assert "quant-strategies @ git+https://github.com/QuantStrategyLab/" in pyproject
     assert "[project.optional-dependencies]" in pyproject
     assert "test = [" in pyproject
 
@@ -95,7 +95,7 @@ def test_ci_uses_declared_immutable_internal_dependency_revisions() -> None:
 
     assert set(revisions) == {
         "QuantPlatformKit",
-        "UsEquityStrategies",
+        "QuantStrategies",
     }
     qsl = tomllib.loads(Path("qsl.toml").read_text(encoding="utf-8"))
     assert qsl["qsl"]["requires"]["quant_platform_kit"] == revisions["QuantPlatformKit"]

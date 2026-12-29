@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 QPK_SRC = ROOT.parent / "QuantPlatformKit" / "src"
-UES_SRC = ROOT.parent / "UsEquityStrategies" / "src"
+UES_SRC = ROOT.parent / "QuantStrategies" / "src"
 
 
 def _prepend_local_src(candidate: Path) -> None:
@@ -40,7 +40,7 @@ from quant_platform_kit.common.cloud_run_env_sync import (  # noqa: E402
     target_field,
 )
 
-if has_catalog_marker(UES_SRC, "us_equity_strategies", "russell_top50_leader_rotation"):
+if has_catalog_marker(UES_SRC, "quant_strategies", "russell_top50_leader_rotation"):
     _prepend_local_src(UES_SRC)
 
 from interactive_brokers_platform.strategy_registry import (  # noqa: E402

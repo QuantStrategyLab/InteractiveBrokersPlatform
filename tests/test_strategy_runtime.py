@@ -8,7 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 QPK_SRC = ROOT.parent / "QuantPlatformKit" / "src"
-UES_SRC = ROOT.parent / "UsEquityStrategies" / "src"
+UES_SRC = ROOT.parent / "QuantStrategies" / "src"
 for candidate in (ROOT, QPK_SRC, UES_SRC):
     if candidate.exists() and str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))

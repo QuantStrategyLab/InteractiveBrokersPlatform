@@ -380,7 +380,7 @@ def fetch_portfolio_snapshot(
             position_market_values[symbol] = (
                 position_market_values.get(symbol, 0.0) + float(position.market_value)
             )
-        from us_equity_strategies.cash_only_equity import compute_strategy_total_equity
+        from quant_strategies.cash_only_equity import compute_strategy_total_equity
 
         total_equity = compute_strategy_total_equity(
             position_market_values,

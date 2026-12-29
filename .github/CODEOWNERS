@@ -20,9 +20,7 @@
 /src/interactive_brokers_platform/application/tqqq_offline_risk.py @Pigbibi
 /src/interactive_brokers_platform/runtime_execution_policy.py @Pigbibi
 /scripts/deploy_notification_only.py @Pigbibi
-/scripts/deploy_pilot_no_traffic.py @Pigbibi
 /scripts/execution_report_heartbeat.py @Pigbibi
 /scripts/ibkr_deployment_audit.py @Pigbibi
-/scripts/summarize_execution_ledger_cloud.py @Pigbibi
 /scripts/summarize_historical_execution_cloud.py @Pigbibi
 /scripts/verify_cloud_run_no_traffic_deploy.py @Pigbibi

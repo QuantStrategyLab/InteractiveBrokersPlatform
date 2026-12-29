@@ -19,7 +19,7 @@ except ModuleNotFoundError:
 
 
 SCHEMA = "ibkr.serving_image_identity_diagnostic.v1"
-PACKAGES = {"ues": "us-equity-strategies", "qpk": "quant-platform-kit", "plugin": "quant-strategy-plugins"}
+PACKAGES = {"ues": "quant-strategies", "qpk": "quant-platform-kit", "plugin": "quant-strategy-plugins"}
 _REASONS = frozenset({
     "target_disabled", "target_config_invalid", "target_config_unavailable", "target_config_valid",
     "arguments_invalid", "region_unavailable", "service_metadata_unavailable", "service_metadata_invalid",
@@ -37,7 +37,7 @@ _NAME = re.compile(r"[a-z][a-z0-9-]{0,62}")
 IMAGE_PROBE = '''
 import json, pathlib, re
 from importlib import metadata
-names = {"ues": "us-equity-strategies", "qpk": "quant-platform-kit", "plugin": "quant-strategy-plugins"}
+names = {"ues": "quant-strategies", "qpk": "quant-platform-kit", "plugin": "quant-strategy-plugins"}
 paths = sorted({str(p) for root in ("/app/.venv/lib/python", "/usr/local/lib/python")
                 for p in pathlib.Path(root.rsplit("/", 1)[0]).glob(root.rsplit("/", 1)[1] + "*/site-packages")})
 found = {alias: [] for alias in names}

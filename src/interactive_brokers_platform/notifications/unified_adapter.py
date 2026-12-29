@@ -455,7 +455,7 @@ def _notification_evidence(execution):
             and execution.get("no_op_reason") in (None, "", "no_signal", "proceed")
             and (flags == ("no_execute",) or (approved and flags == ("no_execute", "risk_gate:passed")))):
         from interactive_brokers_platform.notifications.telegram import build_translator
-        from us_equity_strategies.account_sizing import append_account_size_warning
+        from quant_strategies.account_sizing import append_account_size_warning
 
         # The pinned ETF strategy emits this exact signal for its successful
         # daily check. A bare no_execute flag is also used by protection paths.

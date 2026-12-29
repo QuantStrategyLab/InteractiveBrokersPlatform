@@ -9,7 +9,7 @@ def test_offline_module_import_does_not_load_research_or_require_its_overlay():
     code = """
 import sys
 from interactive_brokers_platform.application.tqqq_offline_risk import run_tqqq_offline_risk
-assert not any(k.startswith('us_equity_strategies.research') for k in sys.modules)
+assert not any(k.startswith('quant_strategies.research') for k in sys.modules)
 out=run_tqqq_offline_risk(None,runtime=None,portfolio_snapshot=None,packet=None,
     event_context=None,journal=None,binding=None,action='read')
 assert out['new_risk_prohibited'] and out['draft_settings'] is None
