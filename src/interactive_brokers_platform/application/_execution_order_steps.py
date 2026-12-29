@@ -446,10 +446,12 @@ def _execute_buy_orders(
             refresh_started = time.monotonic()
             # A previous order may take longer than the freshness bound.
             # Refresh each candidate without resetting the shared budget.
+            sources = set()
             observed = _settled_cash_for_currency(
                 ib,
                 currency=options.market_currency,
                 account_ids=allocation_plan.normalized_account_ids,
+                sources=sources,
             )
             investable_buying_power = min(
                 investable_buying_power,
@@ -545,6 +547,7 @@ def _execute_buy_orders(
         if options.cash_only_execution:
             with _SettledCashDeadlineIB(
                 ib,
+                dated="SettledCashByDate" in sources,
                 refresh_started=refresh_started,
                 account_id=allocation_plan.order_account_id,
                 currency=options.market_currency,

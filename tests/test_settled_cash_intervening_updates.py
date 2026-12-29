@@ -40,6 +40,8 @@ def test_real_sdk_new_settlement_callback_before_place_order(native, monkeypatch
     seen = []
     monkeypatch.setattr(ib, 'reqAllOpenOrders', lambda: [])
     def refresh(subscribe, account):
+        if not subscribe:
+            return
         def callbacks():
             ib.wrapper.updateAccountValue('CashBalance', '500', 'USD', account)
             ib.wrapper.updateAccountValue('SettledCash', '500', 'USD', account)
@@ -109,6 +111,24 @@ def emit_settlement(ib, value, **fields):
     return row
 
 
+@pytest.mark.parametrize("tag", ["TotalCashValue", "$LEDGER-CashBalance"])
+def test_dated_refresh_keeps_lower_cash_cap_during_qualification(native, tag):
+    ib = FakeIB(cash=500)
+    ib.accountValues = lambda: [
+        NS(account=ACCOUNT, currency="USD", tag=tag, value="500"),
+        NS(account=ACCOUNT, currency="USD", tag="SettledCashByDate", value="20261208:500.0042"),
+    ]
+
+    def prepare(contract):
+        emit_settlement(ib, "50", tag=tag)
+        emit_settlement(ib, "20261208:500.0042", tag="SettledCashByDate")
+        return [contract]
+
+    ib.qualifyContracts = prepare
+    native({"SOXL": 400.}, cash=500.).run(ib, prices={"SOXL": 25.})
+    assert [o["quantity"] for o in ib.orders] == [1]
+
+
 def test_resized_buy_binds_exact_journal_quantity_and_summary(native):
     plan = native({'SOXL': 400.}, cash=500.)
     ib = FakeIB(cash=500., settled=500.)
@@ -131,7 +151,7 @@ def test_resized_buy_binds_exact_journal_quantity_and_summary(native):
     assert len(ib.accountValueEvent) == 0
 
 
-@pytest.mark.parametrize('value', ['0', '-1', 'unknown', 'nan', 'inf'])
+@pytest.mark.parametrize('value', ['0', '-1', 'unknown', 'nan', 'inf', '5__00'])
 def test_intervening_invalid_event_does_not_use_positive_cache(native, value):
     plan = native({'SOXL': 400.}, cash=500.)
     ib = FakeIB(cash=500., settled=500.)
@@ -178,8 +198,12 @@ def test_qualification_update_keeps_shared_budget_and_reserve(native, latest):
                for a in plan.session().read_state()['attempts'].values())
 
 
-@pytest.mark.parametrize('latest', ['0', '-1', 'unknown', 'nan', '100'])
-def test_post_reservation_update_blocks_final_write_and_retains_unknown(native, monkeypatch, latest):
+@pytest.mark.parametrize('tag,latest', [
+    *(('SettledCash', value) for value in ('0', '-1', 'unknown', 'nan', '100')),
+    ('SettledCashByDate', '20261208:500;20261209:100'),
+    ('SettledCashByDate', '20261208:500;invalid'),
+])
+def test_post_reservation_update_blocks_final_write_and_retains_unknown(native, monkeypatch, tag, latest):
     from quant_platform_kit.common.execution_state import AccountSubmissionSession
     from quant_platform_kit.common.models import OrderIntent
 
@@ -188,7 +212,7 @@ def test_post_reservation_update_blocks_final_write_and_retains_unknown(native, 
     reserve = AccountSubmissionSession.reserve
     def reserve_then_update(session, order, **kwargs):
         grant = reserve(session, order, **kwargs)
-        emit_settlement(ib, latest)
+        emit_settlement(ib, latest, tag=tag)
         return grant
     monkeypatch.setattr(AccountSubmissionSession, 'reserve', reserve_then_update)
     with pytest.raises(RuntimeError, match='settled_cash_changed'):

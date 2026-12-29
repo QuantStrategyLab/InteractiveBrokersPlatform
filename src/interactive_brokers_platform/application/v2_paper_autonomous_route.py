@@ -100,8 +100,8 @@ def _account_usd(rows, account, tag):
     return value
 
 
-def _settled_cash(ib, account):
-    cash = _settled_cash_for_currency(ib, currency="USD", account_ids=(account,))
+def _settled_cash(ib, account, sources=None):
+    cash = _settled_cash_for_currency(ib, currency="USD", account_ids=(account,), sources=sources)
     if cash is None or cash < 0:
         raise ValueError("settled_cash_unverified")
     return cash
@@ -182,10 +182,12 @@ class _AutonomousOrders:
         if order.side == "sell":
             return _PaperOrderDelegate(client, self.account, wait_seconds=0).submit_order(order)
         started = monotonic()
-        cash = min(self.remaining, _settled_cash(self.ib, self.account))
+        sources = set()
+        cash = min(self.remaining, _settled_cash(self.ib, self.account, sources))
         fee = estimate_ibkr_commission_usd(int(order.quantity), order.limit_price, pricing_plan=self.pricing)
         with _SettledCashDeadlineIB(
             client, refresh_started=started, account_id=self.account, currency="USD",
+            dated="SettledCashByDate" in sources,
             buying_power=cash - fee, reserved=fee, quantity_step=1, minimum_order_notional=0,
         ) as guarded:
             # The immutable claim covers this exact intent. Never silently resize it.

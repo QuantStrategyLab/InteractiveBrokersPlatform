@@ -112,6 +112,8 @@ def _runtime(monkeypatch, *, roll=False, confirmations=None, missing=None):
 @pytest.mark.parametrize("roll", [True, False])
 def test_observe_cannot_write_and_projects_once(monkeypatch, roll):
     runtime, p, stream = _runtime(monkeypatch, roll=roll)
+    if not roll:
+        p.ib.paper_ledger()
     for name in ("ib", "broker", "read_identity", "placeOrder", "guard", "writer_identity", "lease_state",
                  "acquire_claim", "reserve", "compare_and_set", "recover", "session", "save", "paper_permit"):
         assert not hasattr(runtime, name)

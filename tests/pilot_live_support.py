@@ -116,13 +116,13 @@ def age_after_reservation(monkeypatch, pilot, seconds):
 
 class TradingIB(FakeIB):
     RequestTimeout = 3
-    client = SimpleNamespace(clientId=1)
     now = NOW
     skew = 0
     qualified = 0
 
     def __init__(self, account):
         super().__init__()
+        self.client.clientId = 1
         self.accounts = [account]
         for row in self.values.values():
             row.account = account
