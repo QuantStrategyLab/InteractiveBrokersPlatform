@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -246,15 +245,6 @@ def test_probe_code_is_stdlib_metadata_only_and_does_not_import_business_package
     assert "metadata.distributions" in code
     assert "/app/.venv/lib/python" in code
     assert not any(x in code for x in ["import main", "import us_equity", "import quant_platform", "import quant_strategy", "socket", "requests", "subprocess"])
-
-
-def test_workflow_manual_main_preflight_before_auth_without_business_channels():
-    text=Path('.github/workflows/serving-image-identity-diagnose.yml').read_text()
-    assert "workflow_dispatch:" in text and "github.ref == 'refs/heads/main'" in text
-    assert "schedule:" not in text
-    assert text.index('-m scripts.diagnose_serving_image_identity --preflight') < text.index('google-github-actions/auth')
-    assert "SYNC_TOKEN" not in text and "TELEGRAM" not in text and "upload-artifact" not in text
-    assert all(t in text for t in ['primary-live','additional-1','additional-2','additional-3'])
 
 
 def test_inert_import_and_invalid_argv_do_not_run_cloud_or_docker(monkeypatch,capsys):

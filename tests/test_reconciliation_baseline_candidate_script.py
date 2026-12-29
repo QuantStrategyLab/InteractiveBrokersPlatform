@@ -488,3 +488,16 @@ def test_builder_authenticates_multiple_independent_archives_without_order_depen
     assert builder.main(["--now", "2026-08-30T08:01:00Z", *reversed_args]) == 0
     assert json.loads(capsys.readouterr().out) == result
     assert len(result["candidate"]["source_evidence_sha256"]) == 2
+
+
+def test_shared_source_fixture_does_not_infer_expectation_from_tampered_record():
+    from dataclasses import asdict
+    from tests.test_reconciliation_recovery_verify_only import _evidence
+
+    evidence = _evidence(observed_at=datetime(2026, 8, 31, 1, 0, tzinfo=timezone.utc))
+    sources = _sources_for_evidences([evidence])
+    original_designation = asdict(sources["expectations"][0])
+    sources["source_receipt_records"][0]["scheduler_job_sha256"] = "0" * 64
+    assert asdict(sources["expectations"][0]) == original_designation
+    with pytest.raises(ValueError, match="provenance does not match"):
+        evaluate_receipts([{"evidence": evidence.to_dict()}], now=evidence.observed_at, **sources)

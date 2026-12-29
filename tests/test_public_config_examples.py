@@ -17,12 +17,3 @@ def test_env_example_uses_portable_execution_report_gcs_uri():
     assert parsed.scheme == "gs"
     assert parsed.netloc == "your-bucket"
     assert parsed.path not in {"", "/"}
-
-
-def test_runtime_rollout_uses_portable_repository_path():
-    rollout = (REPOSITORY_ROOT / "docs" / "ibkr-runtime-rollout.md").read_text(
-        encoding="utf-8"
-    )
-
-    assert "/Users/" not in rollout
-    assert "cd /path/to/InteractiveBrokersPlatform" in rollout

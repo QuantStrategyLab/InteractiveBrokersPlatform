@@ -1,7 +1,6 @@
 """Synthetic configuration/metadata only; real cloud I/O is forbidden."""
 import copy
 import json
-from pathlib import Path
 import subprocess
 
 import pytest
@@ -242,26 +241,6 @@ def test_metadata_command_is_bounded_and_only_describes(monkeypatch):
     diagnostic._read('services', 'synthetic', 'project', 'region')
     assert calls[0][0] == ['gcloud', 'run', 'services', 'describe', 'synthetic', '--project', 'project', '--region', 'region', '--format=json']
     assert calls[0][1]['capture_output'] is True and calls[0][1]['timeout'] == 30
-
-
-def test_workflow_mode_is_default_off_and_excludes_broker_job():
-    root = Path(__file__).resolve().parents[1]
-    caller = (root / '.github/workflows/collect-reconciliation-evidence.yml').read_text()
-    protected = (root / '.github/workflows/collect-reconciliation-evidence-protected.yml').read_text()
-    assert 'default: false' in caller.split('inspect_flex_runtime_binding_only:', 1)[1].split('inspect_execution_ledger:', 1)[0]
-    collect_guard = protected.split('  collect:\n', 1)[1].split('\n', 1)[0]
-    for condition in ('!inputs.inspect_flex_runtime_binding_only', '!inputs.inspect_recovery_receipt_only',
-                      "inputs.publish_initial_run_id == ''", "inputs.verify_initial_source_run_id == ''",
-                      "inputs.verify_initial_current_run_id == ''"):
-        assert condition in collect_guard
-    assert 'inspect_recovery_receipt_only:' in caller
-    assert '--trusted-current-preflight' in protected
-    job = protected.split('  flex-runtime-binding:', 1)[1].split('  collect:', 1)[0]
-    assert 'inputs.inspect_flex_runtime_binding_only' in job and 'github.run_attempt == 1' in job
-    assert 'GCP_WORKLOAD_IDENTITY_PROVIDER' in job and 'GCP_WORKLOAD_IDENTITY_SERVICE_ACCOUNT' in job
-    assert 'diagnose_ibkr_flex_runtime_binding --preflight' in job
-    for unsafe in ('IBKR_FLEX_TOKEN', 'IBKR_FLEX_QUERY_ID', 'storage ', 'scheduler ', 'curl ', 'upload-artifact'):
-        assert unsafe not in job
 
 
 def test_existing_receipt_compares_loaded_account_without_assuming_current_secret(materials):

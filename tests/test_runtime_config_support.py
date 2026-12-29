@@ -55,8 +55,6 @@ MINIMAL_GROUP_JSON = (
     '{"groups":{"paper":{"ib_gateway_instance_name":"ib-gateway",'
     '"ib_gateway_mode":"paper","ib_client_id":1}}}'
 )
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "print_strategy_profile_status.py"
-SWITCH_PLAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "print_strategy_switch_env_plan.py"
 SYNC_PLAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "build_cloud_run_env_sync_plan.py"
 SAMPLE_STRATEGY_PROFILE = "global_etf_rotation"
 EXPECTED_IBKR_ENABLED_PROFILES = frozenset(
@@ -836,133 +834,6 @@ def test_platform_profile_status_matrix_matches_current_ibkr_rollout():
         assert profile not in by_profile
 
 
-def test_print_strategy_profile_status_json_matches_registry():
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT_PATH), "--json"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    rows = json.loads(result.stdout)
-    assert [
-        {
-            key: row[key]
-            for key in (
-                "canonical_profile",
-                "display_name",
-                "display_name_zh",
-                "domain",
-                "eligible",
-                "enabled",
-                "platform",
-            )
-            if key in row
-        }
-        for row in rows
-    ] == get_platform_profile_status_matrix()
-    by_profile = {row["canonical_profile"]: row for row in rows}
-    assert by_profile["global_etf_rotation"]["profile_group"] == "snapshot_backed"
-    assert by_profile["global_etf_rotation"]["input_mode"] == "feature_snapshot"
-    assert by_profile["global_etf_rotation"]["requires_snapshot_artifacts"] is True
-    assert by_profile["global_etf_rotation"]["requires_snapshot_manifest_path"] is True
-    assert by_profile["global_etf_rotation"]["requires_strategy_config_path"] is False
-    assert "nasdaq_sp500_smart_dca" in by_profile
-    assert "ibit_smart_dca" in by_profile
-    for profile in ("us_equity_combo", "us_equity_combo_core", "us_equity_combo_leveraged"):
-        assert profile not in by_profile
-    assert "tech_communication_pullback_enhancement" not in by_profile
-    assert by_profile["russell_top50_leader_rotation"]["profile_group"] == "snapshot_backed"
-    assert by_profile["russell_top50_leader_rotation"]["display_name_zh"] == "罗素Top50领涨"
-    assert by_profile["russell_top50_leader_rotation"]["input_mode"] == "feature_snapshot"
-    assert by_profile["russell_top50_leader_rotation"]["requires_snapshot_artifacts"] is True
-    assert by_profile["russell_top50_leader_rotation"]["requires_strategy_config_path"] is False
-
-
-def test_print_strategy_profile_status_table_contains_expected_headers():
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT_PATH)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    assert "canonical_profile" in result.stdout
-    assert "display_name" in result.stdout
-    assert "display_name_zh" in result.stdout
-    assert "profile_group" in result.stdout
-    assert "input_mode" in result.stdout
-    assert "requires_snapshot_artifacts" in result.stdout
-    assert "global_etf_rotation" in result.stdout
-    assert "Russell Top50 Leader Rotation" in result.stdout
-    assert "罗素Top50领涨" in result.stdout
-    assert "Tech/Communication Pullback Enhancement" not in result.stdout
-    assert "TQQQ Growth Income" in result.stdout
-
-
-def test_print_strategy_switch_env_plan_for_tqqq_growth_income():
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile", "tqqq_growth_income", "--json"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    plan = json.loads(result.stdout)
-    assert plan["platform"] == "ibkr"
-    assert plan["canonical_profile"] == "tqqq_growth_income"
-    assert plan["eligible"] is True
-    assert plan["enabled"] is True
-    assert plan["runtime_target"]["platform_id"] == "ibkr"
-    assert plan["runtime_target"]["strategy_profile"] == "tqqq_growth_income"
-    assert plan["runtime_target"]["service_name"] == "interactive-brokers-quant-service"
-    assert plan["runtime_target"]["execution_mode"] == "live"
-    assert plan["profile_group"] == "direct_runtime_inputs"
-    assert plan["input_mode"] == "benchmark_history+portfolio_snapshot"
-    assert plan["requires_snapshot_artifacts"] is False
-    assert plan["requires_strategy_config_path"] is False
-    assert json.loads(plan["set_env"]["RUNTIME_TARGET_JSON"])["strategy_profile"] == "tqqq_growth_income"
-    assert "ACCOUNT_GROUP" in plan["keep_env"]
-    assert "IBKR_MIN_RESERVED_CASH_USD" in plan["optional_env"]
-    assert "IBKR_RESERVED_CASH_RATIO" in plan["optional_env"]
-    assert "IBKR_SAFE_HAVEN_CASH_SUBSTITUTE_THRESHOLD_USD" in plan["optional_env"]
-    assert "INCOME_LAYER_ENABLED" in plan["optional_env"]
-    assert "INCOME_LAYER_START_USD" in plan["optional_env"]
-    assert "INCOME_LAYER_MAX_RATIO" in plan["optional_env"]
-    assert "DCA_MODE" in plan["optional_env"]
-    assert "DCA_BASE_INVESTMENT_USD" in plan["optional_env"]
-    assert "IBKR_FEATURE_SNAPSHOT_FALLBACK_MODE" in plan["optional_env"]
-    assert "IBKR_FEATURE_SNAPSHOT_FALLBACK_CACHE_DIR" in plan["optional_env"]
-    assert "IBKR_FEATURE_SNAPSHOT_MAX_STALE_DAYS" in plan["optional_env"]
-    assert "IBKR_MARKET_SIGNAL_HANDOFF_INDEX_URI" in plan["optional_env"]
-    assert "IBKR_MARKET_SIGNAL_HANDOFF_MANIFEST_URI" in plan["optional_env"]
-    assert "IBKR_MARKET_SIGNAL_CONSUMPTION_AUDIT_URI" in plan["optional_env"]
-    assert "IBKR_MARKET_SIGNAL_CACHE_DIR" in plan["optional_env"]
-    assert "IBKR_MARKET_SIGNAL_REQUIRED" in plan["optional_env"]
-    assert "IBKR_MARKET_SIGNAL_FALLBACK_MODE" in plan["optional_env"]
-    assert "IBKR_MARKET_SIGNAL_MAX_STALE_DAYS" in plan["optional_env"]
-    assert "CASH_ONLY_EXECUTION" in plan["optional_env"]
-    assert "IBKR_MARKET" in plan["optional_env"]
-    assert "IBKR_MARKET_CALENDAR" in plan["optional_env"]
-    assert "IBKR_MARKET_CURRENCY" in plan["optional_env"]
-    assert "IBKR_MARKET_DATA_SYMBOL_SUFFIX" in plan["optional_env"]
-    assert "IBKR_MARKET_EXCHANGE" in plan["optional_env"]
-    assert "IBKR_MARKET_TIMEZONE" in plan["optional_env"]
-    assert "IBKR_FEATURE_SNAPSHOT_PATH" in plan["remove_if_present"]
-
-
-def test_print_strategy_switch_env_plan_rejects_leveraged_combo_shadow():
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile", "us_equity_combo_leveraged", "--json"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode == 1
-    assert "Unsupported STRATEGY_PROFILE='us_equity_combo_leveraged'" in result.stderr
-
-
 def test_build_cloud_run_env_sync_plan_supports_per_service_targets():
     payload = {
         "defaults": {
@@ -1722,58 +1593,6 @@ def test_build_cloud_run_env_sync_plan_skips_snapshot_requirements_for_disabled_
     assert "IBKR_FEATURE_SNAPSHOT_PATH" in target["remove_env_vars"]
     assert "IBKR_FEATURE_SNAPSHOT_MANIFEST_PATH" in target["remove_env_vars"]
     assert "gs://stale-paper/snapshot.csv" not in result.stdout
-
-
-def test_print_strategy_switch_env_plan_rejects_removed_research_profile():
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile", "mega_cap_leader_rotation_dynamic_top20", "--json"],
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode != 0
-    assert "Unsupported STRATEGY_PROFILE" in result.stderr
-
-
-def test_print_strategy_switch_env_plan_for_mega_cap_top50_balanced_profile():
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile", "russell_top50_leader_rotation", "--json"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    plan = json.loads(result.stdout)
-    assert plan["canonical_profile"] == "russell_top50_leader_rotation"
-    assert plan["profile_group"] == "snapshot_backed"
-    assert plan["input_mode"] == "feature_snapshot"
-    assert plan["requires_snapshot_artifacts"] is True
-    assert plan["requires_strategy_config_path"] is False
-    assert plan["set_env"]["IBKR_FEATURE_SNAPSHOT_PATH"] == "<required>"
-    assert plan["set_env"]["IBKR_FEATURE_SNAPSHOT_MANIFEST_PATH"] == "<required>"
-    assert plan["hints"]["feature_snapshot_filename"] == "russell_top50_leader_rotation_feature_snapshot_latest.csv"
-
-
-def test_print_strategy_switch_env_plan_for_feature_snapshot_profile():
-    result = subprocess.run(
-        [sys.executable, str(SWITCH_PLAN_SCRIPT_PATH), "--profile", "russell_top50_leader_rotation", "--json"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    plan = json.loads(result.stdout)
-    assert plan["canonical_profile"] == "russell_top50_leader_rotation"
-    assert plan["profile_group"] == "snapshot_backed"
-    assert plan["input_mode"] == "feature_snapshot"
-    assert plan["requires_snapshot_artifacts"] is True
-    assert plan["requires_strategy_config_path"] is False
-    assert plan["set_env"]["IBKR_FEATURE_SNAPSHOT_PATH"] == "<required>"
-    assert plan["set_env"]["IBKR_FEATURE_SNAPSHOT_MANIFEST_PATH"] == "<required>"
-    assert "IBKR_STRATEGY_CONFIG_PATH" not in plan["set_env"]
-    assert "IBKR_STRATEGY_CONFIG_PATH" in plan["remove_if_present"]
-
-
 
 
 def test_load_platform_runtime_settings_reads_feature_snapshot_path(monkeypatch):
