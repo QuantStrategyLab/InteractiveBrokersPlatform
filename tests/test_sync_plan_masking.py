@@ -101,3 +101,40 @@ def test_cloud_masks_run_before_authentication_and_plan_output():
     assert text.index('python scripts/mask_sync_identifiers.py') < text.index('- name: Authenticate to Google Cloud')
     block = _step('Resolve admissible Cloud Run targets')
     assert block.index('mask_identifiers(plan)') < block.index('json.dump(plan, handle)')
+
+
+def _lifecycle_step(name):
+    section = (ROOT / '.github/workflows/runtime-target-lifecycle.yml').read_text().split(f'      - name: {name}\n', 1)[1]
+    body = section.split('\n      - ', 1)[0].split('        run: |\n', 1)[1]
+    return '\n'.join(line[10:] for line in body.splitlines())
+
+
+def _inventory(*profiles):
+    return json.dumps({'targets': [{
+        'service': f'fake-live-u0000000{index}-service', 'include_reconciliation': True,
+        'runtime_target': {'strategy_profile': profile, 'execution_mode': 'live',
+                           'service_name': f'fake-live-u0000000{index}-service',
+                           'account_scope': f'live-u0000000{index}'}}
+        for index, profile in enumerate(profiles, 1)]})
+
+
+def test_lifecycle_takes_the_service_from_the_private_inventory_and_masks_it(tmp_path):
+    output = tmp_path / 'output'
+    env = {**os.environ, 'GITHUB_OUTPUT': str(output), 'TARGET_PROFILE': 'second',
+           'CLOUD_RUN_SERVICE_TARGETS_JSON': _inventory('first', 'second')}
+    script = _lifecycle_step('Resolve the private service name')
+    result = subprocess.run(['bash', '-c', script], cwd=ROOT, env=env, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert output.read_text() == 'service=fake-live-u00000002-service\n'
+    assert all(line.startswith('::add-mask::') for line in result.stdout.splitlines())
+    assert {'fake-live-u00000002-service', 'live-u00000001', 'u00000001', 'u00000002'} <= set(_masks(result.stdout))
+
+    result = subprocess.run(['bash', '-c', script], cwd=ROOT, env={**env, 'TARGET_PROFILE': 'missing'},
+                            text=True, capture_output=True)
+    assert result.returncode != 0
+
+
+def test_lifecycle_workflow_contains_no_private_service_name():
+    import re
+    text = (ROOT / '.github/workflows/runtime-target-lifecycle.yml').read_text()
+    assert not re.search(r'(?i)(?<![0-9a-z])u\d{5,}', text)
