@@ -1,6 +1,8 @@
 """Send the end-of-day balances of a collected Flex statement to the console."""
 
 import json
+import re
+import sys
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -19,6 +21,8 @@ def _refusal(error: HTTPError) -> str:
         reason = None
     if error.code == 409 and reason == "account_facts_stale_write":
         return "newer_stored"
+    if isinstance(reason, str) and re.fullmatch(r"[a-z_]{1,64}", reason):
+        print(f"console refused account facts: {reason}", file=sys.stderr)
     return "sync_rejected" if 300 <= error.code < 500 else "sync_unknown"
 
 
