@@ -82,6 +82,16 @@ def test_independent_queries_and_overnight_execution_time(monkeypatch):
     assert client.calls[2][1] == dict(t=SECRETS[TOKEN], q=SECRETS[CONFIRMATIONS], fd="20261207", td="20261208", v="3")
 
 
+@pytest.mark.parametrize("first,start", [("20261206", "20261206"), ("20261225", "20261224")])
+def test_a_statement_of_a_weekday_holiday_is_read_again_up_to_the_last_session(monkeypatch, first, start):
+    holiday = report(end="20261225").content.replace(b"20261206", first.encode())
+    session = report(end="20261224").content
+    client = _session(monkeypatch, holiday, session)
+    assert flex_readers(ACCOUNT, SECRETS)[0]().content == session
+    asked = [params for endpoint, params in client.calls if endpoint == "SendRequest"]
+    assert "td" not in asked[0] and (asked[1]["fd"], asked[1]["td"]) == (start, "20261224")
+
+
 @pytest.mark.parametrize("old,new", [
     ('type="TC"', 'type="AF"'), ('status="Final"', 'status="Final" complete="false"'),
     ('Final', 'Pending'), ('Final', 'Partial'), ('Final', 'Success'),
