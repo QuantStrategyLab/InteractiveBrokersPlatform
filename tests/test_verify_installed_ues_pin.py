@@ -11,22 +11,22 @@ import pytest
 
 PIN = "a" * 40
 OTHER = "b" * 40
-REPOSITORY = "https://github.com/QuantStrategyLab/UsEquityStrategies.git"
+REPOSITORY = "https://github.com/QuantStrategyLab/QuantStrategies.git"
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def build_guard(tmp_path, *, project=PIN, lock=PIN, installed=PIN, metadata=True,
                 stamp=None, malformed=False):
     (tmp_path / "pyproject.toml").write_text(
-        f'[project]\ndependencies = ["us-equity-strategies @ git+{REPOSITORY}@{project}"]\n'
+        f'[project]\ndependencies = ["quant-strategies @ git+{REPOSITORY}@{project}"]\n'
     )
     (tmp_path / "uv.lock").write_text(
-        '[[package]]\nname = "us-equity-strategies"\n'
+        '[[package]]\nname = "quant-strategies"\n'
         f'source = {{ git = "{REPOSITORY}?rev={project}#{lock}" }}\n'
     )
-    dist = tmp_path / "us_equity_strategies-0.0.0.dist-info"
+    dist = tmp_path / "quant_strategies-0.0.0.dist-info"
     dist.mkdir()
-    (dist / "METADATA").write_text("Name: us-equity-strategies\nVersion: 0.0.0\n")
+    (dist / "METADATA").write_text("Name: quant-strategies\nVersion: 0.0.0\n")
     if metadata:
         (dist / "direct_url.json").write_text("{bad-private-value" if malformed else json.dumps({
             "url": REPOSITORY, "vcs_info": {"vcs": "git", "commit_id": installed},

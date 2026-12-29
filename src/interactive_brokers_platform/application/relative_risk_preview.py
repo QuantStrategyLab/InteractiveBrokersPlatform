@@ -240,7 +240,7 @@ def _dynamic_drawdown_rule(strategy_loss, benchmark_loss, policy, binding, conte
         if reference_ceiling is not None:
             account_ceiling = min(account_ceiling, reference_ceiling)
     try:
-        from us_equity_strategies.research.capital_adaptive_risk import (
+        from quant_strategies.research.capital_adaptive_risk import (
             CapitalProtectionCurve, capital_protection_factor,
         )
     except ImportError:

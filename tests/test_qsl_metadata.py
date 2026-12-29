@@ -15,4 +15,4 @@ def test_qsl_metadata_has_runtime_platform_fields() -> None:
     assert qsl["compat"]["bundle"] == "2026.09.1"
     requires = qsl["requires"]
     assert "quant_platform_kit" in requires
-    assert "us_equity_strategies" in requires
+    assert "quant_strategies" in requires

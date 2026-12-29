@@ -53,7 +53,7 @@ def test_broader_dispatch_rejected_before_cloud(key, value):
 @pytest.fixture
 def original(monkeypatch):
     target = {"strategy_profile": "tqqq_growth_income", "execution_mode": "live", "dry_run_only": False,
-              "strategy_release": {"strategy_revision": release.PACKAGES["us_equity_strategies-0.7.60"]},
+              "strategy_release": {"strategy_revision": release.PACKAGES["quant_strategies-0.7.60"]},
               "live_continuity": {"opaque_fixture": "retain-without-reset"}}
     fingerprint = {key: value for key, value in target.items() if key != "live_continuity"}
     monkeypatch.setattr(release, "TARGET_HASH", release.sha(json.dumps(fingerprint, sort_keys=True, separators=(",", ":"))))
@@ -611,7 +611,7 @@ def test_source_still_requires_frozen_overlay_and_all_pins_without_copy(tmp_path
     source = tmp_path / "source"
     source.mkdir()
     (source / "safe.py").write_bytes(b"fixture\n")
-    lock = ('[[package]]\nname = "us-equity-strategies"\nsource = { git = "https://example.invalid/repo#' + release.PACKAGES["us_equity_strategies-0.7.60"] + '" }\n').encode()
+    lock = ('[[package]]\nname = "quant-strategies"\nsource = { git = "https://example.invalid/repo#' + release.PACKAGES["quant_strategies-0.7.60"] + '" }\n').encode()
     (source / "uv.lock").write_bytes(lock)
     monkeypatch.setattr(release, "SOURCE_FILES", {"safe.py": release.sha(b"fixture\n")})
     monkeypatch.setattr(release, "SOURCE_LOCK_HASH", release.sha(lock))
@@ -636,7 +636,7 @@ def test_reuse_only_release_never_builds_or_pushes_and_denial_never_writes(monke
     monkeypatch.setattr(release, "REVISION_HASH", release.sha("fixture-serving"))
     monkeypatch.setattr(release, "QUALIFIED_BASELINE", release._digest(release.nonnotification(original)))
     monkeypatch.setattr(release, "verify_source", lambda *a: None)
-    monkeypatch.setattr(release, "revision_from_lockfile", lambda *a: release.PACKAGES["us_equity_strategies-0.7.60"])
+    monkeypatch.setattr(release, "revision_from_lockfile", lambda *a: release.PACKAGES["quant_strategies-0.7.60"])
     commands, gets, puts, closed = [], [], [], []
 
     def command(args, **kwargs):
@@ -929,7 +929,7 @@ def test_combined_release_verifies_before_build_and_keeps_original_routes(monkey
     monkeypatch.setattr(release, "REVISION_HASH", release.sha("fixture-serving"))
     monkeypatch.setattr(release, "QUALIFIED_BASELINE", release._digest(release.nonnotification(original)))
     monkeypatch.setattr(release, "verify_source", lambda *a, **kw: None)
-    monkeypatch.setattr(release, "revision_from_lockfile", lambda *_: release.PACKAGES["us_equity_strategies-0.7.60"])
+    monkeypatch.setattr(release, "revision_from_lockfile", lambda *_: release.PACKAGES["quant_strategies-0.7.60"])
     if failure == "risk-binding":
         monkeypatch.setattr(release, "check", lambda *a, **kw: True)
     gets, puts, builds, closes = [], [], [], []
@@ -1003,7 +1003,7 @@ def test_combined_source_is_full_sha_tree_twenty_hashes_and_original_lock(tmp_pa
     contents = {f"module_{index}.py": f"# fixture{index}\n".encode() for index in range(20)}
     for relative, content in contents.items():
         (source / relative).write_bytes(content)
-    lock = ('[[package]]\nname = "us-equity-strategies"\nsource = { git = "https://example.invalid/repo#' + release.PACKAGES["us_equity_strategies-0.7.60"] + '" }\n').encode()
+    lock = ('[[package]]\nname = "quant-strategies"\nsource = { git = "https://example.invalid/repo#' + release.PACKAGES["quant_strategies-0.7.60"] + '" }\n').encode()
     (source / "uv.lock").write_bytes(lock)
     monkeypatch.setattr(release, "COMBINED_SOURCE", "c" * 40)
     monkeypatch.setattr(release, "COMBINED_TREE", "b" * 40 if failure != "unfrozen" else "")

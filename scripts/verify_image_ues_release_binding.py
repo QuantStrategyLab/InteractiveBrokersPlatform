@@ -12,7 +12,7 @@ therefore silently stop trading. This check runs after ``docker build`` and befo
 Sources of the installed revision (all given must agree):
   --image    built image; reads /app/UES_REVISION or the UES direct_url.json
              inside the container (``--network none``, no environment)
-  --lockfile uv.lock; reads the pinned us-equity-strategies git commit
+  --lockfile uv.lock; reads the pinned quant-strategies git commit
   --installed-revision  explicit value (tests)
 
 Expected revisions come from each planned target's RUNTIME_TARGET_JSON
@@ -35,13 +35,13 @@ from pathlib import Path
 from typing import Any
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-UES_DIST = "us-equity-strategies"
+UES_DIST = "quant-strategies"
 _IMAGE_PROBE = (
     "import json,pathlib\n"
     "from importlib import metadata as m\n"
     "p=pathlib.Path('/app/UES_REVISION')\n"
     "s=p.read_text().strip() if p.exists() else ''\n"
-    "d=json.loads(m.distribution('us-equity-strategies').read_text('direct_url.json') or '{}')\n"
+    "d=json.loads(m.distribution('quant-strategies').read_text('direct_url.json') or '{}')\n"
     "print('UES_STAMP='+s)\n"
     "print('UES_DIRECT_URL='+str((d.get('vcs_info') or {}).get('commit_id') or ''))\n"
 )
@@ -54,7 +54,7 @@ class GuardError(RuntimeError):
 def revision_from_lockfile(path: Path) -> str:
     text = path.read_text(encoding="utf-8")
     for block in text.split("[[package]]"):
-        if re.search(r'^name = "us-equity-strategies"\s*$', block, re.MULTILINE):
+        if re.search(r'^name = "quant-strategies"\s*$', block, re.MULTILINE):
             match = re.search(r'^source = \{ git = "[^"]*#([0-9a-f]{40})"', block, re.MULTILINE)
             if match:
                 return match.group(1)

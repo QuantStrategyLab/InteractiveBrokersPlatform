@@ -20,8 +20,8 @@ is allowed. AI review is advisory.
 
 ## Architecture and repository layout
 
-QuantPlatformKit supplies shared contracts. UsEquityStrategies owns strategy
-logic. UsEquitySnapshotPipelines produces research and shadow records.
+QuantPlatformKit supplies shared contracts. QuantStrategies owns strategy
+logic. QuantResearch produces research and shadow records.
 QuantRuntimeSettings supplies settings and the console. IBKRGatewayManager
 manages the Gateway.
 

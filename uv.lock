@@ -20,7 +20,7 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=5e192caa78730241d132d5f81eaef65c187825c2" }]
+overrides = [{ name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=115da9ff6f3d95fd7eca890408119ed0a3ad9b03" }]
 
 [[package]]
 name = "beautifulsoup4"
@@ -757,8 +757,8 @@ dependencies = [
     { name = "pandas-market-calendars" },
     { name = "pytz" },
     { name = "quant-platform-kit" },
+    { name = "quant-strategies" },
     { name = "requests" },
-    { name = "us-equity-strategies" },
     { name = "yfinance" },
 ]
 
@@ -784,10 +784,10 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'test'" },
     { name = "pytest-cov", marker = "extra == 'test'" },
     { name = "pytz" },
-    { name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=5e192caa78730241d132d5f81eaef65c187825c2" },
+    { name = "quant-platform-kit", git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=115da9ff6f3d95fd7eca890408119ed0a3ad9b03" },
+    { name = "quant-strategies", git = "https://github.com/QuantStrategyLab/QuantStrategies.git?rev=67ff52e6886a3a08260499212c1c2b38aab3e6e8" },
     { name = "requests" },
     { name = "ruff", marker = "extra == 'test'" },
-    { name = "us-equity-strategies", git = "https://github.com/QuantStrategyLab/UsEquityStrategies.git?rev=d17464cfba070d7a10ad5f449fb1768a3bc30032" },
     { name = "yfinance" },
 ]
 provides-extras = ["test"]
@@ -1323,7 +1323,17 @@ wheels = [
 [[package]]
 name = "quant-platform-kit"
 version = "1.0.0"
-source = { git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=5e192caa78730241d132d5f81eaef65c187825c2#5e192caa78730241d132d5f81eaef65c187825c2" }
+source = { git = "https://github.com/QuantStrategyLab/QuantPlatformKit.git?rev=115da9ff6f3d95fd7eca890408119ed0a3ad9b03#115da9ff6f3d95fd7eca890408119ed0a3ad9b03" }
+
+[[package]]
+name = "quant-strategies"
+version = "0.7.60"
+source = { git = "https://github.com/QuantStrategyLab/QuantStrategies.git?rev=67ff52e6886a3a08260499212c1c2b38aab3e6e8#67ff52e6886a3a08260499212c1c2b38aab3e6e8" }
+dependencies = [
+    { name = "pandas" },
+    { name = "pytz" },
+    { name = "quant-platform-kit" },
+]
 
 [[package]]
 name = "requests"
@@ -1512,16 +1522,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63", size = 458972, upload-time = "2026-09-15T19:29:36.253Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
-]
-
-[[package]]
-name = "us-equity-strategies"
-version = "0.7.60"
-source = { git = "https://github.com/QuantStrategyLab/UsEquityStrategies.git?rev=d17464cfba070d7a10ad5f449fb1768a3bc30032#d17464cfba070d7a10ad5f449fb1768a3bc30032" }
-dependencies = [
-    { name = "pandas" },
-    { name = "pytz" },
-    { name = "quant-platform-kit" },
 ]
 
 [[package]]

@@ -81,7 +81,7 @@ NOTIFICATION_STORE_HASHES = {
 NOTIFICATION_SERVING_IMAGE = REPOSITORY + "@sha256:c99569018e551cb44631c97d0af59f0eb1035a45a4cba688529093be5718134b"
 PACKAGES = {
     "quant_platform_kit-1.0.0": "bd8d06e50f88927eb525c2c585752435ab24492a",
-    "us_equity_strategies-0.7.60": "4a3943883cd6b5bbfe32a559e56a91b40a81b7ce",
+    "quant_strategies-0.7.60": "4a3943883cd6b5bbfe32a559e56a91b40a81b7ce",
     "hk_equity_strategies-0.4.7": "709e5e1cde7841aed538d94eb26b552b46cb7806",
 }
 SOURCE_FILES = {
@@ -265,7 +265,7 @@ def verify_source(source: Path, *, combined: bool = False) -> None:
         path = source / relative
         require(path.is_file() and not path.is_symlink() and sha(path.read_bytes()) == expected, "source_file_mismatch")
     require(sha((source / "uv.lock").read_bytes()) == SOURCE_LOCK_HASH, "source_lock_changed")
-    require(revision_from_lockfile(source / "uv.lock") == PACKAGES["us_equity_strategies-0.7.60"], "source_ues_pin_changed")
+    require(revision_from_lockfile(source / "uv.lock") == PACKAGES["quant_strategies-0.7.60"], "source_ues_pin_changed")
 
 
 
@@ -305,7 +305,7 @@ def verify_built_image(source: Path, tag: str) -> dict[str, str]:
             require(direct.get("vcs_info", {}).get("commit_id") == expected, "installed_package_commit_changed")
             require("\nVersion: " + dist.rsplit("-", 1)[1] + "\n" in "\n" + metadata_text, "installed_package_version_changed")
             installed[dist] = expected
-        require(revision_from_lockfile(source / "uv.lock") == PACKAGES["us_equity_strategies-0.7.60"], "source_ues_pin_changed")
+        require(revision_from_lockfile(source / "uv.lock") == PACKAGES["quant_strategies-0.7.60"], "source_ues_pin_changed")
         return installed
     finally:
         run(["docker", "rm", container])
@@ -667,7 +667,7 @@ def release(source: Path, report: dict) -> None:
         registry_cost_guard()
         binding = new_report()
         binding["evidence_scope"] = "frozen_source_pins_and_current_original_target"
-        require(not check({"image": PACKAGES["us_equity_strategies-0.7.60"], "lockfile": revision_from_lockfile(source / "uv.lock")}, [(ALIAS, target)], report=binding), "original_release_risk_binding_mismatch")
+        require(not check({"image": PACKAGES["quant_strategies-0.7.60"], "lockfile": revision_from_lockfile(source / "uv.lock")}, [(ALIAS, target)], report=binding), "original_release_risk_binding_mismatch")
         report.update({"target": ALIAS, "source": source_commit, "original_target_fingerprint": TARGET_HASH,
                        "original_nonnotification_sha256": baseline, "release_risk_binding": binding})
         if combined:

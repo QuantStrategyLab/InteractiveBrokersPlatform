@@ -47,7 +47,7 @@ from quant_platform_kit.common.runtime_inputs import (
 )
 from quant_platform_kit.risk.contracts import RuntimeRiskLimits, SmallAccountRiskHoldPolicy
 from interactive_brokers_platform.runtime_config_support import PlatformRuntimeSettings, load_russell_regime_configuration
-from us_equity_strategies.signals import resolve_external_market_signal_inputs
+from quant_strategies.signals import resolve_external_market_signal_inputs
 from interactive_brokers_platform.strategy_loader import (
     load_strategy_definition,
     load_strategy_entrypoint_for_profile,
@@ -93,7 +93,7 @@ def _installed_ues_revision() -> str | None:
     """Read the VCS revision of the installed UES distribution."""
     candidates: list[str] = []
     try:
-        distribution = importlib_metadata.distribution("us-equity-strategies")
+        distribution = importlib_metadata.distribution("quant-strategies")
         raw_direct_url = distribution.read_text("direct_url.json")
         if raw_direct_url:
             candidates.append(raw_direct_url)

@@ -725,7 +725,7 @@ def test_healthy_empty_account_cycle_only_enters_daily_digest(routing):
                                     {"outcome_unknown": True}, {"risk_gate": "REJECT"}])
 def test_etf_daily_check_routes_to_digest_unless_independent_fault(routing, monkeypatch, locale, fault):
     from interactive_brokers_platform.notifications.telegram import build_translator
-    from us_equity_strategies.account_sizing import append_account_size_warning
+    from quant_strategies.account_sizing import append_account_size_warning
 
     monkeypatch.setenv("QSL_ROUTINE_NOTIFICATION_MODE", "daily_digest")
     execution = {"strategy_profile": "global_etf_rotation", "execution_status": "no_action",

@@ -17,21 +17,21 @@ SHA = re.compile(r"[0-9a-f]{40}")
 def verify(root: Path) -> str:
     configuration = tomllib.loads((root / "pyproject.toml").read_text())
     requirements = [value for value in configuration["project"]["dependencies"]
-                    if value.startswith("us-equity-strategies @ git+")]
+                    if value.startswith("quant-strategies @ git+")]
     if len(requirements) != 1:
         raise ValueError
     url, expected = requirements[0].split(" @ git+", 1)[1].rsplit("@", 1)
     if SHA.fullmatch(expected) is None:
         raise ValueError
     lock = tomllib.loads((root / "uv.lock").read_text())
-    packages = [p for p in lock["package"] if p["name"] == "us-equity-strategies"]
+    packages = [p for p in lock["package"] if p["name"] == "quant-strategies"]
     if len(packages) != 1:
         raise ValueError
     source = urlsplit(packages[0]["source"]["git"])
     if (source.fragment != expected or parse_qs(source.query) != {"rev": [expected]}
             or source._replace(query="", fragment="").geturl() != url):
         raise ValueError
-    direct = json.loads(metadata.distribution("us-equity-strategies").read_text("direct_url.json") or "null")
+    direct = json.loads(metadata.distribution("quant-strategies").read_text("direct_url.json") or "null")
     if (direct["url"] != url or direct["vcs_info"]["vcs"] != "git"
             or direct["vcs_info"]["commit_id"] != expected):
         raise ValueError

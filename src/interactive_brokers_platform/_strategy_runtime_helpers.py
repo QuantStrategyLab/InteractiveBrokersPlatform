@@ -241,7 +241,7 @@ def _as_bool(value: Any, *, default: bool = False) -> bool:
 
 def _option_overlay_recipe_live_allowed(recipe: str) -> bool:
     try:
-        from us_equity_strategies.option_overlay import OPTION_OVERLAY_RESEARCH_CANDIDATES
+        from quant_strategies.option_overlay import OPTION_OVERLAY_RESEARCH_CANDIDATES
     except Exception:
         return False
     candidate = OPTION_OVERLAY_RESEARCH_CANDIDATES.get(str(recipe or "").strip())
@@ -299,7 +299,7 @@ def _project_portfolio_snapshot(
         return portfolio_snapshot
     if not hasattr(portfolio_snapshot, "positions"):
         return portfolio_snapshot
-    from us_equity_strategies.cash_only_equity import (
+    from quant_strategies.cash_only_equity import (
         normalize_account_state_from_snapshot,
     )
     from quant_platform_kit.common.runtime_inputs import (
@@ -332,7 +332,7 @@ def _enrich_portfolio_metadata(
 ) -> dict[str, Any]:
     if portfolio_snapshot is None:
         return metadata
-    from us_equity_strategies.cash_only_equity import resolve_raw_cash_from_snapshot
+    from quant_strategies.cash_only_equity import resolve_raw_cash_from_snapshot
 
     enriched = dict(metadata)
     enriched["cash_only_execution"] = bool(cash_only_execution)

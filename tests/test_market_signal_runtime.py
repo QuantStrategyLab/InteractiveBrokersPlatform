@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from us_equity_strategies.signals import runtime_market_signal_inputs as runtime_signal_inputs
+from quant_strategies.signals import runtime_market_signal_inputs as runtime_signal_inputs
 
 
 def _resolve(*args, **kwargs):

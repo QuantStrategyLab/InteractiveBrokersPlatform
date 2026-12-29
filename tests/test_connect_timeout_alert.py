@@ -15,7 +15,7 @@ for _candidate in (ROOT, SRC):
 QPK_SRC = ROOT.parent / "QuantPlatformKit" / "src"
 if str(QPK_SRC) not in sys.path:
     sys.path.insert(0, str(QPK_SRC))
-UES_SRC = ROOT.parent / "UsEquityStrategies" / "src"
+UES_SRC = ROOT.parent / "QuantStrategies" / "src"
 if str(UES_SRC) not in sys.path:
     sys.path.insert(0, str(UES_SRC))
 

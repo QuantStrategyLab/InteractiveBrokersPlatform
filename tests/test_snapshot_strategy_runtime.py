@@ -297,7 +297,7 @@ def test_global_etf_snapshot_filters_only_platform_cash_reserve():
 
 
 def test_global_etf_snapshot_uses_filtered_execution_reserve_without_changing_weights():
-    from us_equity_strategies.strategies.global_etf_rotation import compute_signals_from_feature_snapshot
+    from quant_strategies.strategies.global_etf_rotation import compute_signals_from_feature_snapshot
 
     rows = [
         dict(as_of="2026-03-31", symbol="AAA", role="ranking_pool_etf", close=100,
