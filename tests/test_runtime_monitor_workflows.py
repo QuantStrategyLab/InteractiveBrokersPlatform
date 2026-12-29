@@ -26,7 +26,8 @@ def test_execution_report_heartbeat_is_started_by_the_timer_only() -> None:
     assert "CLOUD_SCHEDULER_MAIN_TIME:" in workflow
     assert "astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78" in workflow
     assert "uv sync --frozen --no-dev" in workflow
-    assert "uv run --no-sync python scripts/execution_report_heartbeat.py" in workflow
+    # The trading timers of the old services are paused. They only read balances and owe no execution receipt.
+    assert "scripts/execution_report_heartbeat.py" not in workflow
     assert "python -m pip install" not in workflow
 
 
@@ -116,7 +117,6 @@ def test_manual_quiet_control_preserves_existing_alert_and_report_steps() -> Non
     assert 'default: "true"' in alert_block
     runtime = (ROOT / ".github/workflows/execution-report-heartbeat-protected.yml").read_text()
     assert "RUNTIME_HEARTBEAT_FAIL_WORKFLOW_ON_ALERT: ${{ inputs.fail_workflow_on_alert || vars.RUNTIME_HEARTBEAT_FAIL_WORKFLOW_ON_ALERT || 'true' }}" in runtime
-    assert "uv run --no-sync python scripts/execution_report_heartbeat.py" in runtime
     assert "Publish read-only runtime execution evidence" in runtime
 
 
