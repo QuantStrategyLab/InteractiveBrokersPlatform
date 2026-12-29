@@ -11,5 +11,4 @@
 - [Digest candidates](digest-candidates-producer.md) describes projection and writer ownership.
 - [Notification routing](unified-daily-notification.md) distinguishes routine reports from urgent alerts.
 - [Notification marker checks](notification-marker-check.md) explains isolated verification modes.
-- [Offline governance ADR](adr/offline-governance-contracts.md) records the limits of local evidence.
 - [Synthetic account group](examples/ibkr-account-groups.paper.json) illustrates the paper configuration format.
