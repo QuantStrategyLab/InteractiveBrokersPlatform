@@ -63,7 +63,7 @@ def test_lifecycle_observes_the_exact_existing_service_binding() -> None:
     assert 'observe-gcp: "true"' in publish
     assert "gcp-project: ${{ env.GCP_PROJECT_ID }}" in publish
     assert "cloud-run-region: ${{ env.CLOUD_RUN_REGION }}" in publish
-    assert "cloud-run-service: ${{ matrix.target.service }}" in publish
+    assert "cloud-run-service: ${{ steps.service.outputs.service }}" in publish
     assert "scheduler-location: ${{ env.RUNTIME_HEARTBEAT_SCHEDULER_LOCATION }}" in publish
 
 
