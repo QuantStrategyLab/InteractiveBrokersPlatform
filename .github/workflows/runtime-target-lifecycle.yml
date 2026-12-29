@@ -76,6 +76,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
+      - name: Setup uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+
+      - name: Install dependencies
+        run: |
+          set -euo pipefail
+          uv sync --frozen --no-dev
+
       - name: Resolve the private service name
         id: service
         env:
@@ -86,25 +94,24 @@ jobs:
           # Service names are private; these logs are public.
           env -i PATH="$PATH" CLOUD_RUN_SERVICE_TARGETS_JSON="$CLOUD_RUN_SERVICE_TARGETS_JSON" \
             python3 scripts/mask_sync_identifiers.py
-          python3 - <<'PY'
+          uv run --no-sync python - <<'PY'
           import os
-          from scripts.summarize_historical_execution_cloud import resolve_private_service
+          from quant_platform_kit.common.runtime_heartbeat_policy import load_runtime_targets
 
-          service = resolve_private_service(
-              os.environ["CLOUD_RUN_SERVICE_TARGETS_JSON"], os.environ["TARGET_PROFILE"]
-          )
+          # The daily heartbeat reads the same inventory with the same loader.
+          name = "CLOUD_RUN_SERVICE_TARGETS_JSON"
+          targets = load_runtime_targets({name: os.environ[name]}, include_disabled=True)
+          services = {
+              str(target.get("service") or "") for target in targets
+              if target.get("strategy_profile") == os.environ["TARGET_PROFILE"]
+          } - {""}
+          if len(services) != 1:
+              raise SystemExit(f"expected one service, found {len(services)} in {len(targets)} targets")
+          service = services.pop()
           print(f"::add-mask::{service}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write(f"service={service}\n")
           PY
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
-
-      - name: Install dependencies
-        run: |
-          set -euo pipefail
-          uv sync --frozen --no-dev
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
