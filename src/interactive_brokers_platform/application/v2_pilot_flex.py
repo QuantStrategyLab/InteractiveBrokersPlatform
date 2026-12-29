@@ -146,7 +146,7 @@ def _holiday_span(report: flex.FlexReport) -> tuple[str, str] | None:
     return the same period up to the last session. The next report then brings what the holiday booked."""
     statement, = flex._xml_root(report.content, endpoint="GetStatement").iter("FlexStatement")
     first, last = (_date(statement.attrib[k]) for k in ("fromDate", "toDate"))
-    session = mcal.get_calendar("NYSE").valid_days(last - timedelta(days=10), last)[-1].date()
+    session = [day.date() for day in mcal.get_calendar("NYSE").valid_days(last - timedelta(days=10), last)][-1]
     return None if session == last else (min(first, session).isoformat(), session.isoformat())
 
 
