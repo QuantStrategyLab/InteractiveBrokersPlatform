@@ -48,6 +48,13 @@ def test_balances_cash_and_holdings_of_the_statement_day():
     assert facts["broker_reported_positions_complete"] is True
 
 
+def test_amounts_keep_at_most_the_eight_decimals_that_the_console_stores():
+    content = xml(cash='endingCash="66.123456789" endingSettledCash="60"').replace(b'endingValue="100.00"', b'endingValue="100.000000004"')
+    facts = build_flex_account_facts(ledger(content), **CONFIG)
+    assert facts["broker_reported_balances"][0]["net_assets"] == "100.00000000"
+    assert facts["cash"][0]["cash_balance"] == "66.12345679"
+
+
 def test_no_holdings_is_an_empty_list_and_unknown_holdings_are_left_out():
     assert build_flex_account_facts(ledger(xml()), **CONFIG)["broker_reported_positions"] == []
     for content in (xml(section=False), xml(row(day="20260129")), xml(row() + row())):
@@ -88,6 +95,7 @@ def test_the_daily_run_reports_the_balances(monkeypatch, capsys, error, status, 
     for module in (cli, sender):
         monkeypatch.setattr(module, "build_opener", lambda *_args: console)
     assert cli.main() == code
-    output = capsys.readouterr().out
+    output, errors = capsys.readouterr()
+    assert ("refused account facts: account_facts_identity_mismatch" in errors) == (status == "sync_rejected")
     assert json.loads(output)["account_facts"] == {"primary": status}
     assert len(console.facts) == 1 and "66.7" not in output and ACCOUNT not in output
