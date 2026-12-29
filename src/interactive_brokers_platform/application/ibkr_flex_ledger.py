@@ -33,6 +33,7 @@ from interactive_brokers_platform.application.ibkr_flex_source import (
 from interactive_brokers_platform.application.ibkr_flex_executions import _day, _local_time, _number_shape, project_flex_executions
 from interactive_brokers_platform.application.ibkr_period_return import NAV_CHANGE_COMPONENT_FIELDS
 from interactive_brokers_platform.application.ibkr_external_flow import project_flex_external_flows
+from interactive_brokers_platform.application.ibkr_flex_account_facts import project_flex_stock_positions
 
 
 SCHEMA_VERSION = "ibkr_flex_ledger.v1"
@@ -430,8 +431,7 @@ def build_flex_ledger(
         "to": _iso_date(statement.get("toDate")),
         "period": (statement.get("period") or "").strip() or None,
     }
-    range_from = period["from"]
-    range_to = period["to"]
+    range_from, range_to = period["from"], period["to"]
     period_valid = range_from is not None and range_to is not None and range_from <= range_to
 
     ending_valuation = None
@@ -641,6 +641,7 @@ def build_flex_ledger(
         "nav_source_diagnostic": _nav_source_diagnostic(statement),
         "cash_report_source_diagnostic": _cash_report_source_diagnostic(statement),
         "period_cash_facts": build_flex_period_cash_facts(statement, source_ref=report.content_sha256, period=period),
+        "stock_positions": project_flex_stock_positions(statement, day=period["to"]),
         "account_ids": [account_id],
         "currency": declared_currency,
         "account_base_currency": base_currency,
@@ -650,8 +651,7 @@ def build_flex_ledger(
         "external_flows": external_flows,
         "external_flow_facts": flow_facts,
         "net_external_flow": net_external_flow,
-        "fee_lines": fee_lines,
-        "fee_total": fee_total,
+        "fee_lines": fee_lines, "fee_total": fee_total,
         "fx_rates": fx_rates,
         "native_returns": native_returns,
         **({"native_nav_change": native_nav_change} if native_nav_change is not None else {}),

@@ -31,6 +31,7 @@ from interactive_brokers_platform.application.ibkr_period_return import (
 )
 from interactive_brokers_platform.application.ibkr_flex_executions import build_ibkr_executions
 from interactive_brokers_platform.application.ibkr_external_flow import build_ibkr_external_flow
+from scripts.publish_flex_account_facts import account_facts_result
 from scripts.publish_account_facts_from_report import (
     _NoRedirect, _additional_target_configs, _bound_source_id, _selector,
     _stable_bound_source_id,
@@ -604,11 +605,9 @@ def main(argv: Sequence[str] = ()) -> int:
             try:
                 with requests.Session() as session:
                     session.trust_env = False
-                    if config["additional_returns"] and not primary_only:
-                        ledgers = _collect_return_ledgers(config, session)
-                        ledger = ledgers["primary"]
-                    else:
-                        ledger = _collect_configured_ledger(config, session)
+                    ledgers = (_collect_return_ledgers(config, session) if config["additional_returns"] and not primary_only
+                               else {"primary": _collect_configured_ledger(config, session)})
+                    ledger = ledgers["primary"]
             except FlexReportPending:
                 # The CLI has no approved cross-process private handle store.
                 # Stop; rerunning it would generate a different request.
@@ -661,6 +660,7 @@ def main(argv: Sequence[str] = ()) -> int:
                         status = publish_period_return(payload, sync_token=config["sync_token"], expected_account_key=config["account_key"], diagnostics=diagnostics, **kwargs)
                 diagnostics.update(_execution_result(ledger, config, observed_at, diagnostics))
                 diagnostics.update(_external_flow_result(ledger, config, diagnostics))
+                diagnostics.update(account_facts_result(ledgers, config))
                 failed_primary = status not in {"published", "unchanged"} or any(
                     diagnostics.get(name) in {"sync_unknown", "sync_rejected", "projection_rejected", "historical_period_mismatch"}
                     for name in ("executions_status", "external_flow_status"))
@@ -681,8 +681,8 @@ def main(argv: Sequence[str] = ()) -> int:
                             flow = _external_flow_result(ledgers[slot], target)
                             diagnostics.setdefault("additional_external_flows", {})[slot] = flow["external_flow_status"]
     print(json.dumps({"status": status, **diagnostics}, sort_keys=True))
-    if any(value in {"sync_unknown", "sync_rejected", "projection_rejected"}
-           for value in diagnostics.get("additional_external_flows", {}).values()):
+    if any(value in {"sync_unknown", "sync_rejected", "projection_rejected"} for name in (
+            "additional_external_flows", "account_facts") for value in diagnostics.get(name, {}).values()):
         return 1
     if any(value not in {"published", "unchanged"} for value in diagnostics.get("additional_returns", {}).values()):
         return 1
