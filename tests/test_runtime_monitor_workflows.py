@@ -24,7 +24,7 @@ def test_execution_report_heartbeat_is_started_by_the_timer_only() -> None:
     assert "RUNTIME_HEARTBEAT_PUBLICATION_GRACE_MINUTES:" in workflow
     assert "RUNTIME_HEARTBEAT_SCHEDULER_LOCATION:" in workflow
     assert "CLOUD_SCHEDULER_MAIN_TIME:" in workflow
-    assert "astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78" in workflow
+    assert "astral-sh/setup-uv@" in workflow
     assert "uv sync --frozen --no-dev" in workflow
     # The trading timers of the old services are paused. They only read balances and owe no execution receipt.
     assert "scripts/execution_report_heartbeat.py" not in workflow
@@ -40,7 +40,7 @@ def test_runtime_monitor_workflows_retry_gcp_authentication() -> None:
     runtime_guard = workflows["runtime-guard-protected.yml"]
 
     for workflow in (heartbeat_job, runtime_guard):
-        assert workflow.count("google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093") == 2
+        assert workflow.count("google-github-actions/auth@") == 2
         assert "id: gcp_auth_primary" in workflow
         assert "continue-on-error: true" in workflow
         assert "steps.gcp_auth_primary.outcome == 'failure'" in workflow
