@@ -1,10 +1,8 @@
 name: Publish IBKR Flex Native Period Return
 
 on:
-  # Activity Flex covers completed days. Tue-Sat UTC includes Friday after close,
-  # unlike a Mon-Fri evening run which can miss the final session of the week.
-  schedule:
-    - cron: "40 12 * * 2-6"
+  # Started by the external timer Tuesday to Saturday (UTC), after the previous
+  # New York session is complete. Two runs on one day are not proven harmless.
   workflow_dispatch:
     inputs:
       publish_once:
@@ -62,7 +60,7 @@ jobs:
   publish:
     # A rerun would generate a new reference. Pending/unknown outcomes require
     # investigation, not a rerun or a fresh dispatch to replace the request.
-    if: ${{ github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && ((github.event_name == 'workflow_dispatch' && inputs.publish_once && vars.IBKR_PERIOD_RETURN_PUBLISH_ENABLED == 'true') || (github.event_name == 'schedule' && vars.IBKR_PERIOD_RETURN_AUTO_SYNC_ENABLED == 'true')) }}
+    if: ${{ github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.event_name == 'workflow_dispatch' && inputs.publish_once && vars.IBKR_PERIOD_RETURN_PUBLISH_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     environment: main-credentials
     timeout-minutes: 10
