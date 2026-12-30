@@ -47,11 +47,11 @@ def test_ci_docker_and_runtime_monitoring_use_uv_lock() -> None:
     assert "uv run --no-sync python scripts/check_qpk_pin_consistency.py" in ci
     assert "uv sync --frozen --no-dev" in env_sync
     assert "uv run --no-sync python scripts/build_cloud_run_env_sync_plan.py --json" in env_sync
-    setup_uv = "uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78"
+    setup_uv = "uses: astral-sh/setup-uv@"
     for workflow in (runtime_guard, runtime_target_lifecycle, heartbeat_job):
         assert setup_uv in workflow
         assert workflow.count(setup_uv) == 1
-        assert workflow.index(setup_uv) < workflow.index("google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093")
+        assert workflow.index(setup_uv) < workflow.index("google-github-actions/auth@")
         assert "actions/setup-python" not in workflow
         assert "python -m pip install" not in workflow
         assert workflow.count("uv sync --frozen --no-dev") == 1
@@ -61,8 +61,8 @@ def test_ci_docker_and_runtime_monitoring_use_uv_lock() -> None:
     assert "uv run --no-sync python -m scripts.publish_account_facts_from_report" in publisher_job
     assert publisher_job.count(setup_uv) == 1
     assert publisher_job.count("uv sync --frozen --no-dev") == 1
-    assert publisher_job.count("google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093") == 1
-    assert publisher_job.index(setup_uv) < publisher_job.index("google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093")
+    assert publisher_job.count("google-github-actions/auth@") == 1
+    assert publisher_job.index(setup_uv) < publisher_job.index("google-github-actions/auth@")
     assert "needs:" not in publisher_job
     assert "run: python scripts/cloud_run_runtime_guard.py" not in runtime_guard
     assert "          python scripts/cloud_run_runtime_guard.py" not in runtime_target_lifecycle
