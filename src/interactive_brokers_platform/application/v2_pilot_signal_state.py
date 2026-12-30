@@ -13,6 +13,7 @@ from quant_platform_kit.risk import (
     FlowAdjustedHwmState, SmaHysteresisRegimeConfig, V2PolicySpec, V2PortfolioTarget, advance_flow_adjusted_hwm,
     compute_v2_bucket_a_target_weights, compute_v2_portfolio_target_weights, load_v2_policy,
 )
+from quant_platform_kit.risk._loss_limits import V2_PILOT_TIERS
 from quant_platform_kit.risk.capital_scaling import (
     CapitalScalingState, RiskAction, advance_capital_scaling, nav_s_from_net_deposits,
 )
@@ -110,6 +111,7 @@ class SignalState:
         return state
 
     def validate(self) -> None:
+        require(self.risk_tier in V2_PILOT_TIERS)
         h = self.hwm
         require(type(h.underwater_sessions) is int and h.underwater_sessions >= 0)
         require(type(h.external_reserve_h_usd) in (int, float) and h.external_reserve_h_usd == 0)

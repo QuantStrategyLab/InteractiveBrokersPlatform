@@ -8,11 +8,11 @@ from datetime import date, datetime
 from functools import cached_property
 
 from quant_platform_kit.common._pilot_schedule import sleeve
+from quant_platform_kit.portfolio_book.weights import build_v2_simplified_target_weights, compute_whole_share_deviation_pp
 from quant_platform_kit.risk import V2PolicySpec, load_v2_policy
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError
 
-from .v2_paper_service import build_v2_simplified_target_weights, compute_whole_share_deviation_pp
 from .v2_pilot_bound_guard import _BoundGuard
 from .v2_pilot_automatic import mandatory, monthly, select_book
 from .v2_pilot_children import ChildLookup
@@ -56,7 +56,7 @@ def _weights(
         return V2Weights({}, {}, True, ())
     cash = spec.policy.cash_proxy
     full = {s: fraction * float(w) for s, w in target.target_weights.items()}
-    full[cash] = full.get(cash, 0.0) + (1.0 - fraction)
+    full[cash] = full.get(cash, 0.0) + round(1.0 - fraction, 12)  # 1 - 0.9 is not 0.1
     full = {s: w for s, w in sorted(full.items()) if w > 0.0}
     if snapshot.sizing_nav is not None:
         return V2Weights(full, full, True, ())

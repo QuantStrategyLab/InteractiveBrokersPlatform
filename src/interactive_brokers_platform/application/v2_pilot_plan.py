@@ -134,11 +134,14 @@ def _substitute(weights: Mapping[str, Decimal], table: Mapping[str, str]) -> Map
     return MappingProxyType(merged)
 
 
+def _shy_floor(trend: Mapping[str, str | int]) -> Decimal:
+    return Decimal(trend["shy_floor_bps"]) / 10_000
+
+
 def _transfer(
-    reference: Mapping[str, Decimal], targets: Mapping[str, Decimal], trend_off: bool,
+    reference: Mapping[str, Decimal], targets: Mapping[str, Decimal], trend_off: bool, floor: Decimal,
 ) -> tuple[Mapping[str, Decimal], Mapping[str, Decimal], Decimal]:
     shy = targets.get("SHY", _ZERO)
-    floor = Decimal("0.15")
     ceiling = Decimal("0.10")
     debit = _ZERO if trend_off else min(ceiling, max(_ZERO, min(shy, reference.get("SHY", _ZERO)) - floor))
     if not debit:
@@ -300,13 +303,14 @@ def _allocate(inputs, full, effective, limits, table, trend, trend_off):
                              False, ("PILOT_TARGET_LIMIT",), ())
         reference = effective
     if trend:
-        reference, allocation, debit = _transfer(reference, effective, trend_off)
+        floor = _shy_floor(limits.trend)
+        reference, allocation, debit = _transfer(reference, effective, trend_off, floor)
     reference_targets = _substitute(reference, table)
     targets = _substitute(allocation, table)
     if trend:
         shy = effective.get("SHY", _ZERO)
         if (sum(full.values()) > 1 or targets.get("DBMF", _ZERO) != debit
-                or targets.get("SHY", _ZERO) != shy - debit or shy - debit < min(shy, Decimal("0.15"))
+                or targets.get("SHY", _ZERO) != shy - debit or shy - debit < min(shy, floor)
                 or not _simplified_within_caps(targets, limits)):
             return PilotPlan(reference_targets, targets, False, ("PILOT_TARGET_LIMIT",), ())
     return reference_targets, targets
