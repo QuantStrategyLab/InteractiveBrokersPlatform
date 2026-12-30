@@ -1,7 +1,7 @@
 from pathlib import Path
 
 
-def test_flex_publisher_requires_explicit_manual_or_readonly_schedule_enablement():
+def test_flex_publisher_starts_only_by_an_enabled_dispatch():
     workflow = Path(".github/workflows/publish-ibkr-flex-period-return.yml").read_text()
     assert "workflow_dispatch:" in workflow and "default: false" in workflow
     assert "inputs.publish_once" in workflow
@@ -9,8 +9,7 @@ def test_flex_publisher_requires_explicit_manual_or_readonly_schedule_enablement
     assert "github.ref == 'refs/heads/main'" in workflow and "github.run_attempt == 1" in workflow
     assert "github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform'" in workflow
     assert "cancel-in-progress: false" in workflow
-    assert 'cron: "40 12 * * 2-6"' in workflow
-    assert "github.event_name == 'schedule' && vars.IBKR_PERIOD_RETURN_AUTO_SYNC_ENABLED == 'true'" in workflow
+    assert "schedule:" not in workflow and "cron:" not in workflow
     assert "github.event_name == 'workflow_dispatch' && inputs.publish_once" in workflow
     for unsafe in ( "workflow_run:", "id-token:", "google-github-actions/auth", "gcloud", "upload-artifact", "TELEGRAM", "heartbeat", "Gateway", "scheduler"):
         assert unsafe not in workflow

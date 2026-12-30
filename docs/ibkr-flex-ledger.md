@@ -15,8 +15,8 @@ A missing return stays unknown. Period-end cash cannot authorize a purchase.
 ## Publication
 
 [Period return publication](../.github/workflows/publish-ibkr-flex-period-return.yml)
-uses separate switches for scheduled runs (`IBKR_PERIOD_RETURN_AUTO_SYNC_ENABLED`)
-and explicit manual publication (`IBKR_PERIOD_RETURN_PUBLISH_ENABLED`).
+is started once a day, Tuesday to Saturday, by the external timer
+and is switched on with `IBKR_PERIOD_RETURN_PUBLISH_ENABLED`.
 The workflow runs on the first attempt on main. Its publisher checks
 the configured account selectors and source bindings. Depending on mode,
 it posts to the console's `/api/account-facts/period-return/sync`,
