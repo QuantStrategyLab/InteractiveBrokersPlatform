@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime
+from typing import Any
 from uuid import uuid4
 from decimal import Decimal, Inexact, localcontext
 
@@ -288,12 +289,13 @@ class _BoundGuard(PilotReservationGuard):
         def record(values):
             self.trade.hold_lease = True
             current, generation = self._load()
+            assert current.history is not None
             if current.history.get("sample") != sample:
                 raise PilotCapRejected(_REVIEW)
-            raw = dict(sample, values={tag: str(v) for tag, v in values.items()})
+            raw: dict[str, Any] = dict(sample, values={tag: str(v) for tag, v in values.items()})
             if not rolling and "confirmed" in current.history:
                 raw["values"]["confirmed"] = current.history["confirmed"]
-            updated = dict(current.history, sample=raw)
+            updated: dict[str, Any] = dict(current.history, sample=raw)
             _confirm_movement(raw, updated, self._limits)
             if not self._save(replace(current, history=updated), generation):
                 raise PilotCapRejected(_REVIEW)

@@ -452,7 +452,7 @@ def test_registration_retry_after_signal(monkeypatch, service):
     ns = service.deployment.namespace
     baseline = load(ns.baseline_state)
     signal = route.PilotStore(ns.signal_state).load()
-    assert baseline[0].registration_sha256 == digest and signal[1] == 1
+    assert baseline[0] and baseline[0].registration_sha256 == digest and signal[1] == 1
     assert not route.initialized(ns.capital_state)
     with monkeypatch.context() as mp:
         mp.setenv(PIN, "a" * 64)

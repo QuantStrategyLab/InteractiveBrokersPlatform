@@ -203,8 +203,8 @@ def _cash_event_value(
     symbol = row.get("symbol", "")
     if not (previous_positions.get(symbol) or current_positions.get(symbol) or symbol in traded):
         when = _event_time(row, reference) if reference else None
-        held = last_held and last_held.get(symbol)
-        if not held or not when or not 0 <= (when.astimezone(reference.tzinfo).date() - held).days <= 60:
+        held = last_held.get(symbol) if last_held else None
+        if not held or not when or not reference or not 0 <= (when.astimezone(reference.tzinfo).date() - held).days <= 60:
             return "cash_symbol_mismatch"
     amount = _number(row.get("amount"), fee=True)
     if amount is None:
