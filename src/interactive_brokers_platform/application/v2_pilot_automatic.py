@@ -39,8 +39,10 @@ def select_book(full, simple, snapshot, limits, off, saved):
     prices = {s: limit_price(q) for s, q in exposure.quotes.items()}
     choices = {"full": _allocation(full, limits, off), "simplified": _allocation(simple, limits, off)}
     scores = {k: deviation_pp(snapshot.sizing_nav, w, prices) for k, w in choices.items()}
-    eligible = [k for k, w in choices.items() if k in limits.books and scores[k] <= 10
-                and _simplified_within_caps(w, limits)]
+    # Whole shares too far from the full book mean the simplified one, never a month without purchases.
+    # The distance only decides the choice. Later price moves do not stop the rest of the month's orders.
+    eligible = [k for k, w in choices.items() if k in limits.books and _simplified_within_caps(w, limits)
+                and (saved or k == "simplified" or scores[k] <= 10)]
     choice = saved["choice"] if saved else next(iter(eligible), "skip")
     evidence = saved or dict(choice=choice, nav=str(snapshot.sizing_nav), tier=limits.risk_tier,
                              scores={k: str(v) for k, v in scores.items()},
