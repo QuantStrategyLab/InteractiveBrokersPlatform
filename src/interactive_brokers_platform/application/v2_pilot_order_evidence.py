@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
@@ -16,7 +17,7 @@ from quant_platform_kit.common.pilot_reservations import (
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
 from .order_settlement import SettlementStore
-from .v2_pilot_facts import OrderKeys
+from .v2_pilot_facts import OrderKeys, _ET, _recent_executions
 
 if TYPE_CHECKING:
     from .v2_pilot_live_outcomes import _OrderBook
@@ -268,21 +269,25 @@ def _session_conflict(book: _OrderBook, expected, order, proof: PilotUnknownReso
                                    proof.filled_notional_usd, status=proof.status))
 
 
-def _callback_gross(
-    book: _OrderBook, callbacks, trade, expected: tuple[int, int, int, str], account: str, filled: Decimal, order,
-    facts: PilotRiskFacts,
-) -> Decimal | _Verdict:
-    """Check the independent callback against the exact execution total."""
-    if not (filled or callbacks):
-        return Decimal(0)
-    if not callbacks:
-        return _Verdict.INSUFFICIENT
-    if len(callbacks) != 1 or callbacks[0].orderStatus.status != trade.orderStatus.status:
-        return _Verdict.CONFLICT
-    gross = sum((f.notional_usd for f in facts.fills if f.order_key == order.order_key), Decimal(0))
-    if _callbacks_conflict(book, callbacks, expected, account, order, filled, gross):
-        return _Verdict.CONFLICT
-    return gross
+def _unchanged_executions(book, facts, expected, order, fills):
+    """Require the post-completion response and every SDK delivery to agree with the priced book."""
+    account, day = facts.exposure.account_id, facts.exposure.trade_date
+    start = datetime.combine(day - timedelta(days=1), time(20), _ET)
+    rows = _recent_executions(book.ib, account, start)
+    refreshed = {row.execution.execId for row in rows}
+    if book.refresh_trades:
+        refreshed.update(book.refresh_trades())
+    for row in rows + tuple(book.ib.fills()):
+        ex = row.execution
+        identity = _identity(ex)
+        if ex.execId not in fills and not _related(identity, expected):
+            continue
+        fill = fills.get(ex.execId)
+        if (not fill or identity != expected or ex.acctNumber != account or row.contract.symbol != order.symbol
+                or ex.side != ("BOT" if order.side == "buy" else "SLD") or ex.shares != fill.quantity
+                or exact_decimal(ex.price, "price") * fill.quantity != fill.notional_usd):
+            return False
+    return fills.keys() <= refreshed
 
 
 def _completed_verdict(
@@ -292,10 +297,13 @@ def _completed_verdict(
     """A known terminal ACK or a complete working-order fill can supply independent proof."""
     ib, account, order = book.ib, facts.exposure.account_id, item.order
     proof = saved_proof or fallback.resolution
+    fills = {f.execution_id: f for f in facts.fills if f.order_key == order.order_key}
     try:
         completed = _completed_orders(ib, expected)
+        if (completed or proof) and not _unchanged_executions(book, facts, expected, order, fills):
+            return _WAIT
     except Exception:
-        completed, fallback = [], _WAIT
+        return _WAIT
     cached, callbacks = _session_evidence(ib, expected)
     if not completed:
         # Native statuses can change while reqCompletedOrders is waiting.
@@ -305,17 +313,17 @@ def _completed_verdict(
     if _completion_conflict(completed, cached, expected, account, order):
         return _CONFLICT
     trade = completed[0]
-    # ib_insync gives completed orders a default zero OrderStatus. Take the
-    # explicit quantity and use only an independent orderStatus average.
+    # ib_insync gives completed orders a default zero OrderStatus.
     filled = exact_decimal(trade.order.filledQuantity, "filled")
     if proof and (trade.orderStatus.status != proof.status or filled != proof.filled_quantity):
         return _CONFLICT
     callbacks = [t for t in callbacks if t is not trade]
-    gross = _callback_gross(book, callbacks, trade, expected, account, filled, order, facts)
-    if gross is _Verdict.INSUFFICIENT:
-        return fallback
-    if isinstance(gross, _Verdict):
-        return _Settlement(gross)
+    if sum(f.quantity for f in fills.values()) != filled:
+        return _WAIT
+    gross = sum((f.notional_usd for f in fills.values()), Decimal(0))
+    if len(callbacks) > 1 or _callbacks_conflict(book, callbacks, expected, account, order, filled, gross,
+                                                  status=trade.orderStatus.status):
+        return _CONFLICT
     _, client, number, attempt_id = expected
     return _Settlement(_Verdict.VERIFIED, PilotUnknownResolution(
         account, attempt_id, f"{client}:{number}", trade.orderStatus.status, filled, gross, trade.order.orderRef,

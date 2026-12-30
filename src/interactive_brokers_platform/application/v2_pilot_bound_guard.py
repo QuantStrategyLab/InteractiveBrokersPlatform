@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime
-from typing import Any
 from uuid import uuid4
 from decimal import Decimal, Inexact, localcontext
 
@@ -111,29 +110,55 @@ def _corroborated(raw, h, limits):
     return None
 
 
-def _confirm_movement(state, sample, limits):
-    h = state.history.copy()
+def _prior_readings(state, facts, limits):
+    """Yield only unresolved disputes (None) and corroborated losses, oldest first."""
+    h = state.history
+    sample = h["sample"]
+    basis, errors = _LossBasis.from_facts(facts)
+    new = sample["values"]
+    tolerance = limits.pnl_tolerance_usd
+    if errors or basis.conflicts(state.day_start_nav_usd, state.first_day, state.initial_nav_usd, tolerance):
+        for prior in h.get("disputed", []):
+            yield prior, None
+        return
+    # QPK lowers the floor on a first breach. Keep today's original threshold
+    # when deciding which unresolved observations must survive that write.
+    breach = h.get("breach", {}).get("day")
+    floor = -limits.cap_record.max_loss if breach == sample["day"] else Decimal(h["floor"])
+    daily = state.max_daily_loss_usd
+    if breach and breach < sample["day"]:
+        daily = min(daily, limits.lower_limits.max_daily_loss_usd)
+    for prior in h.get("disputed", []):
+        old = prior["values"]
+        movement = Decimal(old.get("movement", "NaN"))
+        if (prior["day"] != sample["day"] or prior["at"] > sample["at"]
+                or movement.is_finite() and movement and movement != Decimal(new.get("movement", "NaN"))):
+            yield prior, None
+            continue
+        nav = Decimal(old["NetLiquidation"])
+        if not nav.is_finite():
+            continue
+        # Use the completed book's P&L offsets. A transfer may have reached
+        # NAV before cash, or occurred after the disputed reading.
+        pnl = basis.pnl + sum(Decimal(old[k]) - Decimal(new[k]) for k in ("RealizedPnL", "UnrealizedPnL"))
+        delta = nav - state.initial_nav_usd - Decimal(h["flow"])
+        flows = (basis.day_flow,) if movement == basis.day_flow else (basis.day_flow, Decimal(old.get("confirmed", "0")))
+        flow = next((f for f in flows if pnl.is_finite() and abs(delta - f - pnl) <= tolerance), None)
+        loss_flow = max(flows) if flow is None else flow
+        if state.day_start_nav_usd + loss_flow - nav < daily and delta - loss_flow > floor:
+            continue
+        yield prior, None if flow is None else replace(
+            basis, day_flow=flow, pilot_flow=Decimal(h["flow"]) + flow, nav=nav, pnl=pnl)
+
+
+def _confirm_movement(sample, h, limits):
     movement = _corroborated(sample, h, limits)
-    disputed = h.get("disputed", [])
-    if movement is None or not disputed:
-        return state
-    for prior in disputed:
-        if (prior["day"] != sample["day"] or prior.get("at", sample["at"]) >= sample["at"]
-                or _corroborated(prior, h, limits) != movement):
-            return state
-    for prior in disputed:
-        at = datetime.fromisoformat(prior["at"])
-        value = Decimal(prior["values"]["result"])
-        basis = _LossBasis(state.day_start_nav_usd, state.first_day, movement,
-                           Decimal(h["flow"]) + movement, Decimal(prior["values"]["NetLiquidation"]), value)
-        state = _pilot_schedule.observe(state, limits, basis, state.trade_date, at)
-        losses = basis.measure(state.initial_nav_usd, state.day_start_nav_usd, state.first_day)
-        reasons = PilotReservationGuard._accepted_breaches(state, losses)
-        state = PilotReservationGuard._latch(state, reasons, at, state.trade_date)
-    h = state.history.copy()
-    h.pop("disputed")
-    h["confirmed"] = str(movement)
-    return replace(state, history=h)
+    if not movement:
+        return
+    prior = [p for p in h.get("disputed", []) if Decimal(p["values"].get("movement", "NaN")).is_finite()]
+    if prior and all(p["day"] == sample["day"] and p["at"] < sample["at"]
+                     and _corroborated(p, h, limits) == movement for p in prior):
+        h["confirmed"] = str(movement)
 
 
 def _revised(state, limits, old, candidate, now):
@@ -246,13 +271,13 @@ class _BoundGuard(PilotReservationGuard):
         def record(values):
             self.trade.hold_lease = True
             current, generation = self._load()
-            assert current.history is not None
             if current.history.get("sample") != sample:
                 raise PilotCapRejected(_REVIEW)
-            raw: dict[str, Any] = dict(sample, values={tag: str(v) for tag, v in values.items()})
-            current = _confirm_movement(current, raw, self._limits)
-            assert current.history is not None
-            updated: dict[str, Any] = dict(current.history, sample=raw)
+            raw = dict(sample, values={tag: str(v) for tag, v in values.items()})
+            if not rolling and "confirmed" in current.history:
+                raw["values"]["confirmed"] = current.history["confirmed"]
+            updated = dict(current.history, sample=raw)
+            _confirm_movement(raw, updated, self._limits)
             if not self._save(replace(current, history=updated), generation):
                 raise PilotCapRejected(_REVIEW)
             self.trade.hold_lease = False
@@ -298,6 +323,20 @@ class _BoundGuard(PilotReservationGuard):
                 self.trade.decision.reservation_id = state.pending[-1].reservation_id
         return saved
 
+    def _prepare_commit(self, state, facts, *args):
+        # Replay before QPK records its first breach. Leave every dispute in
+        # storage until the current observation's loss checks have been saved.
+        sample = (state.history or {}).get("sample")
+        if (sample and sample.get("operation") and not isinstance(facts, FlexCloseFacts)
+                and state.history.get("disputed") and sample["day"] == state.trade_date.isoformat()):
+            for prior, basis in _prior_readings(state, facts, self._limits):
+                if basis:
+                    at = datetime.fromisoformat(prior["at"])
+                    state = _pilot_schedule.observe(state, self._limits, basis, state.trade_date, at)
+                    losses = basis.measure(state.initial_nav_usd, state.day_start_nav_usd, state.first_day)
+                    state = self._latch(state, self._accepted_breaches(state, losses), at, state.trade_date)
+        return super()._prepare_commit(state, facts, *args)
+
     def _commit(self, facts, **kwargs):
         if isinstance(facts, FlexCloseFacts):
             return super()._commit(facts, **kwargs)
@@ -323,8 +362,12 @@ class _BoundGuard(PilotReservationGuard):
         assert state.history is not None
         h = state.history.copy()
         sample = h.pop("sample")
-        if facts.loss.reconciled and sample.get("operation"):
+        if facts.loss.reconciled and facts.exposure.reconciled and sample.get("operation"):
             _notices(h, sample["values"], self.active_limits(state))
+            h.pop("disputed", None)
+            for prior, basis in _prior_readings(state, facts, self._limits):
+                if basis is None:
+                    h.setdefault("disputed", []).append(prior)
         else:
             h["disputed"] = [*h.get("disputed", []), sample]
         if not self._save(replace(state, history=h), version):

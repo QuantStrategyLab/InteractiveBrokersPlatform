@@ -238,7 +238,13 @@ class _SettlementCycle:
             self.report = r.read_flex()
         except Exception:
             return self.trade.blocked(("PILOT_FLEX_UNAVAILABLE",))
-        result = prepare_day(replace(r, read_flex=lambda *span: r.read_flex(*span) if span else self.report), self.config, self.risk, self.day)
+        # Reuse the initial download once. Settlement can request independent execution evidence.
+        initial = [self.report]
+
+        def read_flex(*span):
+            return r.read_flex(*span) if span or not initial else initial.pop()
+
+        result = prepare_day(replace(r, read_flex=read_flex), self.config, self.risk, self.day)
         if self.limits.books:
             self.limits = self.risk.active_limits(self.risk.read_state())
         if result:

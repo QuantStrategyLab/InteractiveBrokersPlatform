@@ -1,6 +1,7 @@
 """Pilot first-ack handling against the real SDK order: new orders start as PendingSubmit."""
 
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -28,7 +29,7 @@ class AckIB(TradingIB):
         order.clientId, order.orderId = self.client.clientId, 7
         self.sdk = self.sdk or IB()
         self.sdk.wrapper.clientId = self.client.clientId
-        self.trade = Trade(contract, order, OrderStatus(status="PendingSubmit"), [], [])
+        self.trade = Trade(contract, order, OrderStatus(orderId=order.orderId, status="PendingSubmit"), [], [])
         self.sdk.wrapper.trades[(order.clientId, order.orderId)] = self.trade
         return self.trade
 
@@ -105,6 +106,8 @@ def test_confirmed_cancel_or_reject_keeps_terminal_status_and_stops(live_with, s
     assert [o.outcome for o in receipt.evidence.orders] == [status]
     assert receipt.submitted and receipt.broker_terminal and not receipt.reconciled
     assert _certainty(live) == "TERMINAL" and not live.runtime._working
+    ack, = (json.loads(v)["metadata"] for k, v in live.objects.items() if k.endswith("/pilot_ack.json"))
+    assert all(identity[1:3] == [1, 7] for identity in ack["identities"])
     assert len(live.ib.writes) == 1
     live.run()
     assert len(live.ib.writes) == 1  # never resent

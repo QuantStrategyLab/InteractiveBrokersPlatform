@@ -97,8 +97,16 @@ def _short_quantity(live, item, completed, callback):
     completed.order.filledQuantity = 1
 
 
-def _no_average_callback(live, item, completed, callback):
+def test_unknown_completed_order_with_exact_fills_needs_no_average_callback(live):
+    item = _unknown_submission(live, "timeout")
+    _broker_book(live, 2)
+    assert live.run().status == "blocked"
+    completed, _ = _terminal_book(live, item)
     live.ib.trades = lambda: [completed]
+    assert live.run().status == "completed"
+    state = live.risk.read_state()
+    assert not state.pending and state.filled_turnover_usd == 100
+    assert len(live.ib.writes) == 1
 
 
 def _different_average(live, item, completed, callback):
@@ -124,7 +132,6 @@ _TERMINAL_CONFLICTS = {
     "duplicate": _duplicate_completed,
     "status": _non_terminal_status,
     "quantity": _short_quantity,
-    "no_average": _no_average_callback,
     "amount": _different_average,
     "execution_id": _changed_execution_id,
     "read_error": _completed_read_error,
@@ -134,7 +141,7 @@ _TERMINAL_CONFLICTS = {
 
 @pytest.mark.parametrize("conflict", [
     "reference", "account", "permanent_id", "client", "duplicate", "status", "quantity",
-    "no_average", "amount", "execution_id", "read_error", "ambiguous_key", "remaining",
+    "amount", "execution_id", "read_error", "ambiguous_key", "remaining",
 ])
 def test_unknown_terminal_conflict_retains_reservation(live, conflict):
     item = _unknown_submission(live, "timeout")

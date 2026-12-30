@@ -22,7 +22,7 @@ from .v2_pilot_cash_events import PilotFill as CashFill, _interval_events, recon
 from .v2_pilot_config import PilotRuntimeConfig
 from .v2_pilot_facts import PilotBaseline, _ET
 from .v2_pilot_measurement import Measurement
-from .v2_pilot_flows import candidates, manual_refs
+from .v2_pilot_flows import candidates, last_held, manual_refs
 
 
 def _positions(statement: Element, account: str, day: date) -> tuple[dict[str, int], Decimal]:
@@ -68,11 +68,12 @@ def closing_baselines(m: Measurement, old: PilotBaseline, config: PilotRuntimeCo
     end = m.sessions[old.trade_date][1].astimezone(_ET)
     require(_interval_events(m.report, old.account_id, end, m.now.astimezone(_ET)) == [])
     offset = closes[m.through] - config.limits.initial_nav_usd - (unrealized - old.initial_unrealized_usd)
+    held = last_held(old, [_cash_fill(row) for row in _flex_fills(m, old).values()])
     return [
         replace(old, trade_date=target, flex_through=day, day_start_nav_usd=closes[day],
                 observed_at=(m.now if day == m.through else m.sessions[target][0]).astimezone(_ET),
                 cash_usd=amount(cash["values"]["endingCash"]), positions=MappingProxyType(positions),
-                realized_offset_usd=offset, execution_ids=frozenset())
+                realized_offset_usd=offset, execution_ids=frozenset(), last_held=held)
         for day, target in pairwise(days)
     ]
 
@@ -211,6 +212,7 @@ def reconcile_close(
         previous_at=old.observed_at, current_at=candidate.observed_at,
         funds=candidate.ledger and candidate.ledger["entries"],
         previous_positions=old.positions, current_positions=candidate.positions,
+        last_held=old.last_held,
         fills=[_cash_fill(row) for ref, row in fills.items() if ref not in accounted],
         account_id=old.account_id, report=m.report,
     )

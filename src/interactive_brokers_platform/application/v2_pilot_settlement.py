@@ -22,6 +22,7 @@ from .v2_pilot_close import _flex_fills, _ref
 from .v2_pilot_flows import manual_refs
 from .v2_pilot_day_roll import _PROJECTED
 from .v2_pilot_facts import OrderKeys, _ET
+from .v2_pilot_flex import require_final_activity
 from .v2_pilot_live_outcomes import (
     _OPEN, _REVIEW, _apply_advance, _OrderBook, _scan_pending, _Scan, _WorkingAttempts,
 )
@@ -151,8 +152,8 @@ def _settle_cycle(guard: PilotReservationGuard, plan: _Plan, owners: _WorkingAtt
 
 def _bound_plan(scan: _Scan) -> _Plan:
     [attempt_id] = scan.bound
-    if attempt_id in scan.unknown:
-        step = _Step("resolve", resolution=scan.proofs[attempt_id]) if attempt_id in scan.proofs else None
+    if attempt_id in scan.proofs:
+        step = _Step("resolve", resolution=scan.proofs[attempt_id])
     elif attempt_id in scan.outcomes:
         step = _Step("reconcile", scan.bound[attempt_id].reservation_id, outcome=scan.outcomes[attempt_id])
     else:
@@ -233,9 +234,21 @@ def settle_prior(r, guard, m, old, close, facts):
     """Use the final cash bridge, executions and independent terminal before day recovery."""
     state = guard.read_state()
     keys = dict(r.read_order_keys())
-    book = _OrderBook(r.ib, keys, guard.settlement)
     events = _flex_fills(m, old)
     statement = _statement(_xml_root(m.report.content, endpoint="GetStatement"), (old.account_id,))
+    trades = statement.findall("./Trades/Trade")
+
+    def refresh_trades():
+        # Gateway execution history resets at midnight. Re-read the same final Activity period.
+        span = (m.ledger["period"]["from"], m.ledger["period"]["to"]) if m.windows else ()
+        report = r.read_flex(*span)
+        require_final_activity(report)
+        fresh = _statement(_xml_root(report.content, endpoint="GetStatement"), (old.account_id,))
+        rows = fresh.findall("./Trades/Trade")
+        require([row.attrib for row in rows] == [row.attrib for row in trades])
+        return {row.attrib["ibExecID"] for row in rows}
+
+    book = _OrderBook(r.ib, keys, guard.settlement, refresh_trades=refresh_trades)
     known = {_ref(old.account_id, f.execution_id) for f in state.fills}
     manual = manual_refs(statement, old.account_id, guard.session.read_state()["attempts"], known, keys)
     events = {ref: row for ref, row in events.items() if ref not in manual}
@@ -253,7 +266,7 @@ def settle_prior(r, guard, m, old, close, facts):
         require(fill.notional_usd == fill.quantity * Decimal(row["price"]))
         require(fills.setdefault(eid, fill) == fill)
         book.executions.add((eid, identity, symbol, side))
-    _statement_fills(m, old, state, events, fills, book)
+    _statement_fills(trades, old, state, events, fills, book)
     require({_ref(old.account_id, eid) for eid in fills} == events.keys())
     nav = close.day_start_nav_usd
     realized = close.realized_offset_usd
@@ -270,10 +283,9 @@ def settle_prior(r, guard, m, old, close, facts):
     require(not guard.read_state().pending)
 
 
-def _statement_fills(m, old, state, events, fills, book):
+def _statement_fills(trades, old, state, events, fills, book):
     item, = state.pending
-    statement = _statement(_xml_root(m.report.content, endpoint="GetStatement"), (old.account_id,))
-    for trade in statement.findall("./Trades/Trade"):
+    for trade in trades:
         eid = trade.attrib["ibExecID"]
         ref = _ref(old.account_id, eid)
         if eid in fills or ref not in events:
