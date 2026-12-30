@@ -153,7 +153,9 @@ def test_book_after_transfer_frozen_choice_and_debt_sale():
     assert proof["choice"] == "full" and set(proof["scores"]) == {"full", "simplified"}
     changed = replace(book, sizing_nav=D(10))
     _, eligible, again = select_book(full, simple, changed, terms, False, proof)
-    assert not eligible and again == proof
+    assert eligible and again == proof  # a price move after the choice does not stop the month
+    _, eligible, small = select_book(full, simple, changed, terms, False, None)
+    assert eligible and small["choice"] == "simplified" and D(small["scores"]["simplified"]) > 10
 
 
 def _sample(base, now, nav, start, pnl, flow):
