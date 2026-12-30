@@ -52,6 +52,7 @@ class PilotBaseline:
     positions: Mapping[str, int]
     execution_ids: frozenset[str]  # this broker day's fills already in cash_usd
     ledger: dict | None = None
+    last_held: Mapping[str, date] = field(default_factory=dict)
 
     @property
     def flow(self):
@@ -104,8 +105,24 @@ def _check_observation(row: Any, now: datetime) -> None:
         _require(getattr(row, stamp, now) == now)
 
 
+def _loss_values(rows, account, now):
+    """Read only what the loss checks need: a broken cash feed cannot give spending authority or erase a loss."""
+    values = {}
+    for row in rows:
+        tag = row.tag.removeprefix("$LEDGER-")
+        if tag == "NetLiquidationByCurrency":
+            tag = "NetLiquidation"
+        if tag in _LOSS_TAGS and row.account == account and not row.modelCode and row.currency == "USD":
+            try:
+                _check_observation(row, now)
+            except ValueError:
+                continue
+            _merge(values, tag, row.value, True)
+    return dict.fromkeys(_TAGS, _MISSING) | values
+
+
 def _account_values(
-    ib: Any, account: str, now: datetime, before_sample: Callable[[], Any] | None, automatic=False, outside=False, bridge=None,
+    ib: Any, account: str, now: datetime, record: Callable | None, automatic=False, outside=False, bridge=None,
 ) -> tuple[dict[str, Decimal], bool]:
     # Observe the very same bounded account download as the native cash check.
     # ib_insync AccountValue has no timestamp. Never synthesize simultaneity
@@ -117,11 +134,15 @@ def _account_values(
 
     ib.accountValueEvent.connect(observe)
     try:
-        record = before_sample() if before_sample is not None else None
         settled = _settled_cash_for_currency(ib, currency="USD", account_ids=(account,))
     finally:
         ib.accountValueEvent.disconnect(observe)
-    values, consistent = _usd_values(rows, account, now, automatic)
+    try:
+        values, consistent = _usd_values(rows, account, now, automatic)
+    except (ValueError, ArithmeticError):
+        if not automatic:
+            raise
+        values, consistent, settled = _loss_values(rows, account, now), False, None
     if automatic:
         if bridge:
             prior, executions = bridge
@@ -265,16 +286,20 @@ def _working(
     return working
 
 
+def _recent_executions(ib, account, start):
+    from ib_insync import ExecutionFilter
+
+    request = ExecutionFilter(acctCode=account, time=start.astimezone(timezone.utc).strftime("%Y%m%d %H:%M:%S UTC"))
+    return _load_recent_executions(ib, execution_filter=request, require_response=True)
+
+
 def _executions(
     ib: Any, config: PilotRuntimeConfig, prior: PilotBaseline | None, now: datetime, keys: OrderKeys,
     day_start: datetime, include_overnight: bool = False,
 ) -> dict[str, tuple[PilotFill, str, str, datetime, Decimal | None, tuple[int, int, int, str]]]:
-    from ib_insync import ExecutionFilter
-
     # An interval spanning 20:00 ET needs earlier fills for cash only.
     start = (min(day_start, prior.observed_at) if prior else day_start).replace(microsecond=0)
-    request = ExecutionFilter(acctCode=config.account_id, time=start.astimezone(timezone.utc).strftime("%Y%m%d %H:%M:%S UTC"))
-    rows = _load_recent_executions(ib, execution_filter=request, require_response=True)
+    rows = _recent_executions(ib, config.account_id, start)
     # ib_insync attaches commissions to the first Fill instance, which may
     # predate reqExecutions. A roll also checks retained overnight fills.
     cached = [f for f in ib.fills() if f.execution.acctNumber == config.account_id and f.execution.time >= start]
@@ -370,12 +395,12 @@ def _confirm_book(read_book: Any, book: Any) -> tuple[Any, bool]:
     settles on them."""
     try:
         again = read_book()
-    except Exception:  # a timeout or an incomplete second response must not discard the account values
+    except Exception:
         return book, False
     if again == book:
         return book, True
-    strip = lambda b: (b[0], b[1], {eid: row[:4] for eid, row in b[2].items()})  # noqa: E731
-    _require(strip(again) == strip(book))
+    _require(again[:2] == book[:2] and again[2].keys() == book[2].keys()
+             and all(row[:4] == again[2][eid][:4] for eid, row in book[2].items()))
     return book, False
 
 
@@ -402,8 +427,9 @@ def _read_account(
                 raise
             raise SessionGuardRejected("PILOT_FACTS_INCOMPLETE") from exc
         outside = bool(book[0].keys() - config.limits.allowed_symbols)
+        record = before_sample() if before_sample is not None else None
         values, nav_consistent = _account_values(
-            ib, config.account_id, now, before_sample, bool(config.limits.books), outside,
+            ib, config.account_id, now, record, bool(config.limits.books), outside,
             (baseline, book[2]) if baseline and not include_overnight else None,
         )
         book, stable = _confirm_book(read_book, book)
@@ -533,6 +559,7 @@ def collect_pilot_facts(
         cash - _number(baseline.cash_usd) - confirmed,
         previous_at=baseline.observed_at, current_at=now.astimezone(baseline.observed_at.tzinfo),
         previous_positions=baseline.positions, current_positions=shares, fills=interval_fills,
+        last_held=baseline.last_held,
         account_id=account, report=flex_report, funds=baseline.ledger and baseline.ledger["entries"],
     )
     if events.explained:

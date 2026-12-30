@@ -10,7 +10,7 @@ import math
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from ib_insync import Stock
+from ib_insync import OrderStatus, Stock
 from quant_platform_kit.common.execution_state import AccountSubmissionError
 from quant_platform_kit.common.models import ExecutionReport, OrderIntent
 from quant_platform_kit.common.pilot_cap_guarded_execution_port import PilotCapRejected
@@ -349,12 +349,16 @@ def _place(cycle: _PilotCycle, contract, broker_order):
         # Even a timeout has an explicit empty receipt. A missing write
         # must never be mistaken for one on restart.
         submitted = trade.order if trade is not None else broker_order
+        status = getattr(trade, "orderStatus", None)
+        # The SDK seeds only the order ID. An error callback can change the
+        # status to Cancelled without ever receiving a scoped broker identity.
+        if isinstance(status, OrderStatus) and status == OrderStatus(orderId=submitted.orderId, status=status.status):
+            status = None
         executions = [f.execution for f in getattr(trade, "fills", ())]
         cycle.settlement._create(attempt_id, "pilot_ack", {
             **({"acknowledged_at": acknowledged_at} if acknowledged_at else {}),
             "account": submitted.account, "order_ref": submitted.orderRef,
-            "identities": [list(_identity(row)) for row in
-                           (submitted, getattr(trade, "orderStatus", None), *executions)],
+            "identities": [list(_identity(row)) for row in (submitted, status, *executions) if row is not None],
             **_ack_totals(executions),
         })
     if trade is None or getattr(trade.orderStatus, "filled", None) is None:
@@ -376,7 +380,9 @@ def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
         try:
             cycle._final(order)
             _authorize_place(cycle, order)
-            _require(not cycle.market.placement_closed(r.now()), PLACEMENT_CLOSED)
+            now = r.now()
+            _require(not cycle.market.placement_closed(now), PLACEMENT_CLOSED)
+            _require(permits(cycle.limits, now, reduction=order.side == "sell"))
         except SessionGuardRejected as exc:
             if not decision.final_check_completed:
                 decision.final_check_reasons = (public_reason(exc.reason),)

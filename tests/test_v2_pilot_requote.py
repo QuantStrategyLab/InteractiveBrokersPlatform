@@ -178,7 +178,7 @@ def test_reconnect_partial_cancel_requires_independent_proof_then_uses_remaining
     assert len(pilot.ib.cancels) == 1 and pilot.risk.read_state().pending == (item,)
     assert not pilot.runtime._working
     _restart(pilot)
-    _closed(pilot, 3, "ApiCancelled")
+    _closed(pilot, 4, "ApiCancelled")
     assert pilot.run().status == "blocked" and pilot.risk.read_state().pending == (item,)
     _restart(pilot)
     _closed(pilot, 3, "ApiCancelled", callback=True)

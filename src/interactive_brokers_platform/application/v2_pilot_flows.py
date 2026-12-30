@@ -86,7 +86,7 @@ def _bridge(m, statement, old, cash, fill):
     trades = m.ledger["executions"]["records"]
     delta = sum(fill(row).net_cash for row in trades if row["trade_date"] >= old.trade_date.isoformat()
                 and row["asset_category"] != "CASH")
-    events = _interval_events(m.report, old.account_id, old.observed_at, m.sessions[m.through][1].astimezone(_ET),
+    events = _interval_events(m.report, old.account_id, old.observed_at, m.now.astimezone(_ET),
                               funds=ledger["entries"])
     require(isinstance(events, list))
     delta += sum(amount(row.attrib["amount"]) for row in events if row.tag == "CashTransaction")
@@ -115,21 +115,21 @@ def _closes(ledger, old, day, nav, equity):
     ledger["closes"] = history
 
 
-def movements(m, old, through, fills, ledger):
+def movements(m, old, stamp, fills, ledger):
     shares = Counter(old.positions)
     applied = _apply_fills(fills, shares)
     require(applied is not None)
     traded, delta = applied
-    events = _interval_events(m.report, old.account_id, old.observed_at, m.sessions[through][1].astimezone(_ET),
+    events = _interval_events(m.report, old.account_id, old.observed_at, stamp,
                               funds=ledger["entries"])
     require(isinstance(events, list))
     splits = {}
     for row in events:
         if row.tag == "CashTransaction":
-            value = _cash_event_value(row, old.positions, shares, traded)
+            value = _cash_event_value(row, old.positions, shares, traded, old.last_held, old.observed_at)
             require(isinstance(value, Decimal))
             delta += value
-            if row.get("symbol") == "DBMF":
+            if row.get("symbol") == "DBMF" and (old.positions.get("DBMF") or shares["DBMF"]):
                 units = old.positions.get("DBMF") or shares["DBMF"]
                 ledger["income"] = str(Decimal(ledger.get("income", "0")) + value * Decimal(ledger.get("units", "1")) / units)
         else:
@@ -138,6 +138,12 @@ def movements(m, old, through, fills, ledger):
                 ledger["units"] = str(Decimal(ledger.get("units", "1")) * shares["DBMF"] / old.positions["DBMF"])
     require(all(q >= 0 for q in shares.values()))
     return dict(+shares), old.cash_usd + delta + amount(ledger["flow"]) - old.flow
+
+
+def last_held(old, fills):
+    """Remember positive holdings through the session of sale, including intraday round trips."""
+    symbols = old.positions.keys() | {f.symbol for f in fills if f.signed_shares > 0}
+    return dict(old.last_held) | dict.fromkeys(symbols, old.trade_date)
 
 
 def candidates(m, statement, old, limits, closes, positions, unrealized, cash, fill):
@@ -153,7 +159,9 @@ def candidates(m, statement, old, limits, closes, positions, unrealized, cash, f
             ledger["flow"] = str(amount(ledger["flow"]) + inferred)
         fills = [fill(row) for row in m.ledger["executions"]["records"]
                  if row["trade_date"] == day.isoformat() and row["asset_category"] != "CASH"]
-        shares, balance = movements(m, old, day, fills, ledger)
+        # Each close is inclusive. The next interval starts at that same instant.
+        stamp = m.sessions[day][1].astimezone(_ET)
+        shares, balance = movements(m, old, stamp, fills, ledger)
         summary = next((r for r in equity if _day(r.get("reportDate")) == day.isoformat()), None)
         if summary is None:
             require(day != m.through and not inferred and ledger["entries"] == old.ledger["entries"])
@@ -162,15 +170,20 @@ def candidates(m, statement, old, limits, closes, positions, unrealized, cash, f
             # The statement base total can include converted non-USD balances.
             # Replace the entire cash component with the proved USD bridge.
             closes[day] += balance - amount(summary.attrib["cash"])
+        elif day == m.through:
+            closes[day] += balance - cash
         _closes(ledger, old, day, closes[day], equity)
-        offset = old.realized_offset_usd
-        if day == m.through:
-            require(balance == cash and shares == positions)
-            offset = closes[day] - limits.initial_nav_usd - amount(ledger["flow"]) - unrealized + old.initial_unrealized_usd
-        stamp = m.now if day == m.through else m.sessions[target][0]
         old = replace(old, trade_date=target, flex_through=day, day_start_nav_usd=closes[day],
-                      observed_at=stamp.astimezone(_ET), cash_usd=balance, positions=shares,
-                      realized_offset_usd=offset, execution_ids=frozenset(), ledger=ledger)
+                      observed_at=stamp, cash_usd=balance, positions=shares,
+                      execution_ids=frozenset(), ledger=ledger, last_held=last_held(old, fills))
+        if day == m.through:
+            # The statement's ending cash can already include next-session income.
+            end = m.now.astimezone(_ET)
+            shares, balance = movements(m, old, end, (), ledger)
+            require(balance == cash and shares == positions)
+            offset = closes[day] + balance - old.cash_usd - limits.initial_nav_usd - old.flow
+            old = replace(old, observed_at=end, cash_usd=balance, positions=shares,
+                          realized_offset_usd=offset - unrealized + old.initial_unrealized_usd)
         result.append(old)
     return result
 

@@ -1,7 +1,7 @@
 """Recover each Flex close and observe the current book before publishing the day."""
 
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 from quant_platform_kit.common.pilot_reservations import PilotRecovery, PilotRiskFacts, PilotRiskState, blocking
@@ -183,9 +183,8 @@ def _closing_pages(m, old, config):
         target = next(day for day in m.sessions if day > through)
         sessions = {d: times for d, times in m.sessions.items() if old.trade_date <= d <= target}
         page = replace(m, sessions=sessions, through=through, report=report, ledger=ledger)
-        window = closing_baselines(page, old, config)
-        if through < m.through:
-            window[-1] = replace(window[-1], observed_at=sessions[target][0].astimezone(_ET))
+        end = m.now if through == m.through else datetime.combine(through, time.max, _ET)
+        window = closing_baselines(replace(page, now=end), old, config)
         pages.extend((page, b) for b in window)
         old = window[-1]
     return pages

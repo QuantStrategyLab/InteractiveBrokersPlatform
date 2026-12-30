@@ -4,17 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta
 import re
 from typing import Any
 
-from ib_insync import ExecutionFilter
 from quant_platform_kit.common.execution_state import AccountSubmissionSession, submission_binding_digest
 from quant_platform_kit.common.jsonio import strict_json_loads
 
-from .broker_reconciliation import _load_recent_executions
 from .order_settlement import SettlementStore
-from .v2_pilot_facts import OrderKeys, _ET
+from .v2_pilot_facts import OrderKeys, _ET, _recent_executions
 from .v2_pilot_order_evidence import _identity
 from .v2_pilot_run_lease import PilotJournalStore
 from .v2_pilot_wiring_config import PilotDeployment
@@ -75,12 +73,14 @@ class _Link:
         _check(ack["account"] == account and ack["order_ref"] == self.attempt_id)
         ids, identities = ack["execution_ids"], ack["identities"]
         _check(isinstance(ids, list) and all(isinstance(i, str) and i.strip() for i in ids))
-        _check(len(set(ids)) == len(ids) and isinstance(identities, list) and len(identities) >= 2)
+        _check(len(set(ids)) == len(ids) and isinstance(identities, list) and len(identities) >= 1)
         # Order, status and individual fills may repeat one identity. Settlement
         # checks ACK execution IDs against cumulative broker fills, never equality.
         for identity in identities:
             _check(isinstance(identity, list) and len(identity) == 4)
             self.merge(*identity)
+        if len(identities) == 1:
+            _check(not ids and identities[0][-1] == self.attempt_id)
 
 
 def _receipts(link: _Link, observed, order, perm) -> None:
@@ -128,8 +128,7 @@ def _check_skipped_receipt(record: dict, status_day: date) -> None:
 def _supplement(ib: Any, account: str, links: dict[str, _Link], now: datetime) -> None:
     """Only independent broker responses with an exact orderRef may supply missing IDs."""
     start = datetime.combine(now.astimezone(_ET).date() - timedelta(days=1), time(20), _ET)
-    request = ExecutionFilter(acctCode=account, time=start.astimezone(timezone.utc).strftime("%Y%m%d %H:%M:%S UTC"))
-    rows = _load_recent_executions(ib, execution_filter=request, require_response=True)
+    rows = _recent_executions(ib, account, start)
     for fill in rows:
         ex = fill.execution
         if link := links.get(getattr(ex, "orderRef", "")):

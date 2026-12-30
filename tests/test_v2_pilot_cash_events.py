@@ -1,6 +1,6 @@
 """Offline pilot reconciliation against synthetic Activity Flex statements."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from xml.etree import ElementTree as ET
 
@@ -40,7 +40,7 @@ def _report(*rows: ET.Element, conflicting_section: str | None = None) -> FlexRe
     return FlexReport("synthetic", ET.tostring(root))
 
 
-def _check(delta: str, *rows: ET.Element, before=None, after=None, fills=(),
+def _check(delta: str, *rows: ET.Element, before=None, after=None, fills=(), last_held=None,
            conflicting_section=None) -> CashEventResult:
     return reconcile_cash_events(
         Decimal(delta),
@@ -49,6 +49,7 @@ def _check(delta: str, *rows: ET.Element, before=None, after=None, fills=(),
         previous_positions={"AAA": 10} if before is None else before,
         current_positions={"AAA": 10} if after is None else after,
         fills=fills,
+        last_held=last_held,
         account_id="synthetic",
         report=_report(*rows, conflicting_section=conflicting_section) if rows else None,
     )
@@ -58,6 +59,16 @@ def test_dividend_and_withholding():
     assert _check("3.25", _cash()).explained
     assert _check("2.55", _cash(), _cash("-0.70", "Withholding Tax")).explained
     assert _check("-0.70", _cash("-0.70", "Withholding Tax")).explained
+
+
+@pytest.mark.parametrize("days", [-1, 0, 1, 60, 61])
+def test_recent_holding_only_explains_dividend_and_tax(days):
+    held = {"AAA": datetime(2026, 1, 5).date() - timedelta(days=days)}
+    args = dict(before={}, after={}, last_held=held)
+    result = _check("2.55", _cash(), _cash("-0.70", "Withholding Tax"), **args)
+    assert result.explained == (0 <= days <= 60)
+    assert not _check("3.25", _cash(kind="Other"), **args).explained
+    assert not _check("3.25", _cash(symbol="BBB"), **args).explained
 
 
 def test_cash_change_requires_exact_amount_and_held_symbol():

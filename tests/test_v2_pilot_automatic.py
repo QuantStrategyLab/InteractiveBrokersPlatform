@@ -208,9 +208,9 @@ def _bridge(old, now, rows, sells):
     for row in entries:
         row.set("transactionID", day.isoformat() + row.get("transactionID"))
     ledger = booked(statement, old, day)
-    m = SimpleNamespace(report=report(), sessions={day: (None, old.observed_at + timedelta(hours=3))})
+    m = SimpleNamespace(report=report())
     fills = [PilotFill("QLD", -1, D(19))] if sells else []
-    positions, cash = movements(m, old, day, fills, ledger)
+    positions, cash = movements(m, old, old.observed_at + timedelta(hours=3), fills, ledger)
     return decode(encode(replace(old, ledger=ledger, trade_date=now.date(), flex_through=day,
                                  observed_at=now, positions=positions, cash_usd=cash)))
 

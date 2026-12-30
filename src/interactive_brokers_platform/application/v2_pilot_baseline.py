@@ -49,6 +49,7 @@ def encode(b: PilotBaseline) -> dict[str, Any]:
         flex_through=b.flex_through.isoformat(), observed_at=b.observed_at.astimezone(_ET).isoformat(),
         cash_usd=format(exact_decimal(b.cash_usd, "cash"), "f"), positions=dict(b.positions),
         execution_ids=sorted(b.execution_ids), **({"ledger": b.ledger} if b.ledger is not None else {}),
+        **({"last_held": {s: day.isoformat() for s, day in b.last_held.items()}} if b.last_held else {}),
     )
 
 
@@ -62,8 +63,11 @@ def decode(data: dict[str, Any]) -> PilotBaseline:
         amount(data["day_start_nav_usd"]), amount(data["realized_offset_usd"]), amount(data["initial_unrealized_usd"]),
         date.fromisoformat(data["flex_through"]), _time(data["observed_at"]).astimezone(_ET),
         amount(data["cash_usd"]), MappingProxyType(positions.copy()), frozenset(ids), data.get("ledger"),
+        MappingProxyType({s: date.fromisoformat(day) for s, day in data.get("last_held", {}).items()}),
     )
-    require(b.pilot_start <= b.trade_date == b.observed_at.date() and b.flex_through < b.trade_date)
+    require(all(s and b.pilot_start <= day <= b.flex_through for s, day in b.last_held.items()))
+    require(b.pilot_start <= b.trade_date and b.flex_through < b.trade_date)
+    require(b.observed_at.date() == b.trade_date or b.ledger and b.observed_at.date() == b.flex_through)
     require(b.day_start_nav_usd > 0 and encode(b) == data)
     return b
 
@@ -103,7 +107,9 @@ class BaselineState:
             c = decode(item["candidate"])
             stage = Stage(c, _time(item["old_watermark"]), _digest(item["evidence_sha256"]))
             require(c.account_id == b.account_id and c.pilot_start == b.pilot_start and c.trade_date > b.trade_date)
-            require(b.observed_at <= stage.old_watermark < c.observed_at)
+            require(b.observed_at <= stage.old_watermark)
+            require(stage.old_watermark < c.observed_at or c.observed_at.date() == c.flex_through == b.trade_date
+                    and stage.old_watermark == c.observed_at)
         gap = raw["max_observation_gap_seconds"]
         require(type(gap) is int and gap > 0)
         result = cls(b, _digest(raw["registration_sha256"]), timedelta(seconds=gap), stage)

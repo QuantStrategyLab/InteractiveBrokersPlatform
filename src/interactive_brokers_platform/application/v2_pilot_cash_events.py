@@ -15,7 +15,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from xml.etree.ElementTree import Element
 
@@ -196,11 +196,16 @@ def _cash_event_value(
     previous_positions: Mapping[str, int],
     current_positions: Mapping[str, int],
     traded: set[str],
+    last_held: Mapping[str, date] | None = None,
+    reference: datetime | None = None,
 ) -> Decimal | str:
     """Return the dividend or withholding amount, or a failure reason."""
     symbol = row.get("symbol", "")
     if not (previous_positions.get(symbol) or current_positions.get(symbol) or symbol in traded):
-        return "cash_symbol_mismatch"
+        when = _event_time(row, reference) if reference else None
+        held = last_held.get(symbol) if last_held else None
+        if not held or not when or not reference or not 0 <= (when.astimezone(reference.tzinfo).date() - held).days <= 60:
+            return "cash_symbol_mismatch"
     amount = _number(row.get("amount"), fee=True)
     if amount is None:
         return "invalid_cash_amount"
@@ -237,6 +242,7 @@ def reconcile_cash_events(
     fills: Sequence[PilotFill],
     account_id: str,
     report: FlexReport | None, funds=None,
+    last_held: Mapping[str, date] | None = None,
 ) -> CashEventResult:
     """Explain (previous_at, current_at] without changing either snapshot.
 
@@ -261,7 +267,7 @@ def reconcile_cash_events(
         return CashEventResult(events)
     for row in events:
         if row.tag == "CashTransaction":
-            value = _cash_event_value(row, previous_positions, current_positions, traded)
+            value = _cash_event_value(row, previous_positions, current_positions, traded, last_held, previous_at)
             if isinstance(value, str):
                 return CashEventResult(value)
             expected_cash += value

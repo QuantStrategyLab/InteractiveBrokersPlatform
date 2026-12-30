@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any
@@ -44,28 +45,6 @@ class _SettlementConflict(PilotCapRejected):
     """Contradicting broker evidence: a real stop that needs review, unlike waiting."""
 
 
-def _check_prior_fills(
-    item: PilotOrderReservation, prior: dict, ack: dict,
-    fills: dict, persisted: tuple[PilotFill, ...], previous: Decimal,
-) -> None:
-    order = item.order
-    history = {f.execution_id: f for f in persisted if f.order_key == order.order_key}
-    if any(fills.get(eid) != old for eid, old in history.items()):
-        raise PilotCapRejected(_REVIEW)
-    # QPK retains disputed fills for turnover. Until it accepts a working
-    # order, only the original acknowledgement identifies the partial fill.
-    ids = set(ack["execution_ids"]) if item.working is None else history.keys()
-    if not ids <= fills.keys():
-        raise PilotCapRejected(_REVIEW)
-    if item.working is None and "executions" in ack and Decimal(ack["filled_quantity"]) < previous:
-        # A partial receipt can be completed only if the entire snapshot proves the prior quantity.
-        ids = fills.keys()
-    quantity = sum((fills[eid].quantity for eid in ids), Decimal(0))
-    gross = sum((fills[eid].notional_usd for eid in ids), Decimal(0))
-    if quantity != previous or _fill_average(gross, previous) != prior["observation"]["average_fill_price"]:
-        raise PilotCapRejected(_REVIEW)
-
-
 def _working_status(order, facts: PilotRiskFacts, filled: Decimal) -> str | None:
     remaining = next((o for o in facts.exposure.working if o.order_key == order.order_key), None)
     if filled == order.quantity:
@@ -95,15 +74,23 @@ def _prior_conflict(
 ) -> bool:
     if not previous:
         return False
-    # The persisted first receipt identifies the original partial fill, with or without the process-local owner.
-    ack = book.settlement._read(attempt["attempt_id"], "pilot_ack")
-    if ack is None:
+    history = {f.execution_id: f for f in persisted if f.order_key == item.order.order_key}
+    if any(fills.get(eid) != old for eid, old in history.items()):
         return True
-    try:
-        _check_prior_fills(item, attempt, ack, fills, persisted, previous)
-    except PilotCapRejected:
-        return True
-    return False
+    ids = history.keys()
+    if item.working is None:
+        ack = book.settlement._read(attempt["attempt_id"], "pilot_ack")
+        if not ack or not set(ack["execution_ids"]) <= fills.keys():
+            return True
+        ids = ack["execution_ids"]
+        if "executions" in ack and Decimal(ack["filled_quantity"]) < previous:
+            # Status can lead execDetails. Its average covers only that quantity.
+            if sum(f.quantity for f in fills.values()) > previous:
+                return False
+            ids = fills.keys()
+    gross = sum((fills[eid].notional_usd for eid in ids), Decimal(0))
+    return (sum(fills[eid].quantity for eid in ids) != previous
+            or _fill_average(gross, previous) != attempt["observation"]["average_fill_price"])
 
 
 def _judge_open(
@@ -181,6 +168,7 @@ class _OrderBook:
     ib: Any
     keys: OrderKeys
     settlement: SettlementStore
+    refresh_trades: Callable[[], set[str]] | None = None
     open_trades: tuple[Any, ...] = ()
     active: set[tuple[int, int, int, str]] = field(default_factory=set)
     active_orders: set[tuple[int, int, int, str]] = field(default_factory=set)
@@ -235,8 +223,10 @@ def _judge_terminal(
     )
     if _session_conflict(book, identity, item.order, proof, *_session_evidence(book.ib, identity)):
         return _CONFLICT
+    if "pilot_resolution" in attempt and proof.status == "Filled":
+        full = _full_fill(facts, attempt_id, item, identity, filled, gross)
+        return _completed_verdict(book, facts, item, identity, fallback=full, saved_proof=proof)
     if attempt["certainty"] == "UNKNOWN" or "pilot_resolution" in attempt:
-        # Unknown receipts and replayed resolutions still need an independent terminal.
         return _completed_verdict(book, facts, item, identity, saved_proof=proof)
     result = _completed_verdict(book, facts, item, identity, fallback=_Settlement(_Verdict.VERIFIED, proof))
     # The journal is already terminal. A matching proof permits reconciliation, never a second resolution.
@@ -264,23 +254,6 @@ def _unknown_resolution(
     return terminal.resolution if _proof_backed(facts, item, terminal.resolution) else None
 
 
-def _resolutions(
-    facts: PilotRiskFacts, unknown: dict[str, PilotOrderReservation], book: _OrderBook, attempts: dict,
-    proofs: dict[str, PilotUnknownResolution],
-) -> list[PilotUnknownResolution]:
-    found = []
-    for attempt_id, item in unknown.items():
-        try:
-            resolution = proofs.get(attempt_id) or _unknown_resolution(
-                book, facts, attempt_id, item, attempts[attempt_id])
-        except Exception:
-            # A missing terminal must not suppress provisional fills or loss latches.
-            resolution = None
-        if resolution is not None:
-            found.append(resolution)
-    return found
-
-
 def _broker_id_of(attempt: dict):
     observation = attempt.get("observation")
     return observation and observation["broker_order_id"]
@@ -301,7 +274,6 @@ class _Scan:
     attempts: dict
     facts: PilotRiskFacts
     outcomes: dict = field(default_factory=dict)
-    unknown: dict = field(default_factory=dict)
     proofs: dict = field(default_factory=dict)
     advances: list = field(default_factory=list)
     waiting: set = field(default_factory=set)
@@ -314,8 +286,12 @@ def _classify(scan: _Scan, owners: _WorkingAttempts, book: _OrderBook, attempt_i
     if broker_id and attempt["observation"]["status"] in _TERMINAL_STATUSES:
         settlement = _judge_terminal(book, scan.facts, attempt_id, item, attempt)
     elif certainty == "UNKNOWN":
-        scan.unknown[attempt_id] = item
-        return
+        try:
+            proof = _unknown_resolution(book, scan.facts, attempt_id, item, attempt)
+        except Exception:
+            # Keep observing provisional fills and losses until the broker can prove the outcome.
+            proof = None
+        settlement = _Settlement(_Verdict.VERIFIED, proof) if proof else _WAIT
     elif certainty == "KNOWN_PENDING":
         settlement = _judge_working(book, scan.facts, attempt_id, item, attempt, scan.state.fills)
     else:
@@ -325,7 +301,7 @@ def _classify(scan: _Scan, owners: _WorkingAttempts, book: _OrderBook, attempt_i
     if settlement.verdict is _Verdict.INSUFFICIENT:
         scan.waiting.add(attempt_id)
     elif settlement.resolution is not None:
-        scan.unknown[attempt_id], scan.proofs[attempt_id] = item, settlement.resolution
+        scan.proofs[attempt_id] = settlement.resolution
     else:
         scan.outcomes[attempt_id] = PilotOrderEvidence(attempt_id, broker_id, item.order.order_key)
         if settlement.advance:
@@ -351,7 +327,6 @@ def _scan_pending(guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _
         scan = _Scan(state, bound, attempts, facts)
         for attempt_id, item in bound.items():
             _classify(scan, owners, book, attempt_id, item)
-        _verify_all(scan, book)
     except Exception as exc:
         # Preserve QPK's loss observations even when the journal is unavailable.
         observation = guard.observe_pilot_risk(facts=facts)
@@ -359,17 +334,3 @@ def _scan_pending(guard: PilotReservationGuard, facts: PilotRiskFacts, owners: _
             guard.record_observation_gap()
         raise PilotCapRejected(*observation.reasons or (_REVIEW,)) from exc
     return scan
-
-
-def _verify_all(scan: _Scan, book: _OrderBook) -> None:
-    """Every attempt gets a verdict before anything is released; an unproven one is waiting."""
-    for attempt_id, item in scan.unknown.items():
-        proof = scan.proofs.get(attempt_id)
-        if proof is None:
-            proof = _resolutions(scan.facts, {attempt_id: item}, book, scan.attempts, {})
-            proof = proof[0] if proof else None
-        if proof is None:
-            scan.waiting.add(attempt_id)
-        else:
-            scan.proofs[attempt_id] = proof
-    scan.waiting.update(i for i in scan.bound if i not in scan.outcomes and i not in scan.unknown)

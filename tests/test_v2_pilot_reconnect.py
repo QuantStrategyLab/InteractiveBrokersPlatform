@@ -6,7 +6,7 @@ from decimal import Decimal
 import json
 from unittest.mock import Mock
 
-from ib_insync import Execution, OrderState, OrderStatus
+from ib_insync import IB, Execution, OrderState, OrderStatus, Trade
 import pytest
 
 from interactive_brokers_platform.application.v2_pilot_live_orders import _ack_totals
@@ -72,14 +72,25 @@ def test_reconnect_zero_fill_service_cancel_allows_requote(monkeypatch):
     assert len(pilot.ib.cancels) == 1
 
 
-def test_reconnect_partial_cancel_without_native_average_keeps_reservation(monkeypatch):
+@pytest.mark.parametrize("reported", [2, 3, 4])
+def test_reconnect_partial_cancel_requires_exact_quantity(monkeypatch, reported):
     pilot = _start(monkeypatch)
     [item] = pilot.risk.read_state().pending
     _fill_buy(pilot, 3)
-    _reconnect(pilot, 3, "ApiCancelled")
-    assert pilot.run().status == "blocked"
+    pilot.ib.executions[0].execution.price = 9.99
+    pilot.ib.values["TotalCashValue"].value = "970.01"
+    pilot.ib.values["SettledCash"].value = "960.01"
+    _reconnect(pilot, reported, "ApiCancelled")
+    result = pilot.run()
     state = pilot.risk.read_state()
-    assert state.pending == (item,) and not state.review_required and state.last_gap_at is None
+    if reported == 3:
+        assert result.status == "completed" and not state.pending
+        attempt = pilot.risk.session.read_state()["attempts"][item.attempt_id]
+        assert state.filled_turnover_usd == Decimal("29.99")
+        assert attempt["observation"]["average_fill_price"] == float(Decimal("29.99") / 3)
+    else:
+        assert result.status == "blocked" and state.pending == (item,)
+    assert not state.review_required and state.last_gap_at is None
     assert len(pilot.ib.writes) == 1
 
 
@@ -440,3 +451,85 @@ def test_incomplete_filled_ack_cannot_be_upgraded_to_six_shares(monkeypatch, pap
     _closed(pilot, 6, "Filled", callback=True)
     _assert_disputed(pilot, item, entry(signal_date=DAY, runtime=pilot.runtime), grants)
     assert pilot.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("reported", [0, 3])
+@pytest.mark.parametrize("delivery", ["both", "refresh", "session"])
+def test_cancel_and_inflight_execution(monkeypatch, reported, delivery):
+    pilot = _start(monkeypatch)
+    _tick(pilot, 301)
+    _call(pilot, 0)
+    assert len(pilot.ib.cancels) == 1
+    if reported:
+        _fill_buy(pilot, reported)
+    _reconnect(pilot, reported, "Cancelled")
+    ib = pilot.ib
+    ib.fills = ib.wrapper.ib.fills
+    complete = ib.reqCompletedOrders
+    executions = ib.reqExecutions
+    calls = []
+
+    def during(apiOnly):
+        result = complete(apiOnly)
+        calls.append("completed")
+        _fill_buy(pilot, 1)
+        row = ib.executions[-1]
+        row.execution.time = ib.now - timedelta(seconds=2)
+        if delivery != "refresh":
+            ib.wrapper.execDetails(-1, row.contract, Execution(**vars(row.execution)))
+            assert len(ib.trades()[0].fills) == reported + 1
+        if delivery == "session":
+            ib.executions.pop()
+        return result
+
+    def read(request):
+        calls.append("executions")
+        return executions(request)
+
+    ib.reqCompletedOrders, ib.reqExecutions = during, read
+    item, = pilot.risk.read_state().pending
+    assert pilot.run().status == "blocked"
+    assert calls[-2:] == ["completed", "executions"]
+    state = pilot.risk.read_state()
+    assert state.pending == (item,) and not state.review_required
+    assert pilot.risk.session.read_state()["attempts"][item.attempt_id]["certainty"] == "KNOWN_PENDING"
+
+
+@pytest.mark.parametrize("ack_execs", [False, True])
+@pytest.mark.parametrize("quantity,average", [(3, 10), (0, 10), (1, 9)])
+def test_early_partial_ack(monkeypatch, ack_execs, quantity, average):
+    pilot = Harness(monkeypatch, paper=True, smoke_complete=True)
+    _price(pilot, 10)
+    _configure(pilot, {"QLD": 0.1})
+    original = pilot.ib.placeOrder
+
+    def place(contract, order):
+        original(contract, order)
+        assert order.totalQuantity == 10
+        _fill_buy(pilot, 1)
+        sdk = IB()
+        sdk.wrapper.clientId = 1
+        trade = Trade(contract, order, OrderStatus(orderId=order.orderId, status="PendingSubmit"))
+        sdk.wrapper.trades[(1, order.orderId)] = trade
+        sdk.wrapper.orderStatus(order.orderId, "Submitted", 1, 9, average, order.permId, 0, average, 1, "")
+        if ack_execs:
+            trade.fills = pilot.ib.executions.copy()
+        return trade
+
+    pilot.ib.placeOrder = place
+    _call(pilot, 1)
+    item, = pilot.risk.read_state().pending
+    assert pilot.risk.session.read_state()["attempts"][item.attempt_id]["filled_quantity"] == 1
+    if not quantity:
+        pilot.ib.executions.clear()
+        pilot.ib.positions.clear()
+        pilot.ib.values["TotalCashValue"].value = "1000"
+    else:
+        _fill_buy(pilot, quantity - 1)
+    _reconnect(pilot, quantity, "Cancelled")
+    result = run_pilot_rehearsal(signal_date=DAY, runtime=pilot.runtime)
+    state = pilot.risk.read_state()
+    if quantity == 3:
+        assert result.status == "completed" and not state.pending and state.filled_turnover_usd == 30
+    else:
+        assert result.status == "blocked" and state.review_required and state.pending == (item,)

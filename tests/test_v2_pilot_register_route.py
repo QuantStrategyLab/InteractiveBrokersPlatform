@@ -430,3 +430,38 @@ def test_call_upload_failure_preserves_disconnect_error(service):
     assert result.status_code == 503 and result.json == {"error": "registration_failed"}
     assert service.upload.call_count == 2
     assert service.blob.call_args.args[0].startswith("paper/candidates/calls/")
+
+
+def test_registration_retry_after_signal(monkeypatch, service):
+    from datetime import timedelta
+    from interactive_brokers_platform.application import v2_pilot_registration as registration
+
+    digest = _capture_and_pin(monkeypatch, service)
+    save = registration.save_signal
+    now = NOW
+
+    def slow(*args):
+        nonlocal now
+        save(*args)
+        now += timedelta(seconds=12)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(route, "_utc_now", lambda: now)
+        mp.setattr(registration, "save_signal", slow)
+        assert service.post().json["status"] == "blocked"
+    ns = service.deployment.namespace
+    baseline = load(ns.baseline_state)
+    signal = route.PilotStore(ns.signal_state).load()
+    assert baseline[0] and baseline[0].registration_sha256 == digest and signal[1] == 1
+    assert not route.initialized(ns.capital_state)
+    with monkeypatch.context() as mp:
+        mp.setenv(PIN, "a" * 64)
+        assert service.post().status_code == 409
+    with monkeypatch.context() as mp:
+        mp.setitem(service.docs, REGISTRATION, service.docs[REGISTRATION] + b" ")
+        assert service.post().status_code == 409
+    result = service.post()
+    assert result.status_code == 200 and result.json["status"] == "completed", result.json
+    assert route.initialized(ns.capital_state) and not service.pilot.ib.writes
+    assert load(ns.baseline_state) == baseline and route.PilotStore(ns.signal_state).load() == signal
+    assert service.post().status_code == 409
