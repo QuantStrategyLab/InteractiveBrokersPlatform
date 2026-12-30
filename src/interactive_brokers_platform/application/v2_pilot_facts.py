@@ -105,6 +105,22 @@ def _check_observation(row: Any, now: datetime) -> None:
         _require(getattr(row, stamp, now) == now)
 
 
+def _loss_values(rows, account, now):
+    """Read only what the loss checks need: a broken cash feed cannot give spending authority or erase a loss."""
+    values = {}
+    for row in rows:
+        tag = row.tag.removeprefix("$LEDGER-")
+        if tag == "NetLiquidationByCurrency":
+            tag = "NetLiquidation"
+        if tag in _LOSS_TAGS and row.account == account and not row.modelCode and row.currency == "USD":
+            try:
+                _check_observation(row, now)
+            except ValueError:
+                continue
+            _merge(values, tag, row.value, True)
+    return dict.fromkeys(_TAGS, _MISSING) | values
+
+
 def _account_values(
     ib: Any, account: str, now: datetime, record: Callable | None, automatic=False, outside=False, bridge=None,
 ) -> tuple[dict[str, Decimal], bool]:
@@ -126,20 +142,7 @@ def _account_values(
     except (ValueError, ArithmeticError):
         if not automatic:
             raise
-        # A broken cash feed cannot give spending authority or erase a loss.
-        values, consistent = {}, False
-        for row in rows:
-            tag = row.tag.removeprefix("$LEDGER-")
-            if tag == "NetLiquidationByCurrency":
-                tag = "NetLiquidation"
-            if tag in _LOSS_TAGS and row.account == account and not row.modelCode and row.currency == "USD":
-                try:
-                    _check_observation(row, now)
-                except ValueError:
-                    continue
-                _merge(values, tag, row.value, automatic)
-        values = dict.fromkeys(_TAGS, _MISSING) | values
-        settled = None
+        values, consistent, settled = _loss_values(rows, account, now), False, None
     if automatic:
         if bridge:
             prior, executions = bridge

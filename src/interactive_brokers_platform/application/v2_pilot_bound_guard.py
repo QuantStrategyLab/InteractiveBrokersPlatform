@@ -110,12 +110,43 @@ def _corroborated(raw, h, limits):
     return None
 
 
+def _breach_limits(state, limits, day):
+    """The daily limit and the floor that applied before today's first breach lowered them."""
+    breach = state.history.get("breach", {}).get("day")
+    floor = -limits.cap_record.max_loss if breach == day else Decimal(state.history["floor"])
+    daily = state.max_daily_loss_usd
+    if breach and breach < day:
+        daily = min(daily, limits.lower_limits.max_daily_loss_usd)
+    return daily, floor
+
+
+def _unexplained(prior, sample):
+    """A reading of another day, or one with a cash movement that the complete reading does not repeat."""
+    movement = Decimal(prior["values"].get("movement", "NaN"))
+    return (prior["day"] != sample["day"] or prior["at"] > sample["at"]
+            or movement.is_finite() and movement and movement != Decimal(sample["values"].get("movement", "NaN")))
+
+
+def _prior_loss(state, basis, old, new, tolerance):
+    """Return the proven flow (or None), the flow to judge the loss with, and the loss basis of one reading."""
+    nav, flow_before = Decimal(old["NetLiquidation"]), Decimal(state.history["flow"])
+    # Use the completed book's P&L offsets. A transfer may have reached
+    # NAV before cash, or occurred after the disputed reading.
+    pnl = basis.pnl + sum(Decimal(old[k]) - Decimal(new[k]) for k in ("RealizedPnL", "UnrealizedPnL"))
+    delta = nav - state.initial_nav_usd - flow_before
+    flows = (basis.day_flow,)
+    if Decimal(old.get("movement", "NaN")) != basis.day_flow:
+        flows += (Decimal(old.get("confirmed", "0")),)
+    flow = next((f for f in flows if pnl.is_finite() and abs(delta - f - pnl) <= tolerance), None)
+    loss_flow = max(flows) if flow is None else flow
+    return flow, loss_flow, replace(basis, day_flow=loss_flow, pilot_flow=flow_before + loss_flow, nav=nav, pnl=pnl)
+
+
 def _prior_readings(state, facts, limits):
     """Yield only unresolved disputes (None) and corroborated losses, oldest first."""
     h = state.history
     sample = h["sample"]
     basis, errors = _LossBasis.from_facts(facts)
-    new = sample["values"]
     tolerance = limits.pnl_tolerance_usd
     if errors or basis.conflicts(state.day_start_nav_usd, state.first_day, state.initial_nav_usd, tolerance):
         for prior in h.get("disputed", []):
@@ -123,32 +154,18 @@ def _prior_readings(state, facts, limits):
         return
     # QPK lowers the floor on a first breach. Keep today's original threshold
     # when deciding which unresolved observations must survive that write.
-    breach = h.get("breach", {}).get("day")
-    floor = -limits.cap_record.max_loss if breach == sample["day"] else Decimal(h["floor"])
-    daily = state.max_daily_loss_usd
-    if breach and breach < sample["day"]:
-        daily = min(daily, limits.lower_limits.max_daily_loss_usd)
+    daily, floor = _breach_limits(state, limits, sample["day"])
     for prior in h.get("disputed", []):
-        old = prior["values"]
-        movement = Decimal(old.get("movement", "NaN"))
-        if (prior["day"] != sample["day"] or prior["at"] > sample["at"]
-                or movement.is_finite() and movement and movement != Decimal(new.get("movement", "NaN"))):
+        if _unexplained(prior, sample):
             yield prior, None
             continue
-        nav = Decimal(old["NetLiquidation"])
-        if not nav.is_finite():
+        if not Decimal(prior["values"]["NetLiquidation"]).is_finite():
             continue
-        # Use the completed book's P&L offsets. A transfer may have reached
-        # NAV before cash, or occurred after the disputed reading.
-        pnl = basis.pnl + sum(Decimal(old[k]) - Decimal(new[k]) for k in ("RealizedPnL", "UnrealizedPnL"))
-        delta = nav - state.initial_nav_usd - Decimal(h["flow"])
-        flows = (basis.day_flow,) if movement == basis.day_flow else (basis.day_flow, Decimal(old.get("confirmed", "0")))
-        flow = next((f for f in flows if pnl.is_finite() and abs(delta - f - pnl) <= tolerance), None)
-        loss_flow = max(flows) if flow is None else flow
-        if state.day_start_nav_usd + loss_flow - nav < daily and delta - loss_flow > floor:
+        flow, loss_flow, loss = _prior_loss(state, basis, prior["values"], sample["values"], tolerance)
+        if (state.day_start_nav_usd + loss_flow - loss.nav < daily
+                and loss.nav - state.initial_nav_usd - loss.pilot_flow > floor):
             continue
-        yield prior, None if flow is None else replace(
-            basis, day_flow=flow, pilot_flow=Decimal(h["flow"]) + flow, nav=nav, pnl=pnl)
+        yield prior, None if flow is None else loss
 
 
 def _confirm_movement(sample, h, limits):

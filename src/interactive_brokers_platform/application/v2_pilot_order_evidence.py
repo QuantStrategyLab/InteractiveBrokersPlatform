@@ -312,7 +312,11 @@ def _completed_verdict(
         return _WAIT if cached else fallback
     if _completion_conflict(completed, cached, expected, account, order):
         return _CONFLICT
-    trade = completed[0]
+    return _priced_completion(book, completed[0], callbacks, expected, account, order, fills, proof)
+
+
+def _priced_completion(book, trade, callbacks, expected, account, order, fills, proof) -> _Settlement:
+    """Price the completed order from its exact executions."""
     # ib_insync gives completed orders a default zero OrderStatus.
     filled = exact_decimal(trade.order.filledQuantity, "filled")
     if proof and (trade.orderStatus.status != proof.status or filled != proof.filled_quantity):
