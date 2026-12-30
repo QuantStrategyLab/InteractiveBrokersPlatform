@@ -1,16 +1,14 @@
 name: Publish IBKR Digest Settled Cash
 
 on:
+  # Started by the external timer at 10:23 UTC, Monday to Saturday, with read_once.
+  # Saturday also collects Friday's completed statement.
   workflow_dispatch:
     inputs:
       read_once:
         description: Read one configured Flex report and publish private period-end cash
         type: boolean
         default: false
-  schedule:
-    # 18:23 Singapore time, giving GitHub time to start before the next 07:00 digest.
-    # Saturday Singapore time also collects Friday's completed statement.
-    - cron: "23 10 * * 1-6"
 
 permissions: {}
 concurrency:
@@ -22,7 +20,7 @@ jobs:
     if: >-
       github.repository == 'QuantStrategyLab/InteractiveBrokersPlatform' &&
       github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-      (github.event_name == 'schedule' || inputs.read_once)
+      inputs.read_once
     runs-on: ubuntu-latest
     environment: main-credentials
     timeout-minutes: 10
