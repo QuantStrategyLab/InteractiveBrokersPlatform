@@ -14,6 +14,7 @@ from quant_platform_kit.common import _pilot_schedule as schedule
 from quant_platform_kit.common._pilot_loss_basis import _LossBasis
 from quant_platform_kit.common.execution_state import submission_binding_digest
 from quant_platform_kit.common.pilot_reservations import PilotRiskState, _execution_limits, _parse
+from quant_platform_kit.portfolio_book.weights import build_v2_simplified_target_weights
 from quant_platform_kit.risk.pilot_live_cap import _parse_state
 
 from .ibkr_flex_source import FlexReport
@@ -34,7 +35,6 @@ from .v2_pilot_run_lease import PilotStore
 from .v2_pilot_signal_inputs import signal_date_for
 from .v2_pilot_signal_state import SignalState, advance, load_signal
 from .v2_pilot_signals import checkpoint_weights
-from .v2_paper_service import build_v2_simplified_target_weights
 from quant_platform_kit.risk import load_v2_policy
 from .v2_pilot_runtime import PilotPlan
 from .v2_pilot_wiring import PilotWiring

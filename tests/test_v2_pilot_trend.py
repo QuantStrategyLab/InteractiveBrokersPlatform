@@ -70,7 +70,7 @@ def test_every_shy_basis_point():
     for bps in range(10001):
         shy = D(bps) / 10000
         original = {"SHY": shy, "SCHD": 1 - shy}
-        reference, result, debit = _transfer(original, original, False)
+        reference, result, debit = _transfer(original, original, False, D(".15"))
         assert debit == D(min(1000, max(0, bps - 1500))) / 10000
         assert result == reference and result.get("DBMF", 0) == debit
         assert result["SHY"] == shy - debit >= min(shy, D(".15"))
@@ -135,13 +135,26 @@ def test_switch_only_reduces_and_mode_binding_still_applies():
     assert any(o.symbol == "DBMF" for o in _plan({"SHY": .35}, off=True, book=_book(held=1), limits=limits).orders)
 
 
-def test_legacy_registration_bytes_and_core_intent(monkeypatch):
+@pytest.mark.parametrize("tier,exposure", [
+    ("CAPITAL_PRESERVATION", .35), ("BALANCED_COMPOUNDING", .65), ("GROWTH_COMPOUNDING", 1.),
+])
+def test_legacy_registration_bytes_and_core_intent(monkeypatch, tier, exposure):
+    from quant_platform_kit.common.pilot_reservations import _execution_limits, _parse
+
+    monkeypatch.setattr(support, "LIMITS", dict(LIMITS, risk_tier=tier, lambda_ref=exposure))
     p = support.Harness(monkeypatch, paper=True)
     initial_signal = support.initial_signal()
     text = capture(p.runtime, initial_signal)
     p.docs[REGISTRATION] = text
     p.runtime = replace(p.runtime, registration_sha256=sha256(text.encode()).hexdigest())
     assert register(p.runtime).status == "completed"
+    limits = p.runtime.approved().limits
+    raw, _ = support.GcsPilotCapStateStore(p.ns.capital_state).load()
+    saved = _parse(raw)
+    assert saved._dump() == raw and saved.execution_limits == _execution_limits(limits)
+    assert saved.execution_limits["risk_tier"] == tier and "risk_tiers" not in saved.execution_limits
+    assert states.load_signal(p.ns.signal_state, p.runtime.registration_sha256, tier) == (initial_signal, 1)
+    assert states.scaling_decision(initial_signal.scaling).lambda_eff == exposure
     baseline = load(p.ns.baseline_state)[0].baseline
     assert text.encode() == canonical_json_bytes(dict(
         schema_version=REGISTRATION, initial_signal=initial_signal.encode(), account_type="cash",
@@ -150,6 +163,12 @@ def test_legacy_registration_bytes_and_core_intent(monkeypatch):
     ))
     weights = {"QLD": .1}
     assert _plan(weights, limits=config().limits, off=True) == _plan(weights, limits=config().limits)
+    assert _plan(weights, limits=limits) == _plan(weights, limits=config().limits)
+
+
+def test_unknown_signal_tier():
+    with pytest.raises(ValueError):
+        states.SignalState.decode(dict(support.initial_signal().encode(), risk_tier="LOSS_LIMIT_33"))
 
 
 def test_core_alone_selects_fallback(monkeypatch):
@@ -178,7 +197,8 @@ def test_core_alone_selects_fallback(monkeypatch):
             assert any(o.symbol == "DBMF" for o in plan.orders) is (price == 20)
 
 
-def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z", gap=420):
+def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z", gap=420,
+           approval=LIMITS, trend=TREND):
     prices["SPY"][initial.ANCHOR] = prices["SPY"][SIGNAL] = 110.
     prices["SPY"][date(2026, 12, 31)] = 80.
     start = NOW.replace(day=31)
@@ -188,14 +208,16 @@ def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z
         cap["steps"].append(dict(step=2, max_capital="2000", max_loss="40"))
         cap.update(automatic="monthly-step-down-cash-reduce-after-expiry.v1", combined_max_loss="90")
     monkeypatch.setattr(support, "CAP", json.dumps(cap))
-    limits = _document(LIMITS | dict(
+    limits = _document(approval | dict(
         initial_nav_usd="2000", valid_until=cap["valid_until"],
         cap_record_digest=parse_pilot_cap_record(support.CAP).digest,
         max_order_notional_usd="600", max_daily_turnover_usd="2000",
     ))
+    limits["trend"] = trend
     if automatic:
         limits.update(books=["full", "simplified"])
-        limits["lower_limits"] = limits | dict(current_step=2, risk_tier="CAPITAL_PRESERVATION", lambda_ref=.35)
+        lower = "LOSS_LIMIT_15" if limits["risk_tier"].startswith("LOSS_LIMIT_") else "CAPITAL_PRESERVATION"
+        limits["lower_limits"] = limits | dict(current_step=2, risk_tier=lower, lambda_ref=.35)
     monkeypatch.setattr(support, "LIMITS", limits)
     monkeypatch.setattr(support, "NOW", start)
     monkeypatch.setattr(support, "DAY", start.date())
@@ -217,7 +239,7 @@ def _pilot(monkeypatch, prices, *, automatic=False, expiry="2027-02-10T00:00:00Z
     text = capture(p.runtime, state)
     data = json.loads(text)
     assert data["initial_signal"]["weights"] == state.weights and "DBMF" not in state.weights
-    assert data["trend"] == TREND and data["substitution_digest"] == substitution_digest(TABLE9)
+    assert data["trend"] == trend and data["substitution_digest"] == substitution_digest(TABLE9)
     p.docs[REGISTRATION] = text
     p.runtime = replace(p.runtime, registration_sha256=sha256(text.encode()).hexdigest())
     assert register(p.runtime).status == "completed"

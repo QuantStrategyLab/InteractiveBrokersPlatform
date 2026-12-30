@@ -13,16 +13,83 @@ from quant_platform_kit.common.pilot_reservations import PilotRecovery
 from quant_platform_kit.risk.pilot_execution_limits import permits
 from quant_platform_kit.risk.pilot_live_cap import parse_pilot_cap_record
 
+from interactive_brokers_platform.application import v2_pilot_signal_state as states
 from interactive_brokers_platform.application.v2_pilot_automatic import mandatory, select_book, sized
 from interactive_brokers_platform.application.v2_pilot_baseline import decode, encode
 from interactive_brokers_platform.application.v2_pilot_cash_events import PilotFill
 from interactive_brokers_platform.application.v2_pilot_flows import booked, movements
 from interactive_brokers_platform.application.v2_pilot_signal_state import _scheduled, PilotScalingState
+from tests import test_v2_pilot_trend as trend
 from tests.pilot_live_support import initial_signal
 from tests.test_v2_pilot_config import CAP, LIMITS, NOW, SPEC, config
 from tests.test_v2_pilot_facts import ACCOUNT, DAY, PRIOR, FakeIB, collect, make_guard, report
 from tests.test_v2_pilot_trend import _book, _document
 from tests.test_v2_pilot_initial_build import prices as prices  # noqa: F401
+
+
+@pytest.mark.parametrize("limit,exposure", [(15, 35), (20, 45), (25, 55), (30, 65), (35, 75), (40, 90)])
+@pytest.mark.parametrize("off", [False, True])
+def test_loss_limit_month_open(monkeypatch, prices, limit, exposure, off):
+    approval = LIMITS | dict(risk_tier=f"LOSS_LIMIT_{limit}", lambda_ref=exposure / 100)
+    p = trend._pilot(monkeypatch, prices, automatic=True, approval=approval,
+                     trend=trend.TREND | dict(shy_floor_bps=1000))
+    args = p.ns.signal_state, p.runtime.registration_sha256, p.tier
+    initial, _ = states.load_signal(*args)
+    assert states.scaling_decision(initial.scaling).lambda_eff == exposure / 100
+    close = initial.trade_date
+    prices["SPY"][close] = 120.
+    prices["XLK"][close] = 110.
+    trend._roll(p, NOW.replace(year=2027, month=1, day=4), pnl=0)
+    trend._tick(p, 60)
+    result = trend._run(p, off=off)
+    assert result.status == "completed" and result.evidence.submitted, result.reasons
+    state, _ = states.load_signal(*args)
+    assert state.last_rebalance_signal_date == close and state.regime_risk_on
+    scaling = states.scaling_decision(state.scaling)
+    assert scaling.lambda_eff == exposure / 100 and scaling.dd_eff_current == limit / 100
+    debit = D(0) if off or limit == 40 else D(".1")
+    for targets in state.book["targets"].values():
+        assert D(targets.get("DBMF", 0)) == debit
+        assert D(targets["SHY"]) == pytest.approx(1 - D(exposure) / 100 - debit, abs=D("1e-12"))
+        assert D(targets["SHY"]) >= D(".10")
+
+
+def test_loss_limit_step_down(monkeypatch, prices):
+    p = trend._pilot(monkeypatch, prices, automatic=True, approval=LIMITS | dict(risk_tier="LOSS_LIMIT_30"))
+    p.ib.values["NetLiquidation"].value = "1950"
+    trend._roll(p, NOW.replace(year=2027, month=1, day=4), pnl=-50)
+    state, _ = states.load_signal(p.ns.signal_state, p.runtime.registration_sha256, "LOSS_LIMIT_15")
+    assert state.funds["step"] == 2 and states.scaling_decision(state.scaling).lambda_eff == .35
+
+
+def test_changed_loss_limit_refused_before_orders(monkeypatch, prices):
+    from tests.test_v2_pilot_registration import _cap
+
+    p = trend._pilot(monkeypatch, prices, automatic=True, approval=LIMITS | dict(risk_tier="LOSS_LIMIT_30"))
+    saved = _cap(p)
+    document = "pilot-execution-limits.v1"
+    p.tier = "LOSS_LIMIT_40"
+    p.docs[document] = json.dumps(json.loads(p.docs[document]) | dict(risk_tier=p.tier, lambda_ref=.9))
+    p.runtime = replace(p.runtime, risk_tier=p.tier)
+    p.runtime = replace(p.runtime, paper_approval=replace(p.runtime.paper_approval, limits=p.runtime.approved().limits))
+    trend._tick(p, 60)
+    result = trend._run(p)
+    assert result.status == "blocked" and result.reasons == ("PILOT_APPROVAL_INVALID",)
+    assert not p.ib.writes and _cap(p) == saved
+
+
+@pytest.mark.parametrize("floor", [1000, 1500])
+def test_signed_floor_in_both_planners(monkeypatch, prices, floor):
+    approval = LIMITS | dict(risk_tier="LOSS_LIMIT_30")
+    p = trend._pilot(monkeypatch, prices, automatic=True, approval=approval,
+                     trend=dict(trend.TREND, shy_floor_bps=floor))
+    limits = p.runtime.approved().limits
+    core = {"SHY": D(".20"), "SCHD": D(".80")}
+    expected = {"SHY": D(floor) / 10000, "DBMF": D(2000 - floor) / 10000, "SCHD": D(".80")}
+    plan = trend._plan(core, limits=limits)
+    assert plan.is_valid and plan.targets == expected
+    targets, eligible, _ = select_book(core, core, sized(_book(), limits, None), limits, False, None)
+    assert eligible and targets == expected
 
 
 def _approval(start=NOW, replaces=None):
