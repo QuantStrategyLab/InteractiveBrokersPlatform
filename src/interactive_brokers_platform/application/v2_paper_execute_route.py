@@ -32,19 +32,21 @@ from interactive_brokers_platform.application.v2_paper_service import (
 from interactive_brokers_platform.application.v2_pre_submit_guard import PaperPositionSnapshot
 from interactive_brokers_platform.runtime_config_support import resolve_runtime_target_enabled_env
 
+from .v2_pilot_probes import (
+    HALT_MARKER_GCS_URI_ENV,
+    PAPER_PORTS, _halt_marker_location, _utc_now, load_halt_marker,
+)
+
 LOGGER = logging.getLogger(__name__)
 SCHEMA = "qsl.ibkr.v2_paper_execute_response.v1"
 EXECUTE_FLAG_ENV = "IBKR_V2_PAPER_EXECUTE_ENABLED"
-HALT_MARKER_GCS_URI_ENV = "IBKR_V2_PAPER_HALT_MARKER_GCS_URI"
 DRY_RUN_ENV = "IBKR_DRY_RUN_ONLY"
 CASH_ONLY_ENV = "IBKR_CASH_ONLY_EXECUTION"
 FROZEN_NAV_ENV = "IBKR_V2_PAPER_FROZEN_NAV_USD"
 RISK_TIER = "BALANCED_COMPOUNDING"
-PAPER_PORTS = frozenset({4002, 7497})
 DEFAULT_TIF = "DAY"
 _BOUND_PAPER_ACCOUNT_RE = re.compile(r"^DU(?:R)?[0-9]+$")
 _EXTRA_KEYS = frozenset({"dry_run", "order_type"})
-_GCS_PREFIX = "gs:" + "//"
 _TERMINAL_ORDER_STATUSES = frozenset({"filled", "cancelled", "apicancelled", "inactive"})
 
 
@@ -54,10 +56,6 @@ def _refused(reason: str):
 
 def _rejected(reason: str, **details: Any):
     return _json_response({"status": "rejected", "reason": reason, **details}, 400)
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
 
 
 def _strict_true(name: str) -> bool:
@@ -204,29 +202,6 @@ def _response_payload(
         "target_weights": {k: float(v) for k, v in sorted(plan.effective_target_weights.items())},
         "order_intents_preview": _intents_preview(plan),
     }
-
-
-def _halt_marker_location(uri: str | None = None) -> tuple[str, str] | None:
-    raw = os.environ.get(HALT_MARKER_GCS_URI_ENV) if uri is None else uri
-    if not isinstance(raw, str) or not raw.startswith(_GCS_PREFIX):
-        return None
-    if any(character in raw for character in (" ", "\t", "\n", "\r", "?", "#")):
-        return None
-    bucket, _, blob = raw[len(_GCS_PREFIX):].partition("/")
-    return (bucket, blob) if bucket and blob and not blob.startswith("/") else None
-
-
-def load_halt_marker(uri: str | None = None) -> object | None:
-    """Fetch the central halt marker, returning ``None`` on every uncertainty."""
-    location = _halt_marker_location(uri)
-    if location is None:
-        return None
-    try:
-        from .v2_pilot_storage import storage_client
-        return storage_client().bucket(location[0]).blob(location[1]).download_as_text()
-    except Exception as exc:  # noqa: BLE001 - a missing marker fails closed downstream
-        LOGGER.warning("v2_paper_halt_marker_unavailable error_type=%s", type(exc).__name__)
-        return None
 
 
 def _probe_heartbeat(ib: Any, connect_elapsed_ms: float, moment: datetime) -> dict[str, Any]:

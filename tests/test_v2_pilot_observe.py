@@ -18,7 +18,7 @@ from quant_platform_kit.common.pilot_reservations import PilotReservationGuard
 from quant_platform_kit.common.strategy_release import StrategyReleaseIdentity
 from quant_platform_kit.risk.broker_heartbeat import evaluate_broker_heartbeat
 
-from interactive_brokers_platform.application import v2_paper_autonomous_route, v2_pilot_quotes, v2_pilot_status
+from interactive_brokers_platform.application import v2_pilot_probes, v2_pilot_quotes, v2_pilot_status
 from interactive_brokers_platform.application.v2_pilot_assembly import build_pilot_runtime
 from interactive_brokers_platform.application.v2_pilot_config import PilotRuntimeConfig
 from interactive_brokers_platform.application.v2_pilot_coverage import TradeConfirmations
@@ -44,7 +44,7 @@ from tests.test_v2_pilot_status import _wiring
 def isolated(monkeypatch):
     monkeypatch.setattr(v2_pilot_quotes, "_last_request", {})
     monkeypatch.setattr(v2_pilot_status, "_SOURCES", {})
-    monkeypatch.setattr(v2_paper_autonomous_route, "_utc_now", lambda: NOW)
+    monkeypatch.setattr(v2_pilot_probes, "_utc_now", lambda: NOW)
 
 
 def _wired(p, readonly=True):

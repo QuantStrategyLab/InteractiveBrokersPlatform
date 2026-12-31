@@ -55,10 +55,7 @@ import pandas as pd
 import requests
 from flask import Flask, request
 
-try:
-    from quant_platform_kit.cloud import get_compute_discovery
-except ImportError:
-    get_compute_discovery = None
+from .application.v2_pilot_gateway import get_compute_discovery
 
 from interactive_brokers_platform.application.cycle_result import coerce_strategy_cycle_result
 from interactive_brokers_platform.application.execution_receipt_adapter import (
@@ -171,40 +168,20 @@ from interactive_brokers_platform.application.http_routes import (
     health_impl,
 )
 
+from .application import v2_pilot_gateway as gateway
+from .application.v2_pilot_gateway import (
+    DEFAULT_LIMIT_BUY_PREMIUM_BY_SYMBOL, _load_limit_buy_premium_by_symbol,
+    get_ib_connect_timeout_seconds, get_project_id,
+)
+from .v2_pilot_profiles import strategy_lists_and_period
+
 EXPECTED_EXECUTION_GUARD_REASON_PREFIXES = ('pending_orders_detected:', 'same_day_fills_detected:', 'same_day_execution_locked:')
 
-def get_project_id():
-    try:
-        from quant_platform_kit.cloud import get_deployment_context
-        return get_deployment_context().project_id
-    except Exception:
-        return main.os.getenv('GOOGLE_CLOUD_PROJECT')
-
 def get_ib_gateway_ip_mode():
-    raw_value = main.os.getenv('IB_GATEWAY_IP_MODE')
-    if raw_value is None and 'RUNTIME_SETTINGS' in globals():
-        raw_value = main.RUNTIME_SETTINGS.ib_gateway_ip_mode
-    return main.resolve_ib_gateway_ip_mode(raw_value, logger=lambda message: print(message, flush=True))
+    return gateway.get_ib_gateway_ip_mode(main)
 
 def resolve_gce_instance_ip(instance_name, zone):
-    gateway_project = getattr(main.RUNTIME_SETTINGS, 'ib_gateway_project_id', None)
-    if not main.get_compute_discovery:
-        if gateway_project:
-            raise main.IBKRGatewayUnavailableError(f'GCE Gateway discovery unavailable for configured project {gateway_project}')
-        print(f'quant_platform_kit.cloud not installed, using {instance_name} as host directly', flush=True)
-        return instance_name
-    try:
-        ip_mode = main.get_ib_gateway_ip_mode()
-        project = gateway_project or main.get_project_id()
-        host = main.get_compute_discovery().resolve_instance_ip(instance_name, zone, project_id=project, prefer_internal=ip_mode == 'internal')
-        if gateway_project and (not host or host == instance_name):
-            raise ValueError('GCE Gateway discovery returned no address')
-        return host
-    except Exception as exc:
-        if gateway_project:
-            raise main.IBKRGatewayUnavailableError(f'GCE Gateway address unavailable in configured project {gateway_project}') from None
-        print(f'GCE resolve failed for {instance_name}: {exc}, using as hostname', flush=True)
-    return instance_name
+    return gateway.resolve_gce_instance_ip(main, instance_name, zone)
 
 def _publish_ib_host(value):
     """Keep the main facade IB_HOST binding aligned with runtime_wiring."""
@@ -222,17 +199,7 @@ def _publish_ib_host(value):
         main_module.__dict__["IB_HOST"] = value
 
 def get_ib_host():
-    global IB_HOST
-    if IB_HOST:
-        return IB_HOST
-    host = main.RUNTIME_SETTINGS.ib_gateway_instance_name
-    zone = main.RUNTIME_SETTINGS.ib_gateway_zone
-    if getattr(main.RUNTIME_SETTINGS, 'ib_gateway_project_id', None) and (not zone):
-        raise main.IBKRGatewayUnavailableError('GCE Gateway zone is required when a Gateway project is configured')
-    if zone:
-        host = main.resolve_gce_instance_ip(host, zone)
-    _publish_ib_host(host)
-    return host
+    return gateway.get_ib_host(main)
 
 def refresh_ib_host():
     """Refresh a zoned gateway address while retaining last-known-good state."""
@@ -263,18 +230,6 @@ def get_ib_port():
     if configured_port is not None:
         return configured_port
     return 4002 if main.get_ib_gateway_mode() == 'paper' else 4001
-
-def get_ib_connect_timeout_seconds():
-    raw_value = main.os.getenv('IBKR_CONNECT_TIMEOUT_SECONDS', '60')
-    try:
-        timeout_seconds = int(raw_value)
-    except (TypeError, ValueError):
-        print(f'Invalid IBKR_CONNECT_TIMEOUT_SECONDS={raw_value!r}; using 60', flush=True)
-        return 60
-    if timeout_seconds <= 0:
-        print(f'Invalid IBKR_CONNECT_TIMEOUT_SECONDS={raw_value!r}; using 60', flush=True)
-        return 60
-    return timeout_seconds
 
 def get_positive_int_env(name, default):
     raw_value = main.os.getenv(name, str(default))
@@ -384,10 +339,8 @@ SIGNAL_EFFECTIVE_AFTER_TRADING_DAYS = getattr(getattr(STRATEGY_RUNTIME.runtime_a
 FEATURE_RUNTIME_PARAMETERS = dict(STRATEGY_RUNTIME.runtime_config)
 STRATEGY_RUNTIME_CONFIG = dict(STRATEGY_RUNTIME.merged_runtime_config)
 SAFE_HAVEN = str(STRATEGY_RUNTIME_CONFIG.get('safe_haven') or 'BIL')
-RANKING_POOL = list(STRATEGY_RUNTIME_CONFIG.get('ranking_pool', ()))
-CANARY_ASSETS = list(STRATEGY_RUNTIME_CONFIG.get('canary_assets', ()))
+RANKING_POOL, CANARY_ASSETS, SMA_PERIOD = strategy_lists_and_period(STRATEGY_RUNTIME_CONFIG)
 TOP_N = STRATEGY_RUNTIME_CONFIG.get('top_n')
-SMA_PERIOD = int(STRATEGY_RUNTIME_CONFIG.get('sma_period', 200))
 CANARY_BAD_THRESHOLD = STRATEGY_RUNTIME_CONFIG.get('canary_bad_threshold')
 REBALANCE_MONTHS = STRATEGY_RUNTIME_CONFIG.get('rebalance_months')
 FEATURE_SNAPSHOT_PATH = RUNTIME_SETTINGS.feature_snapshot_path
@@ -406,37 +359,11 @@ CASH_ONLY_EXECUTION = getattr(RUNTIME_SETTINGS, 'cash_only_execution', True)
 CASH_RESERVE_FLOOR_USD = getattr(STRATEGY_RUNTIME, 'cash_reserve_floor_usd', 0.0)
 REBALANCE_THRESHOLD_RATIO = STRATEGY_RUNTIME.rebalance_threshold_ratio
 LIMIT_BUY_PREMIUM = 1.005
-DEFAULT_LIMIT_BUY_PREMIUM_BY_SYMBOL = {'SOXL': 1.015, 'TQQQ': 1.01}
 SELL_SETTLE_DELAY_SEC = 3
 HIST_DATA_PACING_SEC = 0.5
 SEPARATOR = '━━━━━━━━━━━━━━━━━━'
 
-def _load_limit_buy_premium_by_symbol(*env_names: str) -> dict[str, float]:
-    raw_value = ''
-    for env_name in env_names:
-        value = main.os.getenv(env_name)
-        if value and value.strip():
-            raw_value = value.strip()
-            break
-    if not raw_value:
-        return dict(main.DEFAULT_LIMIT_BUY_PREMIUM_BY_SYMBOL)
-    try:
-        payload = main.json.loads(raw_value)
-    except main.json.JSONDecodeError as exc:
-        raise ValueError(f'Invalid limit buy premium map JSON: {raw_value!r}') from exc
-    if not isinstance(payload, dict):
-        raise ValueError('Limit buy premium map must be a JSON object keyed by symbol.')
-    parsed: dict[str, float] = {}
-    for symbol, premium in payload.items():
-        symbol_text = str(symbol or '').strip().upper()
-        if not symbol_text:
-            continue
-        premium_value = float(premium)
-        if premium_value <= 0.0:
-            raise ValueError(f'Limit buy premium for {symbol_text} must be positive.')
-        parsed[symbol_text] = premium_value
-    return parsed
-LIMIT_BUY_PREMIUM_BY_SYMBOL = _load_limit_buy_premium_by_symbol('IBKR_LIMIT_BUY_PREMIUM_BY_SYMBOL_JSON', 'LIMIT_BUY_PREMIUM_BY_SYMBOL_JSON')
+LIMIT_BUY_PREMIUM_BY_SYMBOL = _load_limit_buy_premium_by_symbol(*gateway.LIMIT_PREMIUM_ENV)
 
 def t(key, **kwargs):
     return main.build_translator(main.NOTIFY_LANG)(key, **kwargs)

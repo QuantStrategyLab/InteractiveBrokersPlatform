@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from flask import request
 import pandas_market_calendars as mcal
-from quant_platform_kit.common.observability_contracts import build_broker_heartbeat_observation
 from quant_platform_kit.risk import advance_flow_adjusted_hwm, estimate_ibkr_commission_usd
 from quant_platform_kit.risk.broker_heartbeat import evaluate_broker_heartbeat
 from quant_platform_kit.risk.capital_scaling import advance_capital_scaling
@@ -40,6 +39,8 @@ from interactive_brokers_platform.application.v2_paper_service import _nav_s_for
 from interactive_brokers_platform.application.v2_paper_state_store import (
     GcsV2CycleClaimStore, GcsV2HwmStateStore, compute_intents_digest,
 )
+
+from .v2_pilot_probes import _observation, vps_probe_heartbeat
 
 LOGGER = logging.getLogger(__name__)
 _NY = ZoneInfo("America/New_York")
@@ -195,15 +196,6 @@ class _AutonomousOrders:
             report = _PaperOrderDelegate(guarded, self.account, wait_seconds=0).submit_order(order)
             self.remaining = guarded.remaining_buying_power - order.quantity * order.limit_price
             return report
-
-
-def _observation(source, latency):
-    return build_broker_heartbeat_observation(source, "ok", _utc_now(), latency)
-
-
-def vps_probe_heartbeat(started: float) -> dict[str, object]:
-    """Measure QPK's TCP preflight and Gateway login once per connection."""
-    return _observation("vps_probe", (perf_counter() - started) * 1000)
 
 
 def observe_broker_heartbeats(ib, vps, data):

@@ -15,9 +15,10 @@ from interactive_brokers_platform.application._execution_settled_cash import (
     _invalid_cash_update,
     _matches_account,
     _settled_amount,
-    _settled_cash_from_rows,
 )
-from interactive_brokers_platform.application.broker_reconciliation import (
+from .v2_pilot_broker_reads import (
+    SETTLED_CASH_MAX_AGE_SECONDS, SETTLED_CASH_REFRESH_TIMEOUT_SECONDS,
+    _facade_attr, _normalize_account_ids, _settled_cash_for_currency,
     IBKRReconciliationReadError,
     load_read_only_open_trades,
 )
@@ -28,11 +29,6 @@ from quant_platform_kit.common.quantity import (
     normalize_order_quantity,
 )
 
-
-def _facade_attr(name: str, default: Any) -> Any:
-    import sys
-    mod = sys.modules.get("interactive_brokers_platform.application.execution_service")
-    return getattr(mod, name, default) if mod is not None else default
 
 def get_market_prices(
     ib,
@@ -168,21 +164,6 @@ def _record_order_outcome(
     return "failed"
 
 
-def _normalize_account_ids(account_ids=None) -> tuple[str, ...]:
-    if account_ids is None:
-        return ()
-    if isinstance(account_ids, str):
-        candidates = [account_ids]
-    else:
-        candidates = list(account_ids)
-    normalized = []
-    for candidate in candidates:
-        text = str(candidate or "").strip()
-        if text:
-            normalized.append(text)
-    return tuple(dict.fromkeys(normalized))
-
-
 def _resolve_order_account_id(account_ids=None) -> str | None:
     normalized = _normalize_account_ids(account_ids)
     if len(normalized) > 1:
@@ -230,10 +211,6 @@ def _cash_value_for_currency(account_values, *, currency: str, account_ids=None)
                 matched = True
                 break
     return total if matched else None
-
-
-SETTLED_CASH_MAX_AGE_SECONDS = 30.0
-SETTLED_CASH_REFRESH_TIMEOUT_SECONDS = 10.0
 
 
 def _floor_order_quantity(quantity, *, quantity_step):
@@ -359,73 +336,6 @@ class _SettledCashDeadlineIB:
             # conservative UNKNOWN outcome instead of fabricating a rejection.
             raise RuntimeError("settled_cash_stale: refusing IBKR placeOrder")
         return self._ib.placeOrder(contract, order)
-
-
-def _settled_cash_for_currency(ib, *, currency, account_ids=None, sources=None) -> float | None:
-    """Require settlement updates received during a completed, bounded refresh.
-
-    accountValues() is only a cache. Its contents, and a refresh completion
-    without a matching settlement update, cannot establish spending authority.
-    """
-    selected = _normalize_account_ids(account_ids)
-    event = getattr(ib, "accountValueEvent", None)
-    refresh = getattr(ib, "reqAccountUpdates", None)
-    if (
-        not callable(refresh) or not callable(getattr(event, "connect", None))
-        or not callable(getattr(event, "disconnect", None))
-    ):
-        return None
-    original_timeout = getattr(ib, "RequestTimeout", 0)
-    original_raise_errors = getattr(ib, "RaiseRequestErrors", False)
-    rows = []
-
-    def observe(row):
-        rows.append((row, time.monotonic()))
-
-    try:
-        # Preview callers may omit routing. Cache rows can identify the one
-        # account to refresh, but their amounts never provide the buy budget.
-        if not selected:
-            selected = tuple(dict.fromkeys(
-                str(getattr(row, "account", "") or "").strip()
-                for row in ib.accountValues() or ()
-                if str(getattr(row, "account", "") or "").strip()
-            ))
-        if len(selected) != 1:
-            return None
-        timeout = _coerce_float(original_timeout)
-        ib.RequestTimeout = (
-            min(timeout, SETTLED_CASH_REFRESH_TIMEOUT_SECONDS)
-            if timeout is not None and math.isfinite(timeout) and timeout > 0
-            else SETTLED_CASH_REFRESH_TIMEOUT_SECONDS
-        )
-        ib.RaiseRequestErrors = True
-        # Connecting already subscribed. A repeated subscription can stay silent.
-        ib.client.reqAccountUpdates(False, selected[0])
-        event.connect(observe)
-        started = time.monotonic()
-        # Pinned ib_insync blocks until accountDownloadEnd or raises on timeout.
-        refresh(selected[0])
-        completed = time.monotonic()
-        if not 0 <= completed - started <= SETTLED_CASH_MAX_AGE_SECONDS:
-            return None
-        now = _facade_attr('datetime', datetime).now(timezone.utc)
-        return _settled_cash_from_rows(
-            rows,
-            currency=currency,
-            selected=selected,
-            completed=completed,
-            now=now,
-            max_age=SETTLED_CASH_MAX_AGE_SECONDS,
-            sources=sources,
-        )
-    except Exception:
-        # Missing API, incomplete refresh and broker read errors stay unknown.
-        return None
-    finally:
-        event.disconnect(observe)
-        ib.RequestTimeout = original_timeout
-        ib.RaiseRequestErrors = original_raise_errors
 
 
 def _available_funds_for_currency(account_values, *, currency: str, account_ids=None) -> float | None:

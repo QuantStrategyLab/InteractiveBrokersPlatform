@@ -13,14 +13,12 @@ from quant_platform_kit.common.strategy_contracts import build_execution_timing_
 from quant_platform_kit.common.strategy_plugins import attach_strategy_plugin_metadata
 from quant_platform_kit.risk.contracts import SmallAccountRiskHoldPolicy
 
-from interactive_brokers_platform.runtime_config_support import (
-    PlatformRuntimeSettings,
-    load_russell_regime_configuration,
+from .runtime_config_support import PlatformRuntimeSettings, load_russell_regime_configuration
+from .v2_pilot_profiles import (
+    DEFAULT_CASH_RESERVE_RATIO, DEFAULT_REBALANCE_THRESHOLD_RATIO, _FEATURE_SNAPSHOT_INPUT,
+    regime_overrides,
 )
 
-DEFAULT_CASH_RESERVE_RATIO = 0.0
-DEFAULT_REBALANCE_THRESHOLD_RATIO = 0.02
-_FEATURE_SNAPSHOT_INPUT = "feature_snapshot"
 DCA_PROFILES = frozenset({"nasdaq_sp500_smart_dca", "ibit_smart_dca"})
 IBIT_ZSCORE_EXIT_PROFILE = "ibit_smart_dca"
 _MARKET_HISTORY_INPUT = "market_history"
@@ -485,11 +483,7 @@ def _build_snapshot_close_map(
 
 
 def _build_runtime_overrides(runtime_settings: PlatformRuntimeSettings) -> dict[str, Any]:
-    overrides: dict[str, Any] = {}
-    if runtime_settings.strategy_profile == "russell_top50_leader_rotation":
-        evidence = load_russell_regime_configuration(runtime_settings.strategy_config_path)
-        if "market_regime_control_expected" in evidence:
-            overrides["market_regime_control_expected"] = evidence["market_regime_control_expected"]
+    overrides = regime_overrides(runtime_settings)
     reserved_cash_floor_usd = getattr(runtime_settings, "reserved_cash_floor_usd", 0.0)
     reserved_cash_ratio = getattr(runtime_settings, "reserved_cash_ratio", None)
     if float(reserved_cash_floor_usd or 0.0) > 0.0:

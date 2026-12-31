@@ -47,6 +47,7 @@ from quant_platform_kit.common.runtime_inputs import (
 )
 from quant_platform_kit.risk.contracts import RuntimeRiskLimits, SmallAccountRiskHoldPolicy
 from interactive_brokers_platform.runtime_config_support import PlatformRuntimeSettings, load_russell_regime_configuration
+from .v2_pilot_profiles import load_runtime_parameters, resolve_profile_config
 from quant_strategies.signals import resolve_external_market_signal_inputs
 from interactive_brokers_platform.strategy_loader import (
     load_strategy_definition,
@@ -1392,16 +1393,7 @@ class LoadedStrategyRuntime:
         return _build_snapshot_close_map(feature_snapshot, managed_symbols=managed_symbols)
 
     def load_runtime_parameters(self) -> dict[str, Any]:
-        runtime_loader = self.runtime_adapter.runtime_parameter_loader
-        if not callable(runtime_loader):
-            return {}
-        return dict(
-            runtime_loader(
-                config_path=self.runtime_settings.strategy_config_path,
-                logger=self.logger,
-            )
-            or {}
-        )
+        return load_runtime_parameters(self.runtime_adapter, self.runtime_settings, self.logger)
 
 
 def load_strategy_runtime(
@@ -1419,39 +1411,9 @@ def load_strategy_runtime(
         runtime_settings=runtime_settings,
         logger=logger,
     )
-    # Validate platform evidence before the legacy parameter loader can log errors.
-    runtime_overrides = _build_runtime_overrides(runtime_settings)
-    runtime_config: dict[str, Any] = {}
-    if (
-        _FEATURE_SNAPSHOT_INPUT in frozenset(entrypoint.manifest.required_inputs)
-        or runtime_settings.strategy_config_path
-    ):
-        runtime_config = runtime.load_runtime_parameters()
-    runtime_config.update(runtime_overrides)
-
-    merged_runtime_config = dict(entrypoint.manifest.default_config)
-    merged_runtime_config.update(runtime_config)
-    strategy_cash_reserve_ratio = float(
-        merged_runtime_config.get(
-            "execution_cash_reserve_ratio",
-            DEFAULT_CASH_RESERVE_RATIO,
-        )
+    runtime_config, merged_runtime_config, strategy_cash_reserve_ratio, strategy_rebalance_threshold_ratio = (
+        resolve_profile_config(entrypoint, runtime_settings, _build_runtime_overrides(runtime_settings), runtime.load_runtime_parameters)
     )
-    strategy_rebalance_threshold_ratio = float(
-        merged_runtime_config.get(
-            "execution_rebalance_threshold_ratio",
-            merged_runtime_config.get(
-                "rebalance_threshold_ratio",
-                DEFAULT_REBALANCE_THRESHOLD_RATIO,
-            ),
-        )
-    )
-    platform_cash_reserve_ratio = runtime_settings.reserved_cash_ratio
-    if platform_cash_reserve_ratio is not None:
-        strategy_cash_reserve_ratio = max(
-            strategy_cash_reserve_ratio,
-            float(platform_cash_reserve_ratio),
-        )
     return LoadedStrategyRuntime(
         entrypoint=entrypoint,
         runtime_adapter=runtime_adapter,

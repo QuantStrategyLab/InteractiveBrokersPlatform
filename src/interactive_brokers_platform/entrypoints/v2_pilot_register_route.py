@@ -13,7 +13,7 @@ from quant_platform_kit.common.jsonio import strict_json_loads
 from quant_platform_kit.markets.sessions import resolve_market_session
 
 from .v2_pilot_execute_route import finish_call
-from ..application.v2_paper_execute_route import _utc_now
+from ..application.v2_pilot_probes import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_baseline import BaselineState, encode, initialized
 from ..application.v2_pilot_facts import _ET
