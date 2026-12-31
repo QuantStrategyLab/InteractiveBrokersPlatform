@@ -222,3 +222,70 @@ def test_unknown_order_after_renewal_still_requires_reconciliation(monkeypatch):
     item = _unknown_submission(pilot, "timeout")
     assert pilot.run().status == "blocked"
     assert len(pilot.ib.writes) == 1 and pilot.risk.read_state().pending == (item,)
+
+
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_successor_pin_mounts_register_route_without_switch(strategy_module_factory, mode):
+    from tests.test_v2_pilot_register_route import FLAG, PATH, _settings_for
+
+    settings = _settings_for(mode) | {FLAG: None, PREFIX + "SUCCESSOR_SHA256": "a" * 64}
+    main = strategy_module_factory(**settings)
+    assert PATH in {rule.rule for rule in main.app.url_map.iter_rules()}
+
+
+@pytest.mark.parametrize("service", ["paper", "live"], indirect=True)
+@pytest.mark.parametrize("enabled", [True, False])
+def test_pending_renewal_outside_session_is_ops_only(monkeypatch, service, enabled):
+    from interactive_brokers_platform.entrypoints import v2_pilot_register_route as route
+    from tests.test_v2_pilot_register_route import FLAG, OPS_CLAIMS
+
+    _capture_and_pin(monkeypatch, service)
+    assert service.post().json["status"] == "completed"
+    pin_successor(monkeypatch, service)
+    monkeypatch.setenv(PREFIX + "SUCCESSOR_SHA256", "a" * 64)
+    if not enabled:
+        monkeypatch.delenv(FLAG)
+    monkeypatch.setattr(route, "_utc_now", lambda: NOW.replace(hour=22))
+    calendar = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(route, "resolve_market_session", calendar)
+    service.connect.reset_mock()
+    service.verifier.return_value = CLAIMS
+    assert service.post().status_code == 403
+    service.verifier.return_value = OPS_CLAIMS
+    result = service.post()
+    assert result.status_code == 200 and result.json["status"] == "completed"
+    assert service.post().status_code == 409
+    calendar.assert_not_called()
+    service.connect.assert_called_once()
+    assert service.connect.call_args.kwargs["readonly"] and not service.pilot.ib.writes
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_successor_alone_cannot_capture_or_initialize(monkeypatch, service, pinned):
+    from tests.test_v2_pilot_register_route import FLAG
+
+    if pinned:
+        _capture_and_pin(monkeypatch, service)
+    monkeypatch.delenv(FLAG)
+    monkeypatch.setenv(PREFIX + "SUCCESSOR_SHA256", "a" * 64)
+    service.connect.reset_mock()
+    result = service.post()
+    assert result.status_code == 409 and result.json == {"error": "already_registered"}
+    service.connect.assert_not_called()
+    assert not service.bucket.documents
+
+
+def test_successor_renewal_requires_receipts_before_any_write(monkeypatch, service):
+    from tests.test_v2_pilot_register_route import FLAG
+
+    _capture_and_pin(monkeypatch, service)
+    assert service.post().json["status"] == "completed"
+    pin_successor(monkeypatch, service)
+    monkeypatch.delenv(FLAG)
+    monkeypatch.setenv(PREFIX + "SUCCESSOR_SHA256", "a" * 64)
+    monkeypatch.delenv(PREFIX + "RECEIPTS")
+    service.connect.reset_mock()
+    before = dict(service.bucket.generations)
+    assert service.post().status_code == 503
+    service.connect.assert_not_called()
+    assert service.bucket.generations == before

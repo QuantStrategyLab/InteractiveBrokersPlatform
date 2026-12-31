@@ -1,4 +1,4 @@
-"""Owner-triggered ops entry for first-session pilot registration."""
+"""Owner-triggered ops entry for pilot registration and renewal."""
 
 from dataclasses import asdict
 from datetime import date
@@ -29,7 +29,7 @@ from ..application.v2_pilot_wiring_config import PREFIX, REGISTRATION, PilotWiri
 
 
 def _enabled_mode(main) -> str | None:
-    if os.getenv(PREFIX + "REGISTER_ENABLED") == "true":
+    if os.getenv(PREFIX + "REGISTER_ENABLED") == "true" or os.getenv(PREFIX + "SUCCESSOR_SHA256"):
         return bound_mode(main)
     return None
 
@@ -94,7 +94,8 @@ def _registration(main, mode: str, call: dict):
         now = _utc_now()
         ns = deployment.namespace
         baseline, _ = PilotStore(ns.baseline_state).load()
-        renewing = False
+        enabled = os.getenv(PREFIX + "REGISTER_ENABLED") == "true"
+        day = now.astimezone(_ET).date()
         if baseline is not None:
             wiring = PilotWiring(deployment, read_gcs_object)
             if not deployment.registration_sha256:
@@ -102,16 +103,22 @@ def _registration(main, mode: str, call: dict):
             if initialized(ns.capital_state):
                 config = wiring.load_config(now)
                 renewing = pending_renewal(config.limits.cap_record, ns.capital_state)
-                if not renewing and not _parse(PilotStore(ns.capital_state).load()[0]).init_incomplete:
+                if renewing:
+                    if not deployment.receipts:
+                        return {"error": "register_configuration_invalid"}, 503
+                    return _run(main, deployment, day, call, True)
+                if not _parse(PilotStore(ns.capital_state).load()[0]).init_incomplete:
                     return {"error": "already_registered"}, 409
-            if not renewing and not _can_resume(wiring, baseline):
+            if not enabled or not _can_resume(wiring, baseline):
                 return {"error": "already_registered"}, 409
+        elif not enabled:
+            return {"error": "already_registered"}, 409
         window, error = resolve_market_session(calendar_name="NYSE", now=now)
         if error is not None:
             return {"error": "register_not_started"}, 503
         if window is None or not window.is_open_at(now):
             return {"status": "skipped", "reasons": ["NOT_A_SESSION"]}, 200
-        return _run(main, deployment, now.astimezone(_ET).date(), call, renewing)
+        return _run(main, deployment, day, call, False)
     except Exception as exc:
         call["exception"] = type(exc).__name__
         log_failure("register", exc)

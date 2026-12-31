@@ -388,17 +388,17 @@ def _check_window(ib: Any, config: PilotRuntimeConfig, baseline: PilotBaseline, 
     return day_start
 
 
-def _confirm_book(read_book: Any, book: Any) -> tuple[Any, bool]:
-    """Read the book a second time. Any difference except a commission report is no usable snapshot. A failed
-    second read, or one differing only in commission fields, keeps the first book and reports it as unstable, so
-    the trusted NAV and P&L already read still reach the loss checks; the facts are then unreconciled and nothing
-    settles on them."""
+def _confirm_book(read_book: Any, book: Any, forward_fill) -> tuple[Any, bool]:
+    """Only identical books can settle. Keep the loss sample on a failed read,
+    a commission update or a verified fill in flight."""
     try:
         again = read_book()
     except Exception:
         return book, False
     if again == book:
         return book, True
+    if forward_fill and forward_fill(book, again):
+        return book, True  # The cycle holds this observation and stops before settlement.
     _require(again[:2] == book[:2] and again[2].keys() == book[2].keys()
              and all(row[:4] == again[2][eid][:4] for eid, row in book[2].items()))
     return book, False
@@ -432,7 +432,9 @@ def _read_account(
             ib, config.account_id, now, record, bool(config.limits.books), outside,
             (baseline, book[2]) if baseline and not include_overnight else None,
         )
-        book, stable = _confirm_book(read_book, book)
+        if after_download := getattr(ib, "after_download", None):
+            after_download(values)
+        book, stable = _confirm_book(read_book, book, getattr(ib, "forward_fill", None))
     finally:
         ib.RequestTimeout, ib.RaiseRequestErrors = timeout, errors
     return book, values, nav_consistent and stable

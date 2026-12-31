@@ -21,7 +21,7 @@ from .v2_pilot_facts import OrderKeys
 from .v2_pilot_order_evidence import (
     _CONFLICT, _NOOP, _TERMINAL_STATUSES, _WAIT, _Settlement, _Verdict, _callbacks_conflict, _completed_verdict,
     _fill_average, _identity, _identity_verdict, _session_conflict, _session_evidence, _terminal_amount_matches,
-    _verified_identity,
+    _unique_identity, _verified_identity,
 )
 from .v2_pilot_run_lease import PilotSession
 from .v2_pilot_rehearsal import PilotReconciliation
@@ -169,6 +169,9 @@ class _OrderBook:
     keys: OrderKeys
     settlement: SettlementStore
     refresh_trades: Callable[[], set[str]] | None = None
+    read_pending: Callable | None = None
+    fill_in_flight: bool = False
+    after_download: Callable | None = None
     open_trades: tuple[Any, ...] = ()
     active: set[tuple[int, int, int, str]] = field(default_factory=set)
     active_orders: set[tuple[int, int, int, str]] = field(default_factory=set)
@@ -182,6 +185,51 @@ class _OrderBook:
             setattr(self.ib, name, value)
         else:
             super().__setattr__(name, value)
+
+    def forward_fill(self, book, again):
+        if len(self.active_orders) != 1 or not book[2].keys() < again[2].keys():
+            return False
+        pending = self.read_pending()
+        if len(pending) != 1:
+            return False
+        item, = pending
+        identity, = self.active_orders
+        if identity[:3] != _unique_identity(self.keys, item.order.order_key) or identity[3] != item.attempt_id:
+            return False
+        self.fill_in_flight = self._progress(book, again, item.order, identity)
+        return self.fill_in_flight
+
+    @staticmethod
+    def _progress(book, again, original, identity):
+        positions, working, executions = book
+        after, remaining, refreshed = again
+        if working.keys() != {original.order_key}:
+            return False
+        order, filled, _ = working[original.order_key]
+        if replace(order, quantity=order.quantity + filled, notional_bound=original.notional_bound) != original:
+            return False
+        if any(refreshed[eid] != row for eid, row in executions.items()):
+            return False
+        added = [refreshed[eid] for eid in refreshed.keys() - executions.keys()]
+        side = "BOT" if order.side == "buy" else "SLD"
+        sign = 1 if side == "BOT" else -1
+        if any((fill.order_key, symbol, action, native) != (order.order_key, order.symbol, side, identity)
+               or sign * (fill.notional_usd - fill.quantity * order.limit_price) > 0
+               for fill, symbol, action, _, _, native in added):
+            return False
+        qty = sum(row[0].quantity for row in added)
+        other = positions.keys() | after.keys()
+        if any(positions.get(s) != after.get(s) for s in other - {order.symbol}):
+            return False
+        delta = after.get(order.symbol, (0,))[0] - positions.get(order.symbol, (0,))[0]
+        if delta != sign * qty:
+            return False
+        if not remaining:
+            return qty == order.quantity
+        if remaining.keys() != working.keys():
+            return False
+        rest, total, _ = remaining[order.order_key]
+        return total == filled + qty and rest == replace(order, quantity=order.quantity - qty, notional_bound=rest.notional_bound)
 
     def _open(self, trades):
         for trade in trades:

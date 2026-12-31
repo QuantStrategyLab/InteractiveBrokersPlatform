@@ -26,6 +26,7 @@ from quant_platform_kit.risk.pilot_execution_limits import (
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
+from ._execution_settled_cash import _CASH_CAP_TAGS, _SETTLED_TAGS, _settled_amount
 from .v2_pilot_broker_reads import load_read_only_open_trades
 from .order_settlement import track_submission
 from .v2_pilot_children import CANCEL_OUTCOME
@@ -222,7 +223,7 @@ def _exclude_outside(cycle, quotes):
         cycle.current = replace(cycle.current, sizing_nav=min(cycle.current.sizing_nav, limit))
 
 
-def _authorize_place(cycle: _PilotCycle, order: OrderIntent, *, retry=False) -> None:
+def _authorize_place(cycle: _PilotCycle, order: OrderIntent, *, retry=False) -> PilotRiskState:
     """A new unit peak requires a write, then a fresh admission pass."""
     r, facts, checks = cycle.r, cycle.current.risk, cycle.trade.checks
     state = check_order(cycle, order, bound=True)
@@ -276,7 +277,7 @@ def _authorize_place(cycle: _PilotCycle, order: OrderIntent, *, retry=False) -> 
     cycle.planning.confirm(order, state)
     cycle.market = replace(cycle.market, quotes=quotes)
     cycle.checked_at = now
-    cycle.trade.decision.final_check_completed = True
+    return state
 
 
 def check_cancel_stops(cycle: _PilotCycle) -> None:
@@ -366,6 +367,71 @@ def _place(cycle: _PilotCycle, contract, broker_order):
     return trade
 
 
+def _check_updates(cycle, order, state, initial, updates):
+    snap = cycle.current
+    facts, loss = snap.risk, snap.risk.loss
+    cash = min(snap.settled_cash_usd, snap.cash_usd) if cycle.limits.books else snap.settled_cash_usd
+    low, nav = cash, loss.nav_usd
+    realized, unrealized = facts.account.realized_pnl, facts.account.unrealized_pnl
+    worst = realized, unrealized
+    valid = True
+    for tag, value in updates:
+        try:
+            if tag in _SETTLED_TAGS | _CASH_CAP_TAGS:
+                amount = _settled_amount(tag, value) if tag in _SETTLED_TAGS else _number(value)
+                valid &= amount is not None
+                low = min(low, amount) if amount is not None else low
+            elif tag in ("NetLiquidation", "NetLiquidationByCurrency"):
+                nav = min(nav, _number(value))
+            elif tag == "RealizedPnL":
+                realized = facts.account.realized_pnl + (_number(value) - initial[tag])
+            elif tag == "UnrealizedPnL":
+                unrealized = facts.account.unrealized_pnl + (_number(value) - initial[tag])
+            worst = min(worst, (realized, unrealized), key=sum)
+        except (ArithmeticError, ValueError):
+            valid = False
+    loss = replace(loss, nav_usd=nav, realized_pnl_since_start=worst[0], unrealized_pnl_since_start=worst[1])
+    account = replace(facts.account, realized_pnl=worst[0], unrealized_pnl=worst[1])
+    updated = replace(facts, loss=loss, account=account, exposure=replace(facts.exposure, nav_usd=nav))
+    now = cycle.r.now()
+    decision, _, _ = cycle.risk._evaluate_loss(updated, now, state)
+    if state is None or decision.reasons:
+        cycle.risk.hold_pilot_observation(facts=updated)
+        if state is not None:
+            raise PilotCapRejected(*decision.reasons)
+        return
+    _require(valid, "PILOT_FACTS_INCOMPLETE")
+    sizing = min(snap.sizing_nav, nav - snap.held_cash) if cycle.limits.books else None
+    cycle.current = replace(snap, risk=updated, sizing_nav=sizing,
+                            available_settled_cash_usd=snap.available_settled_cash_usd - (cash - low))
+    _check_exposure(cycle, order, state, updated.exposure, now, bound=True)
+
+
+def _last_check(cycle, order):
+    r, state, initial, updates = cycle.r, None, {}, []
+
+    def observe(row):
+        if row.account == cycle.config.account_id and row.currency == "USD" and not row.modelCode:
+            updates.append((row.tag.removeprefix("$LEDGER-"), row.value))
+
+    def watch(values):
+        initial.update(values)
+        r.ib.accountValueEvent.connect(observe)
+
+    cycle.after_download = watch if order.side == "buy" else None
+    try:
+        cycle._final(order)
+        state = _authorize_place(cycle, order)
+        now = r.now()
+        _require(not cycle.market.placement_closed(now), PLACEMENT_CLOSED)
+        _require(permits(cycle.limits, now, reduction=order.side == "sell"))
+    finally:
+        if initial:
+            r.ib.accountValueEvent.disconnect(observe)
+        if updates and not cycle.trade.observation_pending:
+            _check_updates(cycle, order, state, initial, updates)
+
+
 def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
     """Called only inside QPK dispatch, with the exact reserved intent."""
     r = cycle.r
@@ -378,14 +444,10 @@ def submit_reserved(cycle: _PilotCycle, order: OrderIntent) -> ExecutionReport:
     def pre_place() -> None:
         decision = cycle.trade.decision
         try:
-            cycle._final(order)
-            _authorize_place(cycle, order)
-            now = r.now()
-            _require(not cycle.market.placement_closed(now), PLACEMENT_CLOSED)
-            _require(permits(cycle.limits, now, reduction=order.side == "sell"))
+            _last_check(cycle, order)
+            decision.final_check_completed = True
         except SessionGuardRejected as exc:
-            if not decision.final_check_completed:
-                decision.final_check_reasons = (public_reason(exc.reason),)
+            decision.final_check_reasons = (public_reason(exc.reason),)
             raise
         except AccountSubmissionError:
             decision.final_check_reasons = ("PILOT_WRITER_AUTHORITY_UNAVAILABLE",)
