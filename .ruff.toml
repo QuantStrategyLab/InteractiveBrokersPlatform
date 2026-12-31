@@ -29,7 +29,6 @@ max-complexity = 15
 "src/interactive_brokers_platform/application/ibkr_portfolio.py" = ["C901"]
 "src/interactive_brokers_platform/application/paper_execution_command_consumer.py" = ["C901"]
 "src/interactive_brokers_platform/application/rebalance_service.py" = ["C901"]
-"src/interactive_brokers_platform/application/relative_risk_preview.py" = ["B"]
 "src/interactive_brokers_platform/application/runtime_broker_adapters.py" = ["C901"]
 "src/interactive_brokers_platform/http_routes.py" = ["C901"]
 "src/interactive_brokers_platform/notifications/digest_candidate_projection.py" = ["B", "C901"]

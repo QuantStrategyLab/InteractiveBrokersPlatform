@@ -16,8 +16,6 @@
 /src/interactive_brokers_platform/application/paper_execution_admission.py @Pigbibi
 /src/interactive_brokers_platform/application/paper_execution_command_consumer.py @Pigbibi
 /src/interactive_brokers_platform/application/portfolio_risk_diagnostics.py @Pigbibi
-/src/interactive_brokers_platform/application/relative_risk_preview.py @Pigbibi
-/src/interactive_brokers_platform/application/tqqq_offline_risk.py @Pigbibi
 /src/interactive_brokers_platform/runtime_execution_policy.py @Pigbibi
 /scripts/deploy_notification_only.py @Pigbibi
 /scripts/execution_report_heartbeat.py @Pigbibi
