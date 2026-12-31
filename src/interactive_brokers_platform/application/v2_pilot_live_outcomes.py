@@ -189,7 +189,7 @@ class _OrderBook:
     def forward_fill(self, book, again):
         if len(self.active_orders) != 1 or not book[2].keys() < again[2].keys():
             return False
-        pending = self.read_pending()
+        pending = self.read_pending() if self.read_pending else ()
         if len(pending) != 1:
             return False
         item, = pending
