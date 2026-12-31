@@ -103,6 +103,7 @@ def verified_cycle(
 class _SettlementCycle:
     """Account observation and settlement without a planner, cancellation path or execution port."""
     fuse: PilotFuseEvidence
+    after_download = None
 
     def __init__(self, runtime: PilotRuntime, config: PilotRuntimeConfig, run_lease: Lease | None, trade: TradeEvidence):
         self.run_lease, self.trade = run_lease, trade
@@ -170,7 +171,8 @@ class _SettlementCycle:
         except Exception:
             # Still deliver the NAV to the loss observer, even for an empty broker book.
             keys = None
-        self.book = _OrderBook(r.ib, keys or {}, self.settlement)
+        self.book = _OrderBook(r.ib, keys or {}, self.settlement, read_pending=lambda: self.risk.read_state().pending,
+                               after_download=self.after_download)
         state, _ = baselines.load(r.namespace.baseline_state)
         _require(state is not None and state.staged is None and state.baseline.trade_date == self.day
                  and state.registration_sha256 == r.registration_sha256, baselines.REVIEW)
@@ -180,6 +182,9 @@ class _SettlementCycle:
             flex_report=self.report, order_keys=self.book.keys, now=r.now(),
             before_sample=lambda: self._before_sample(market),
         )
+        if self.book.fill_in_flight:
+            self.risk.hold_pilot_observation(facts=snapshot.risk)
+            raise SessionGuardRejected(_REVIEW)
         if self.limits.books and snapshot.risk.loss.reconciled:
             signal, _ = load_signal(r.namespace.signal_state, r.registration_sha256 or "", self.limits.risk_tier)
             _require(signal.trade_date == self.day, "PILOT_SIGNAL_CHANGED")
