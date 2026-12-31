@@ -4,22 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import re
 from typing import Any
 
 from .ibkr_portfolio import MARKET_CURRENCY_CASH_TAG_PRIORITY
 from .ibkr_cash_observations import build_cash_observations, build_cash_schedule_observations, build_cash_source_details, build_account_risk_fact_readiness
-
-
-def _finite_decimal_text(value: Any) -> str | None:
-    try:
-        amount = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError):
-        return None
-    if not amount.is_finite():
-        return None
-    return format(amount, "f")
+from .v2_pilot_broker_reads import _finite_decimal_text, _position_decimal_text
 
 
 def _verified_usd_net_assets(rows: tuple[Mapping[str, Any], ...], metadata: Mapping[str, Any]) -> str | None:
@@ -36,23 +27,6 @@ def _verified_usd_net_assets(rows: tuple[Mapping[str, Any], ...], metadata: Mapp
         if value is not None and Decimal(value) == expected:
             return metadata_value
     return None
-
-
-def _position_decimal_text(value: Any) -> str | None:
-    """Finite decimal text bounded to 8 fractional / 15 total digits, else None."""
-    if isinstance(value, bool):
-        return None
-    text = _finite_decimal_text(value)
-    if text is None:
-        return None
-    amount = Decimal(text).quantize(Decimal("0.00000001")).normalize()
-    if amount == 0:
-        amount = Decimal(0)
-    text = format(amount, "f")
-    whole, _, fraction = text.lstrip("-").partition(".")
-    if len(whole) + len(fraction) > 15:
-        return None
-    return text
 
 
 POSITIONS_SCOPE = "stocks_only"

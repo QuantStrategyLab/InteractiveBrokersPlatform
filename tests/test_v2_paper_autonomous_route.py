@@ -13,6 +13,7 @@ from quant_platform_kit.risk import central_halt
 
 from interactive_brokers_platform.application import v2_paper_autonomous_route as route
 from interactive_brokers_platform.application import v2_paper_execute_route as execute
+from interactive_brokers_platform.application import v2_pilot_probes
 from interactive_brokers_platform.application.quote_sampler import QuoteSample
 from tests.test_v2_autonomous_cycle import Claims, Store, PRICES
 from tests.test_v2_paper_execute_route import PAPER_ACCOUNT, _env, _group, _target, _FakeIB, _RealLimitOrder
@@ -75,6 +76,7 @@ def setup(strategy_module_factory, monkeypatch):
         monkeypatch.setattr(route, "GcsV2HwmStateStore", lambda _: store)
         monkeypatch.setattr(route, "GcsV2CycleClaimStore", lambda _: claims)
         monkeypatch.setattr(route, "_utc_now", lambda: NOW)
+        monkeypatch.setattr(v2_pilot_probes, "_utc_now", lambda: route._utc_now())
         monkeypatch.setattr(execute, "_connect_ib", lambda *a, **kw: ib)
         monkeypatch.setattr(route, "load_halt_marker", lambda: central_halt.build_halt_marker(
             halted=False, reason="test", updated_at=route._utc_now()))

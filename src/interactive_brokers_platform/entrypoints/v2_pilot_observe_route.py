@@ -10,7 +10,7 @@ from quant_platform_kit.ibkr.connection import connect_ib
 
 from .v2_pilot_execute_route import finish_call
 from .v2_pilot_observe import blocked_report, run_pilot_observe
-from ..application.v2_paper_execute_route import _utc_now
+from ..application.v2_pilot_probes import _utc_now
 from ..application.v2_pilot_assembly import build_registration_runtime
 from ..application.v2_pilot_registration import pending_renewal, register
 from ..application.v2_pilot_observe import build_observe_runtime

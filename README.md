@@ -72,6 +72,10 @@ The app exposes separate V2 paper routes. Pilot routes such as
 and enable flags. The live route also requires a valid stop object URI.
 Preserve the stop, pause, monitor and snapshot paths.
 
+Use `interactive_brokers_platform.entrypoints.pilot_app:app` as the Gunicorn
+entry point for a dedicated pilot service. It exposes only the pilot routes
+allowed by the service binding and enable flags.
+
 ## What this is not allowed to do
 
 Never bypass a risk gate, loss limit, execution claim or one-time marker.

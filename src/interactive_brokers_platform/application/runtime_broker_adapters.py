@@ -10,9 +10,7 @@ from interactive_brokers_platform.application.account_facts import build_ibkr_ac
 from interactive_brokers_platform.application.cycle_result import StrategyCycleResult
 from quant_platform_kit.common.models import OrderIntent, PortfolioSnapshot, Position
 
-
-class IBKRGatewayUnavailableError(ConnectionError):
-    """Raised after retryable IBKR gateway connection attempts are exhausted."""
+from .v2_pilot_gateway import IBKRGatewayUnavailableError
 
 
 class IBKRTradingPermissionError(RuntimeError):

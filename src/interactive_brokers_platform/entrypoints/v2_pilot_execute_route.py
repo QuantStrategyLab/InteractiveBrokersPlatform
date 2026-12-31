@@ -14,7 +14,7 @@ from quant_platform_kit.markets.sessions import resolve_market_session
 
 from .v2_pilot_live import run_pilot_live
 from .v2_pilot_rehearsal import run_pilot_rehearsal
-from ..application.v2_paper_execute_route import _utc_now
+from ..application.v2_pilot_probes import _utc_now
 from ..application.v2_pilot_assembly import build_pilot_runtime
 from ..application.v2_pilot_facts import _ET
 from ..application.v2_pilot_route_auth import (

@@ -27,10 +27,9 @@ from quant_platform_kit.common.broker_reconciliation import (
 )
 from quant_platform_kit.common.execution_state import build_execution_marker_store_from_env
 
-
-class IBKRReconciliationReadError(RuntimeError):
-    """Raised when a required read-only broker surface cannot be reconciled."""
-
+from .v2_pilot_broker_reads import (
+    IBKRReconciliationReadError, _load_recent_executions, load_read_only_open_trades,
+)
 
 IBKR_RECONCILIATION_EXPECTED_DIGESTS_ENV = "IBKR_RECONCILIATION_EXPECTED_DIGESTS_JSON"
 _EXPECTED_DIGEST_KEYS = (
@@ -216,72 +215,6 @@ def _normalise_execution(fill: Any, *, selected_account_ids: tuple[str, ...]) ->
 
 def _sorted_records(records: Iterable[Mapping[str, object]]) -> list[dict[str, object]]:
     return sorted((dict(record) for record in records), key=lambda record: repr(sorted(record.items())))
-
-
-def load_read_only_open_trades(ib: Any) -> tuple[Any, ...]:
-    """Read one completed all-client snapshot, retaining unresolved cache rows.
-
-    This is the blocking ib_insync API, not the native fire-and-forget method.
-    An empty local cache or a missing response cannot establish an empty book.
-    Cached active trades remain conservative evidence until terminal updates or
-    reconciliation resolve them; this reader never cancels or binds orders.
-    """
-    request_all_open_orders = getattr(ib, "reqAllOpenOrders", None)
-    open_trades = getattr(ib, "openTrades", None)
-    if not callable(request_all_open_orders) or not callable(open_trades):
-        raise IBKRReconciliationReadError(
-            "IBKR reconciliation requires read-only all-open-orders support."
-        )
-    original_timeout = getattr(ib, "RequestTimeout", 0)
-    original_raise_errors = getattr(ib, "RaiseRequestErrors", False)
-    try:
-        timeout = float(original_timeout)
-    except (TypeError, ValueError):
-        timeout = 0.0
-    # An operational read deadline, not a financial risk threshold. Preserve a
-    # shorter existing deadline and restore both SDK settings on every exit.
-    timeout = min(timeout, 10.0) if math.isfinite(timeout) and timeout > 0 else 10.0
-    try:
-        ib.RequestTimeout = timeout
-        ib.RaiseRequestErrors = True
-        snapshot = request_all_open_orders()
-        cached = open_trades()
-        if not isinstance(snapshot, (list, tuple)) or not isinstance(cached, (list, tuple)):
-            raise IBKRReconciliationReadError("IBKR open-order snapshot is incomplete.")
-        # ib_insync returns the same Trade objects through both surfaces. Do
-        # not count those objects twice, or discard a locally pending submit
-        # merely because it was absent from this point-in-time response.
-        return tuple({id(trade): trade for trade in (*snapshot, *cached)}.values())
-    except Exception:
-        raise IBKRReconciliationReadError(
-            "IBKR reconciliation could not load all active orders."
-        ) from None
-    finally:
-        ib.RequestTimeout = original_timeout
-        ib.RaiseRequestErrors = original_raise_errors
-
-
-def _load_recent_executions(ib: Any, *, execution_filter: Any = None, require_response: bool = False) -> tuple[Any, ...]:
-    request_executions = getattr(ib, "reqExecutions", None)
-    if not callable(request_executions):
-        raise IBKRReconciliationReadError(
-            "IBKR reconciliation requires read-only recent-executions support."
-        )
-    original_raise_errors = getattr(ib, "RaiseRequestErrors", False)
-    try:
-        if require_response:
-            ib.RaiseRequestErrors = True
-        result = request_executions(execution_filter) if execution_filter is not None else request_executions()
-        if require_response and not isinstance(result, (list, tuple)):
-            raise IBKRReconciliationReadError("IBKR recent-executions response is incomplete.")
-        return tuple(result or ())
-    except Exception as exc:
-        raise IBKRReconciliationReadError(
-            "IBKR reconciliation could not load recent executions."
-        ) from exc
-    finally:
-        if require_response:
-            ib.RaiseRequestErrors = original_raise_errors
 
 
 @dataclass(frozen=True)

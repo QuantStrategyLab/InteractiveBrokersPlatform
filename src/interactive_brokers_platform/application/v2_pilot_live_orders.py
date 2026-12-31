@@ -26,7 +26,7 @@ from quant_platform_kit.risk.pilot_execution_limits import (
 )
 from quant_platform_kit.risk.pilot_live_cap import exact_decimal
 
-from .broker_reconciliation import load_read_only_open_trades
+from .v2_pilot_broker_reads import load_read_only_open_trades
 from .order_settlement import track_submission
 from .v2_pilot_children import CANCEL_OUTCOME
 from .v2_pilot_automatic import _cash_sales

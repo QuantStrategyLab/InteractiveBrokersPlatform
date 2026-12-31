@@ -23,14 +23,14 @@ from quant_platform_kit.common.execution_state import submission_binding_digest
 from quant_platform_kit.common.observability_contracts import build_broker_heartbeat_observation
 from quant_platform_kit.risk.v2_policy import load_v2_policy
 
-from .v2_paper_autonomous_route import vps_probe_heartbeat
-from .v2_paper_execute_route import PAPER_PORTS, load_halt_marker
 from .v2_pilot_config import PilotRuntimeConfig, load_pilot_config
+from .v2_pilot_probes import PAPER_PORTS, load_halt_marker, vps_probe_heartbeat
 from .v2_pilot_rehearsal import PaperIdentity
 from .v2_pilot_signals import PilotSignals
 from .v2_pilot_status import PilotStatusInputs, status_inputs
 from .v2_pilot_storage import storage_client
 from .v2_pilot_wiring_config import APPROVED_DOCUMENTS, PilotDeployment, PilotWiringError
+
 
 CONTROL_TOKEN_ENV = "RUNTIME_CONTROL_CONFIG_READ_TOKEN"
 

@@ -15,7 +15,7 @@ from google.cloud import storage
 from google.oauth2 import id_token
 from quant_platform_kit.risk.pilot_execution_limits import PilotLimitError
 
-from .v2_paper_execute_route import PAPER_PORTS
+from .v2_pilot_probes import PAPER_PORTS
 from .v2_pilot_rehearsal import PilotCycleReceipt, public_reason
 from .v2_pilot_storage import storage_client
 from .v2_pilot_wiring_config import PREFIX, PilotDeployment, PilotWiringError, caller_subjects
