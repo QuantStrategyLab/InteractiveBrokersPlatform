@@ -137,6 +137,8 @@ def _check_month_order(p, prices, receipt, step):
 @pytest.mark.parametrize("simple", [False, True])
 def test_monthly_book_spends_buffered_cash_through_last_settlement(monkeypatch, paper, simple):
     prices = (SIMPLE if simple else FULL).copy()
+    if simple:
+        month._close_limit(monkeypatch)
 
     def configure(p, weights):
         p.active_streams = _streams(monkeypatch, p, prices)
@@ -162,7 +164,7 @@ def test_monthly_book_spends_buffered_cash_through_last_settlement(monkeypatch, 
 
 
 def _assert_month_settled(p, simple):
-    expected = dict(QLD=72, SCHD=5, SHY=19) if simple else dict(GLDM=10, QLD=50, QNDX=10, SCHD=10, SHY=10, SPYM=10)
+    expected = dict(QLD=144, SCHD=10, SHY=10) if simple else dict(GLDM=10, QLD=50, QNDX=10, SCHD=10, SHY=10, SPYM=10)
     assert {r.contract.symbol: r.position for r in p.ib.positions} == expected
     assert 25 <= D(p.ib.values["SettledCash"].value) < 28
     assert not p.risk.read_state().pending
