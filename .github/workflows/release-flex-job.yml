@@ -24,7 +24,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     permissions:
       id-token: write
-    uses: QuantStrategyLab/.github/.github/workflows/deploy-job.yml@ec284d416698b3883a217b625b5ca1df8549b904
+    uses: QuantStrategyLab/.github/.github/workflows/deploy-job.yml@50c0457a7368280873c89424cd662474c09354cf
     with:
       provider: gcp
       environment: ${{ inputs.target }}
