@@ -173,9 +173,9 @@ def test_unknown_signal_tier():
 
 def test_core_alone_selects_fallback(monkeypatch):
     month._history(monkeypatch)
-    state = states.advance(support.initial_signal(SIGNAL, 2000), replace(
+    state = states.advance(support.initial_signal(SIGNAL, 1000), replace(
         support.PRIOR, trade_date=month.OPEN.date(), flex_through=SIGNAL,
-    ), ending_equity_usd=2000)
+    ), ending_equity_usd=1000)
     scaling = states.scaling_decision(state.scaling)
     limits = config(data=_document()).limits
     for cents, fallback in ((79.62, False), (79.63, True)):
@@ -186,7 +186,7 @@ def test_core_alone_selects_fallback(monkeypatch):
             for s, value in (month.PRICES | {"SPYM": cents}).items():
                 quotes[s] = replace(quotes[s], ask=D(str(value)), bid=D(str(value)) - D(".01"))
             book = replace(snapshot, risk=replace(snapshot.risk, exposure=replace(
-                exposure, quotes=quotes, nav_usd=D(2000),
+                exposure, quotes=quotes, nav_usd=D(1000),
             )))
             weights = checkpoint_weights(state, book, scaling, TABLE9)
             assert weights.used_simplified_fallback is fallback
@@ -578,8 +578,8 @@ def test_signed_orders_in_both_steps(monkeypatch, prices, choice):
     p = _pilot(monkeypatch, prices, automatic=True)
     if choice == "simplified":
         p.books.update(SPYM=500., QNDX=500., IEF=500., GLDM=500., XLK=500.)
-    jan = NOW.replace(year=2027, month=1, day=4)
-    feb = jan.replace(month=2, day=1)
+        monkeypatch.setattr("interactive_brokers_platform.application.v2_pilot_automatic.FULL_BOOK_DISTANCE", 10)
+    jan, feb = NOW.replace(year=2027, month=1, day=4), NOW.replace(year=2027, month=2, day=1)
     for series in prices.values():
         series.update({day: 100. for day in history.sessions(feb.date()) if day > jan.date()})
     for n, opening in enumerate([None, jan, feb]):

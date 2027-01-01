@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 from quant_platform_kit.common._pilot_observation_marker import not_submitted
+from quant_platform_kit.portfolio_book import weights
 from quant_platform_kit.risk.pilot_live_cap import parse_pilot_cap_record
 
 from interactive_brokers_platform.application import v2_pilot_quotes as quotes
@@ -47,6 +48,12 @@ def _approvals(monkeypatch):
         product_leverage_factors={s: 2 if s == "QLD" else 1 for s in PRICES},
     )
     monkeypatch.setattr(support, "LIMITS", limits)
+
+
+def _close_limit(monkeypatch):
+    """These order steps need prices at which one cent changes the book, and the larger simplified purchases."""
+    monkeypatch.setattr(signals, "FULL_BOOK_DISTANCE", 10)
+    monkeypatch.setattr(weights, "SIMPLIFIED_EXPOSURE", 1)
 
 
 def _month(monkeypatch, paper, prices):
@@ -102,6 +109,7 @@ def _fill(p):
 @pytest.mark.parametrize("paper", [True, False])
 @pytest.mark.parametrize("when", ["final", "permit", "after_fill", "outside_batch"])
 def test_spym_cent_switches_to_fallback(monkeypatch, paper, when):
+    _close_limit(monkeypatch)
     prices = PRICES.copy()
     p = _month(monkeypatch, paper, prices)
     if when == "after_fill":
@@ -138,6 +146,7 @@ def test_spym_cent_switches_to_fallback(monkeypatch, paper, when):
 
 @pytest.mark.parametrize("paper", [True, False])
 def test_unsent_child_survives_allocation_switch(monkeypatch, paper):
+    _close_limit(monkeypatch)
     prices = PRICES | {"GLDM": 68.25}
     p = _month(monkeypatch, paper, prices)
     assert _run(p).evidence.smoke
@@ -170,6 +179,7 @@ def test_unsent_child_survives_allocation_switch(monkeypatch, paper):
 
 @pytest.mark.parametrize("paper", [True, False])
 def test_smoke_ask_above_limit_refuses_and_retries_next_call(monkeypatch, paper):
+    _close_limit(monkeypatch)
     prices = dict(GLDM=71.52, SPYM=86.05, QNDX=22.97, QLD=77.41, SCHD=34.19, XLK=168.57, IEF=90.72, SHY=81.05)
     p = _month(monkeypatch, paper, prices)
     p.ib.on_qualify = lambda: prices.update(QLD=77.42)

@@ -4,6 +4,7 @@ from dataclasses import replace
 from decimal import Decimal, ROUND_CEILING
 
 from quant_platform_kit.common.models import OrderIntent
+from quant_platform_kit.portfolio_book.weights import FULL_BOOK_DISTANCE
 from quant_platform_kit.risk.whole_share import deviation_pp
 
 from .v2_pilot_plan import _children, _core_weights, _orders, _shy_floor, _simplified_within_caps, _substitute, _transfer
@@ -39,10 +40,11 @@ def select_book(full, simple, snapshot, limits, off, saved):
     prices = {s: limit_price(q) for s, q in exposure.quotes.items()}
     choices = {"full": _allocation(full, limits, off), "simplified": _allocation(simple, limits, off)}
     scores = {k: deviation_pp(snapshot.sizing_nav, w, prices) for k, w in choices.items()}
-    # Whole shares too far from the full book mean the simplified one, never a month without purchases.
+    # Shares round down, so a distance of 30 points is 15% more cash and never more risk than the target.
+    # Whole shares farther from the full book mean the simplified one, never a month without purchases.
     # The distance only decides the choice. Later price moves do not stop the rest of the month's orders.
     eligible = [k for k, w in choices.items() if k in limits.books and _simplified_within_caps(w, limits)
-                and (saved or k == "simplified" or scores[k] <= 10)]
+                and (saved or k == "simplified" or scores[k] <= FULL_BOOK_DISTANCE)]
     choice = saved["choice"] if saved else next(iter(eligible), "skip")
     evidence = saved or dict(choice=choice, nav=str(snapshot.sizing_nav), tier=limits.risk_tier,
                              scores={k: str(v) for k, v in scores.items()},
