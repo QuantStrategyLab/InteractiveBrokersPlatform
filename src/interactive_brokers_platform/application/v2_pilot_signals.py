@@ -8,7 +8,11 @@ from datetime import date, datetime
 from functools import cached_property
 
 from quant_platform_kit.common._pilot_schedule import sleeve
-from quant_platform_kit.portfolio_book.weights import build_v2_simplified_target_weights, compute_whole_share_deviation_pp
+from quant_platform_kit.portfolio_book.weights import (
+    FULL_BOOK_DISTANCE,
+    build_v2_simplified_target_weights,
+    compute_whole_share_deviation_pp,
+)
 from quant_platform_kit.risk import V2PolicySpec, load_v2_policy
 from quant_platform_kit.risk.capital_scaling import CapitalScalingDecision
 from quant_platform_kit.risk.pilot_execution_limits import PilotExecutionLimits, PilotLimitError
@@ -69,7 +73,7 @@ def _weights(
         deviation = compute_whole_share_deviation_pp(nav, full, prices)
     except ValueError:
         return V2Weights(full, {}, False, ("WHOLE_SHARE_DEVIATION_FAILED",))
-    if deviation <= spec.spec["whole_share_representability"]["max_deviation_pct_points"]:
+    if deviation <= FULL_BOOK_DISTANCE:
         return V2Weights(full, full, True, ())
     try:
         effective = build_v2_simplified_target_weights(spec=spec, regime_risk_on=regime, lambda_eff=fraction)

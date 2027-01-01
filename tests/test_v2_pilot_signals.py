@@ -320,12 +320,12 @@ def test_fallback_uses_snapshot_nav_and_asks_and_keeps_pilot_limits(monkeypatch)
     old = initial_signal(SIGNAL)
     state = advance(old, _candidate(OPEN.date(), 1000), ending_equity_usd=1100)
     provider, _ = _bound(monkeypatch, state, OPEN)
-    snapshot = _book(1000, 16)
-    expected = _reference(old, 1000, 16)
-    assert not _reference(old, 1100, 16).used_simplified_fallback
-    assert not _reference(old, 1000, 15.5).used_simplified_fallback
+    snapshot = _book(1000, 55)
+    expected = _reference(old, 1000, 55)
     assert expected.used_simplified_fallback
     read = provider.build_scaling_reader()
+    assert not provider.read_weights(SIGNAL, read(), _book(1100, 55)).used_simplified_fallback
+    assert not provider.read_weights(SIGNAL, read(), _book(1000, 45)).used_simplified_fallback
     _same(provider.read_weights(SIGNAL, read(), snapshot), expected)
     plan = provider.plan(SIGNAL, snapshot, LIMITS, read())
     assert plan.targets == {TABLE[s]: Decimal(str(v)) for s, v in _effective(expected).items()}
@@ -333,10 +333,10 @@ def test_fallback_uses_snapshot_nav_and_asks_and_keeps_pilot_limits(monkeypatch)
 
 
 @pytest.mark.parametrize("spy_close, expected_symbols", [
-    (110.0, {"QLD", "SCHD", "SHY"}),
-    (80.0, {"SCHD", "SHY"}),
+    (110.0, {"GLDM", "QLD", "QNDX", "SCHD", "SHY", "SPYM"}),
+    (80.0, {"GLDM", "IEF", "SCHD", "SHY"}),
 ])
-def test_simplified_fallback_plans_under_2000_real_etf_prices_within_signed_caps(
+def test_full_book_is_kept_at_2000_usd_and_real_etf_prices_within_signed_caps(
     monkeypatch, spy_close, expected_symbols,
 ):
     _history(monkeypatch, close=spy_close)
@@ -393,7 +393,7 @@ def test_simplified_fallback_plans_under_2000_real_etf_prices_within_signed_caps
     snapshot = replace(base_snapshot, risk=replace(base_snapshot.risk, exposure=exposure))
     scaling = provider.build_scaling_reader()()
     weights = provider.read_weights(SIGNAL, scaling, snapshot)
-    assert weights.used_simplified_fallback is True
+    assert weights.used_simplified_fallback is False
     plan = provider.plan(SIGNAL, snapshot, limits, scaling)
     assert plan.is_valid and not plan.reason_codes
     assert set(plan.targets) == expected_symbols

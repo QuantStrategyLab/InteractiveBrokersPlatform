@@ -45,11 +45,12 @@ def _hold(p, shares, price, capital=1000):
 @pytest.mark.parametrize("paper", [False, True])
 def test_buffered_holdings_refuse_fourth_buy(monkeypatch, paper):
     prices = SIMPLE | dict(QLD=70.50, SHY=68.40)
+    month._close_limit(monkeypatch)
 
-    def configure(p, weights):
+    def configure(p, targets):
         _hold(p, 13, 67.50, 2000)
         _streams(monkeypatch, p, prices)
-        _configure(p, weights)
+        _configure(p, targets)
         _breach(p, "2039", "39")
 
     monkeypatch.setattr(month, "_configure", configure)
