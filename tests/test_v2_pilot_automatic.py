@@ -47,10 +47,11 @@ def test_loss_limit_month_open(monkeypatch, prices, limit, exposure, off):
     assert state.last_rebalance_signal_date == close and state.regime_risk_on
     scaling = states.scaling_decision(state.scaling)
     assert scaling.lambda_eff == exposure / 100 and scaling.dd_eff_current == limit / 100
-    debit = D(0) if off or limit == 40 else D(".1")
-    for targets in state.book["targets"].values():
+    for book, targets in state.book["targets"].items():
+        used = D(exposure) / (200 if book == "simplified" else 100)
+        debit = D(0) if off or used == D(".9") else D(".1")
         assert D(targets.get("DBMF", 0)) == debit
-        assert D(targets["SHY"]) == pytest.approx(1 - D(exposure) / 100 - debit, abs=D("1e-12"))
+        assert D(targets["SHY"]) == pytest.approx(1 - used - debit, abs=D("1e-12"))
         assert D(targets["SHY"]) >= D(".10")
 
 
@@ -155,7 +156,7 @@ def test_book_after_transfer_frozen_choice_and_debt_sale():
     _, eligible, again = select_book(full, simple, changed, terms, False, proof)
     assert eligible and again == proof  # a price move after the choice does not stop the month
     _, eligible, small = select_book(full, simple, changed, terms, False, None)
-    assert eligible and small["choice"] == "simplified" and D(small["scores"]["simplified"]) > 10
+    assert eligible and small["choice"] == "simplified" and D(small["scores"]["full"]) > 30
 
 
 def _sample(base, now, nav, start, pnl, flow):
@@ -340,6 +341,9 @@ def test_signed_fallback_or_skip_and_permanent_sleeve_exit():
     book = sized(_book(held=10, price=150), terms, None)
     simple = {"QLD": D(".9"), "SHY": D(".1")}
     full = {"SHY": D(".7"), "QLD": D(".3")}
+    _, _, proof = select_book(full, simple, book, terms, False, None)
+    assert proof["choice"] == "full" and D(proof["scores"]["full"]) == 20  # 10% idle cash is acceptable
+    book = replace(book, sizing_nav=D(250))
     for allowed, choice in [(terms.books, "simplified"), ({"full"}, "skip")]:
         _, eligible, proof = select_book(full, simple, book, replace(terms, books=allowed), False, None)
         assert proof["choice"] == choice and eligible == (choice != "skip")

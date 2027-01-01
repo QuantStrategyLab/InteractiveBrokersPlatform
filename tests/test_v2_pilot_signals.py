@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 from quant_platform_kit.cloud.gcs_pilot_cap_state_store import GcsPilotCapStateStore
+from quant_platform_kit.portfolio_book.weights import SIMPLIFIED_EXPOSURE
 from quant_platform_kit.risk.capital_scaling import RiskAction
 
 from interactive_brokers_platform.application import v2_paper_autonomous_route as route
@@ -81,9 +82,18 @@ def _reference(state, nav, price, rebalance=True, missing=None, *, shares=None, 
     )
 
 
+def _effective(expected):
+    """The old service keeps the simplified book at full exposure; the current rule halves it."""
+    weights = expected.effective_target_weights
+    if not expected.used_simplified_fallback:
+        return weights
+    risky = {s: w * SIMPLIFIED_EXPOSURE for s, w in weights.items() if s != "SHY"}
+    return risky | {"SHY": 1 - sum(risky.values())}
+
+
 def _same(actual, expected):
     assert actual.full_target_weights == expected.full_target_weights
-    assert actual.effective_target_weights == expected.effective_target_weights
+    assert actual.effective_target_weights == pytest.approx(_effective(expected), abs=1e-12)
     assert actual.is_valid == expected.ok
     assert actual.reason_codes == expected.fail_closed_reasons
 
@@ -318,7 +328,7 @@ def test_fallback_uses_snapshot_nav_and_asks_and_keeps_pilot_limits(monkeypatch)
     read = provider.build_scaling_reader()
     _same(provider.read_weights(SIGNAL, read(), snapshot), expected)
     plan = provider.plan(SIGNAL, snapshot, LIMITS, read())
-    assert plan.targets == {TABLE[s]: Decimal(str(v)) for s, v in expected.effective_target_weights.items()}
+    assert plan.targets == {TABLE[s]: Decimal(str(v)) for s, v in _effective(expected).items()}
     assert not plan.orders and not plan.is_valid and plan.reason_codes
 
 
